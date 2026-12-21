@@ -9,18 +9,50 @@ export interface StorageBackend {
   addChangeListener(cb: (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>) => void): () => void;
 }
 
+function isContextValid(): boolean {
+  try {
+    return Boolean(globalThis.chrome?.runtime?.id);
+  } catch {
+    return false;
+  }
+}
+
+function isContextInvalidatedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return msg.includes('Extension context invalidated');
+}
+
 function createChromeLocalBackend(): StorageBackend {
   return {
     async get(keys) {
-      return await chrome.storage.local.get(keys);
+      if (!isContextValid()) return {};
+      try {
+        return await chrome.storage.local.get(keys);
+      } catch (err) {
+        if (isContextInvalidatedError(err)) return {};
+        throw err;
+      }
     },
     async set(items) {
-      await chrome.storage.local.set(items);
+      if (!isContextValid()) return;
+      try {
+        await chrome.storage.local.set(items);
+      } catch (err) {
+        if (isContextInvalidatedError(err)) return;
+        throw err;
+      }
     },
     async remove(keys) {
-      await chrome.storage.local.remove(keys);
+      if (!isContextValid()) return;
+      try {
+        await chrome.storage.local.remove(keys);
+      } catch (err) {
+        if (isContextInvalidatedError(err)) return;
+        throw err;
+      }
     },
     addChangeListener(cb) {
+      if (!isContextValid()) return () => {};
       const handler = (
         changes: Record<string, chrome.storage.StorageChange>,
         areaName: string
@@ -28,8 +60,20 @@ function createChromeLocalBackend(): StorageBackend {
         if (areaName !== 'local') return;
         cb(changes);
       };
-      chrome.storage.onChanged.addListener(handler);
-      return () => chrome.storage.onChanged.removeListener(handler);
+      try {
+        chrome.storage.onChanged.addListener(handler);
+      } catch (err) {
+        if (isContextInvalidatedError(err)) return () => {};
+        throw err;
+      }
+      return () => {
+        if (!isContextValid()) return;
+        try {
+          chrome.storage.onChanged.removeListener(handler);
+        } catch (err) {
+          if (!isContextInvalidatedError(err)) throw err;
+        }
+      };
     },
   };
 }
@@ -65,24 +109,38 @@ export class StorageManager {
       }
       return fallback;
     } catch (err) {
-      console.error(`[AI Studio Powerpack] Storage get failed for "${key}":`, err);
+      if (!isContextInvalidatedError(err)) {
+        console.error(`[AI Studio Powerpack] Storage get failed for "${key}":`, err);
+      }
       return fallback;
     }
   }
 
   async set<T>(key: string, value: T): Promise<void> {
     await this.enqueue(key, async () => {
-      await this.backend.set({ [key]: value });
+      try {
+        await this.backend.set({ [key]: value });
+      } catch (err) {
+        if (!isContextInvalidatedError(err)) throw err;
+      }
     });
   }
 
   async setMany(items: Record<string, unknown>): Promise<void> {
-    await this.backend.set(items);
+    try {
+      await this.backend.set(items);
+    } catch (err) {
+      if (!isContextInvalidatedError(err)) throw err;
+    }
   }
 
   async remove(key: string): Promise<void> {
     await this.enqueue(key, async () => {
-      await this.backend.remove(key);
+      try {
+        await this.backend.remove(key);
+      } catch (err) {
+        if (!isContextInvalidatedError(err)) throw err;
+      }
     });
   }
 
@@ -96,7 +154,11 @@ export class StorageManager {
       const cloned = structuredCloneSafe(current);
       const returned = mutator(cloned);
       const next = returned !== undefined ? returned : cloned;
-      await this.backend.set({ [key]: next });
+      try {
+        await this.backend.set({ [key]: next });
+      } catch (err) {
+        if (!isContextInvalidatedError(err)) throw err;
+      }
       return next;
     });
   }
