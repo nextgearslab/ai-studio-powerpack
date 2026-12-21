@@ -18,7 +18,7 @@ export function statusColorsForPct(
 export interface HudCallbacks {
   getState: () => UsageMeterState;
   getDomModel: () => string;
-  getLastDetectedModel: () => string;
+  getTabModel: () => string;
   openDashboard: (tab: DashboardTab) => void;
   mutateState: (fn: (st: UsageMeterState) => void) => Promise<UsageMeterState>;
 }
@@ -61,18 +61,9 @@ export class UsageMeterHud {
     const state = this.cb.getState();
     const an = computeAnalytics(state);
     const settings = state.settings;
-    const domModel = this.cb.getDomModel();
-    const activeModel = normalizeModel(
-      domModel !== 'unknown'
-        ? domModel
-        : an.todayTurns[0]?.model || this.cb.getLastDetectedModel()
-    );
-    const displayModel =
-      activeModel !== 'unknown' && an.todayByModel[activeModel]
-        ? activeModel
-        : Object.keys(an.todayByModel).sort(
-            (a, b) => an.todayByModel[b].rawTok - an.todayByModel[a].rawTok
-          )[0] || activeModel;
+    const domModel = normalizeModel(this.cb.getDomModel());
+    const tabModel = normalizeModel(this.cb.getTabModel());
+    const displayModel = domModel !== 'unknown' ? domModel : tabModel;
 
     const bucket = an.todayByModel[displayModel] || newBucket();
     const cap = resolveCapForModel(state, settings.plan, displayModel, an.reset.isWeekend);

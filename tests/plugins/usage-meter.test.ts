@@ -205,11 +205,17 @@ function createMemoryBackend(): StorageBackend {
   };
 }
 
-function createMockUi(): ShadowUiHost {
+function createMockUi(): ShadowUiHost & { mountedPanels: Map<string, HTMLElement> } {
+  const mountedPanels = new Map<string, HTMLElement>();
   return {
+    mountedPanels,
     toast: vi.fn(),
-    mountFloatingPanel: vi.fn(),
-    unmountFloatingPanel: vi.fn(),
+    mountFloatingPanel: vi.fn((id: string, el: HTMLElement) => {
+      mountedPanels.set(id, el);
+    }),
+    unmountFloatingPanel: vi.fn((id: string) => {
+      mountedPanels.delete(id);
+    }),
     registerToolbarButton: vi.fn(),
     unregisterToolbarButton: vi.fn(),
     mountDialog: vi.fn(),
@@ -384,7 +390,7 @@ describe('Usage Meter lockout stale-banner guard', () => {
   });
 
   it('ignores pre-existing lockout banners on page load and banners without an active generation attempt', async () => {
-    mountModelSelector('gemini-3-neon');
+    const modelSel = mountModelSelector('gemini-3-neon');
     const runBtn = mountRunButton();
     mountLockoutBanner();
 
@@ -398,7 +404,8 @@ describe('Usage Meter lockout stale-banner guard', () => {
     let state = await readMeterState();
     expect(state.lockouts).toHaveLength(0);
 
-    // Switch model and insert a brand-new banner node without attempting generation
+    // Switch THIS tab's model and insert a brand-new banner node without attempting generation
+    modelSel.textContent = 'gemini-helium';
     bus.emit('config:model-changed', { model: 'gemini-helium' });
     mountLockoutBanner();
     await flushMutationsAndTimers();
@@ -438,5 +445,189 @@ describe('Usage Meter lockout stale-banner guard', () => {
       model: 'gemini-3-neon',
       triggerSource: 'rpc_daily_limit',
     });
+  });
+});
+
+describe('Usage Meter multi-tab model isolation', () => {
+  let manager: PluginManager | null = null;
+  let storage: StorageManager;
+  let bus: EventBus;
+  let ui: ShadowUiHost & { mountedPanels: Map<string, HTMLElement> };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.textContent = '';
+    storage = new StorageManager(createMemoryBackend());
+    bus = new EventBus();
+    ui = createMockUi();
+  });
+
+  afterEach(async () => {
+    if (manager) {
+      await manager.setEnabled('usage-meter', false);
+      manager = null;
+    }
+    document.body.textContent = '';
+    vi.useRealTimers();
+  });
+
+  async function bootUsageMeter(): Promise<void> {
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({
+      bus,
+      bridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+    });
+    manager.register(usageMeterPlugin);
+    await manager.boot();
+  }
+
+  function getHudText(): string {
+    return ui.mountedPanels.get('usage-meter:hud')?.textContent || '';
+  }
+
+  it('does NOT overwrite this tab displayed model on cross-tab storage updates with different activeModel/lastModel or turns', async () => {
+    const modelSel = mountModelSelector('gemini-4-hydrogen');
+    await bootUsageMeter();
+    await flushMutationsAndTimers();
+
+    expect(getHudText()).toContain('gemini-4-hydrogen');
+    expect(getHudText()).toContain('0 turns');
+
+    // Simulate Tab B writing turns, lockouts, and extra activeModel/lastModel/selectedModel fields
+    const now = Date.now();
+    const today = getPacificParts(now, 'pacific').dayStr;
+    const crossTabState = {
+      ...createEmptyMeterState(),
+      activeModel: 'gemini-helium',
+      lastModel: 'gemini-helium',
+      selectedModel: 'gemini-helium',
+      settings: {
+        ...createEmptyMeterState().settings,
+        activeModel: 'gemini-helium',
+        lastModel: 'gemini-helium',
+        selectedModel: 'gemini-helium',
+      },
+      turns: [
+        {
+          id: 'tab-b-turn-1',
+          ts: now,
+          pstDay: today,
+          isWeekend: false,
+          model: 'gemini-helium',
+          chatId: 'chat-tab-b',
+          chatTitle: 'Tab B Chat',
+          inTok: 400_000,
+          outTok: 100_000,
+          thinkTok: 0,
+          status: 'ok' as const,
+          source: 'usage_metadata',
+          note: '',
+        },
+      ],
+    };
+
+    await storage.set(STORAGE_KEYS.dataKey('usage-meter', 'state'), crossTabState);
+    // Also simulate config-save emitting cross-tab config:model-changed for Tab B
+    bus.emit('config:model-changed', { model: 'gemini-helium' });
+    await flushMutationsAndTimers();
+
+    // Tab A pill must STILL show gemini-4-hydrogen (0 turns), while reflecting combined total from cross-tab sync
+    const hudText = getHudText();
+    expect(hudText).toContain('gemini-4-hydrogen');
+    expect(hudText).not.toContain('gemini-helium');
+    expect(hudText).toContain('0 turns');
+    expect(hudText).toContain('All models: 500.0K');
+
+    // Even if DOM selector temporarily disappears, tabModel stays gemini-4-hydrogen (never flips to Tab B's model)
+    modelSel.remove();
+    await storage.set(STORAGE_KEYS.dataKey('usage-meter', 'state'), {
+      ...crossTabState,
+      turns: [
+        ...crossTabState.turns,
+        {
+          ...crossTabState.turns[0],
+          id: 'tab-b-turn-2',
+          ts: now + 1000,
+          inTok: 200_000,
+          outTok: 50_000,
+        },
+      ],
+    });
+    bus.emit('config:model-changed', { model: 'gemini-helium' });
+    await flushMutationsAndTimers();
+
+    expect(getHudText()).toContain('gemini-4-hydrogen');
+    expect(getHudText()).not.toContain('gemini-helium');
+    expect(getHudText()).toContain('All models: 750.0K');
+
+    // Subsequent local mutation must not retain cross-tab activeModel/lastModel/selectedModel keys
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:streamGenerateContent',
+      reqBodyText: '',
+      status: 200,
+      resText: JSON.stringify({
+        usageMetadata: {
+          promptTokenCount: 100,
+          candidatesTokenCount: 50,
+          totalTokenCount: 150,
+        },
+      }),
+      preDomTokens: 100,
+      preModel: 'gemini-4-hydrogen',
+      chatId: 'chat-tab-a',
+      chatTitle: 'Tab A Chat',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers();
+
+    const persisted = (await storage.get<Record<string, unknown>>(
+      STORAGE_KEYS.dataKey('usage-meter', 'state'),
+      {}
+    )) as Record<string, unknown>;
+    expect(persisted).not.toHaveProperty('activeModel');
+    expect(persisted).not.toHaveProperty('lastModel');
+    expect(persisted).not.toHaveProperty('selectedModel');
+    const persistedSettings = persisted.settings as Record<string, unknown>;
+    expect(persistedSettings).not.toHaveProperty('activeModel');
+    expect(persistedSettings).not.toHaveProperty('lastModel');
+    expect(persistedSettings).not.toHaveProperty('selectedModel');
+  });
+
+  it('updates tabModel from route:change URL model and re-reads DOM model selector on focus/visibilitychange', async () => {
+    const modelSel = mountModelSelector('gemini-4-hydrogen');
+    await bootUsageMeter();
+    await flushMutationsAndTimers();
+    expect(getHudText()).toContain('gemini-4-hydrogen');
+
+    // Navigate via route:change with explicit model query param while DOM selector is not yet mounted
+    modelSel.remove();
+    bus.emit('route:change', {
+      url: 'https://aistudio.google.com/prompts/new_chat?model=gemini-3-neon',
+      pathname: '/prompts/new_chat',
+      search: '?model=gemini-3-neon',
+      prevUrl: 'https://aistudio.google.com/',
+      prevPathname: '/',
+      source: 'pushState',
+    });
+    await flushMutationsAndTimers();
+    expect(getHudText()).toContain('gemini-3-neon');
+
+    // Mount updated DOM selector and trigger focus — pill must immediately re-read DOM and match
+    const nextSel = mountModelSelector('gemini-4-hydrogen');
+    window.dispatchEvent(new Event('focus'));
+    expect(getHudText()).toContain('gemini-4-hydrogen');
+
+    // Also verify visibilitychange re-reads DOM selector
+    nextSel.textContent = 'gemini-helium';
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(getHudText()).toContain('gemini-helium');
   });
 });

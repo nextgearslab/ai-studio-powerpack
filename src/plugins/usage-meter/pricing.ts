@@ -36,7 +36,15 @@ export function normalizeMeterState(raw: unknown): UsageMeterState {
   const base = createEmptyMeterState();
   if (!raw || typeof raw !== 'object') return base;
   const obj = raw as Partial<UsageMeterState>;
-  base.settings = Object.assign({}, base.settings, obj.settings || {});
+  if (obj.settings && typeof obj.settings === 'object') {
+    const {
+      activeModel: _activeModel,
+      lastModel: _lastModel,
+      selectedModel: _selectedModel,
+      ...restSettings
+    } = obj.settings as UsageMeterSettings & Record<string, unknown>;
+    base.settings = Object.assign({}, base.settings, restSettings);
+  }
   if (!obj.settings || !obj.settings.planSource) {
     base.settings.planSource = 'auto';
   }

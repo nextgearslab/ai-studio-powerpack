@@ -58,7 +58,7 @@ class UsageMeterController {
     errors: 0,
   };
 
-  private lastDetectedModel = 'unknown';
+  private tabModel = 'unknown';
   private lastCountTokensSnapshot: {
     model: string;
     tokens: number;
@@ -102,7 +102,7 @@ class UsageMeterController {
     ctx.bridge.setFlag('usageMeterNet', true);
     ctx.bridge.requestStats();
 
-    // Cross-tab sync
+    // Cross-tab sync: update shared usage totals, turns, and lockouts without overwriting tabModel
     ctx.storage.onDataChange<UsageMeterState>(STATE_DATA_KEY, (next) => {
       if (!next) return;
       this.appState = normalizeMeterState(next);
@@ -118,9 +118,33 @@ class UsageMeterController {
       this.handleDriveSave(ev.reqBodyText);
     });
 
-    ctx.bus.on('config:model-changed', ({ model }) => {
-      this.handleModelChanged(model);
+    ctx.bus.on('route:change', (ev) => {
+      const urlModel = normalizeModel(ctx.adapter.selectors.getUrlModel(ev.url));
+      if (urlModel !== 'unknown') {
+        if (this.handleLocalModelChange(urlModel)) {
+          this.scheduleUiRefresh();
+        }
+      } else if (this.syncTabModelFromDom(ev.url)) {
+        this.scheduleUiRefresh();
+      }
     });
+
+    // config:model-changed may originate from another tab's savedConfig sync,
+    // so only re-read THIS tab's DOM/URL model instead of trusting the event payload.
+    ctx.bus.on('config:model-changed', () => {
+      if (this.syncTabModelFromDom()) {
+        this.scheduleUiRefresh();
+      }
+    });
+
+    const handleTabFocus = () => {
+      if (document.hidden) return;
+      this.syncPlanFromDom(false);
+      this.syncTabModelFromDom();
+      this.hud?.render();
+    };
+    ctx.timers.addEventListener(document, 'visibilitychange', handleTabFocus);
+    ctx.timers.addEventListener(window, 'focus', handleTabFocus);
 
     ctx.bus.on('net:hook-error', (ev) => {
       this.hookStats.errors++;
@@ -182,8 +206,8 @@ class UsageMeterController {
 
     this.hud = new UsageMeterHud({
       getState: () => this.appState,
-      getDomModel: () => this.readModelFromDom(),
-      getLastDetectedModel: () => this.lastDetectedModel,
+      getDomModel: () => this.readDomModelOnly(),
+      getTabModel: () => this.tabModel,
       openDashboard: (tab) => this.openDashboard(tab),
       mutateState: (fn) => this.mutateState(fn),
     });
@@ -194,19 +218,18 @@ class UsageMeterController {
     const startDom = () => {
       if (!this.ctx) return;
       this.syncPlanFromDom(false);
-      const initialModel = normalizeModel(this.readModelFromDom());
-      if (initialModel !== 'unknown') {
-        this.domFallbackState.lastDomModel = initialModel;
-      }
+      this.syncTabModelFromDom();
       this.markCurrentLockoutBannersStale();
       this.hud?.render();
       this.startDomObservers();
       this.ctx.timers.setTimeout(() => {
         this.syncPlanFromDom(false);
+        this.syncTabModelFromDom();
         this.hud?.render();
       }, 1200);
       this.ctx.timers.setTimeout(() => {
         this.syncPlanFromDom(false);
+        this.syncTabModelFromDom();
         this.hud?.render();
       }, 4000);
     };
@@ -220,6 +243,7 @@ class UsageMeterController {
     // Tick countdown & plan/model refresh every 30s
     ctx.timers.setInterval(() => {
       this.syncPlanFromDom(false);
+      this.syncTabModelFromDom();
       this.hud?.render();
       if (this.dashboard?.isOpen() && this.dashboard.getActiveTab() === 'live') {
         this.dashboard.render();
@@ -260,7 +284,7 @@ class UsageMeterController {
     }
     this.staleLockoutElements = new WeakSet<Element>();
     this.activeGenerationAttempt = null;
-    this.lastDetectedModel = 'unknown';
+    this.tabModel = 'unknown';
     this.lastCountTokensSnapshot = null;
     for (const k of Object.keys(this.lastLockoutNoticeByModel)) {
       delete this.lastLockoutNoticeByModel[k];
@@ -291,8 +315,13 @@ class UsageMeterController {
     return `${fmtM(an.todayCombined.rawTok)} today (${an.todayCombined.turns} turns • ${this.appState.settings.plan})`;
   }
 
+  private readDomModelOnly(): string {
+    return normalizeModel(this.ctx?.adapter.selectors.readModelForMeter('unknown'));
+  }
+
   private readModelFromDom(): string {
-    return this.ctx?.adapter.selectors.readModelForMeter(this.lastDetectedModel) || 'unknown';
+    const domModel = this.readDomModelOnly();
+    return domModel !== 'unknown' ? domModel : this.tabModel;
   }
 
   private markCurrentLockoutBannersStale(): void {
@@ -303,17 +332,32 @@ class UsageMeterController {
     }
   }
 
-  private handleModelChanged(nextModel?: string | null): void {
-    this.markCurrentLockoutBannersStale();
-    this.activeGenerationAttempt = null;
-    const normalized =
-      nextModel && nextModel !== 'unknown'
-        ? normalizeModel(nextModel)
-        : normalizeModel(this.readModelFromDom());
-    if (normalized && normalized !== 'unknown') {
-      this.domFallbackState.lastDomModel = normalized;
-      this.lastDetectedModel = normalized;
+  private handleLocalModelChange(nextModel: string): boolean {
+    const normalized = normalizeModel(nextModel);
+    if (!normalized || normalized === 'unknown') return false;
+    const prevModel = this.tabModel;
+    if (normalized === prevModel && this.domFallbackState.lastDomModel === normalized) {
+      return false;
     }
+    if (prevModel !== 'unknown' && normalized !== prevModel) {
+      this.markCurrentLockoutBannersStale();
+      this.activeGenerationAttempt = null;
+    }
+    this.domFallbackState.lastDomModel = normalized;
+    this.tabModel = normalized;
+    return true;
+  }
+
+  private syncTabModelFromDom(urlOverride?: string): boolean {
+    const ctx = this.ctx;
+    if (!ctx) return false;
+    const domModel = this.readDomModelOnly();
+    const urlModel = normalizeModel(
+      urlOverride ? ctx.adapter.selectors.getUrlModel(urlOverride) : ctx.adapter.selectors.getUrlModel()
+    );
+    const detected = domModel !== 'unknown' ? domModel : urlModel;
+    if (detected === 'unknown') return false;
+    return this.handleLocalModelChange(detected);
   }
 
   private doesAttemptMatch(chatId: string, model: string): boolean {
@@ -392,7 +436,10 @@ class UsageMeterController {
   private recordTurn(turnData: Partial<TurnRecord>): TurnRecord {
     const now = turnData.ts || Date.now();
     const model = normalizeModel(turnData.model || this.readModelFromDom());
-    this.lastDetectedModel = model;
+    if (model !== 'unknown') {
+      this.tabModel = model;
+      this.domFallbackState.lastDomModel = model;
+    }
     const pst = getPacificParts(now, this.appState.settings.timezoneMode);
     const id = turnData.id || uid('turn');
 
@@ -436,7 +483,10 @@ class UsageMeterController {
     const ctx = this.ctx;
     if (!ctx) return null;
 
-    const m = normalizeModel(opts.model || this.lastDetectedModel || this.readModelFromDom());
+    const domModel = this.readDomModelOnly();
+    const m = normalizeModel(
+      opts.model || (domModel !== 'unknown' ? domModel : this.tabModel)
+    );
     if (!m || m === 'unknown') return null;
 
     const now = Date.now();
@@ -715,7 +765,10 @@ class UsageMeterController {
       rawPromptId.replace(/^prompts\//i, '') || this.ctx.adapter.selectors.getCurrentChatId();
     const rpcModel =
       Array.isArray(root[3]) && typeof root[3][2] === 'string' ? normalizeModel(root[3][2]) : '';
-    if (rpcModel && rpcModel !== 'unknown') this.lastDetectedModel = rpcModel;
+    if (rpcModel && rpcModel !== 'unknown') {
+      this.tabModel = rpcModel;
+      this.domFallbackState.lastDomModel = rpcModel;
+    }
     const chatTitle =
       Array.isArray(root[4]) && typeof root[4][0] === 'string' && root[4][0].trim()
         ? root[4][0].trim().slice(0, 60)
@@ -1013,20 +1066,9 @@ class UsageMeterController {
           this.domCheckTimerId = -1;
           this.syncPlanFromDom(false);
 
-          const curModel = normalizeModel(this.readModelFromDom());
-          if (
-            curModel &&
-            curModel !== 'unknown' &&
-            curModel !== this.domFallbackState.lastDomModel
-          ) {
-            if (
-              this.domFallbackState.lastDomModel &&
-              this.domFallbackState.lastDomModel !== 'unknown'
-            ) {
-              this.handleModelChanged(curModel);
-            } else {
-              this.domFallbackState.lastDomModel = curModel;
-            }
+          const curModel = this.readDomModelOnly();
+          if (curModel !== 'unknown' && curModel !== this.domFallbackState.lastDomModel) {
+            this.handleLocalModelChange(curModel);
             this.scheduleUiRefresh();
           }
 

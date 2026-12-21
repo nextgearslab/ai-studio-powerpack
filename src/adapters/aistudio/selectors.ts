@@ -736,14 +736,16 @@ export function readModelForMeter(fallback = 'unknown'): string {
     if (!node || isOwnUiNode(node) || !node.textContent) continue;
     const txt = node.textContent;
 
-    const slugMatch = txt.match(/\b((?:gemini|gemma|learnlm|imagen|veo)-[0-9][0-9a-z._-]*)\b/i);
+    const slugMatch = txt.match(
+      /\b((?:gemini|gemma|learnlm|imagen|veo)-(?:[0-9][0-9a-z._-]*|(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|carbon|neon|argon|hydrogen|helium)[0-9a-z._-]*))\b/i
+    );
     if (slugMatch) {
       return normalizeModelId(slugMatch[1]);
     }
 
     if (!displayFallback) {
       const dispMatch = txt.match(
-        /\bgemini\s+[0-9]+(?:\.[0-9]+)?(?:\s+(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|carbon|neon|argon|hydrogen|[0-9]{2,4}))+/i
+        /\bgemini\s+[0-9]+(?:\.[0-9]+)?(?:\s+(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|carbon|neon|argon|hydrogen|helium|[0-9]{2,4}))+/i
       );
       if (dispMatch) {
         displayFallback = normalizeModelId(dispMatch[0].replace(/\s+/g, '-'));
