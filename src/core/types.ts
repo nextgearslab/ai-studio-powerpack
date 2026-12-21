@@ -1,0 +1,284 @@
+import type { AiStudioAdapter } from '../adapters/aistudio/types';
+
+export interface RouteChangeEvent {
+  url: string;
+  pathname: string;
+  search: string;
+  prevUrl: string;
+  prevPathname: string;
+  source: 'pushState' | 'replaceState' | 'popstate' | 'init';
+}
+
+export interface NetRpcCompleteEvent {
+  kind: 'generate' | 'count_tokens' | 'update_prompt';
+  url: string;
+  reqBodyText: string;
+  status: number;
+  resText: string;
+  preDomTokens: number | null;
+  preModel: string | null;
+  chatId: string;
+  chatTitle: string;
+  transport: string;
+}
+
+export interface NetDriveSaveEvent {
+  url: string;
+  reqBodyText: string;
+}
+
+export interface NetHookErrorEvent {
+  transport: string;
+  url: string;
+  message: string;
+}
+
+export interface HookStatsSnapshot {
+  fetchCalls: number;
+  xhrCalls: number;
+  responseStreams: number;
+  responseMethods: number;
+  matchedGen: number;
+  matchedCount: number;
+  matchedUpdate: number;
+  errors: number;
+}
+
+export interface PowerpackEvents {
+  'route:change': RouteChangeEvent;
+  'config:model-changed': { model: string | null };
+  'plugin:toggled': { id: string; enabled: boolean };
+  'plugin:settings-changed': { id: string; settings: Record<string, unknown> };
+  'net:rpc-complete': NetRpcCompleteEvent;
+  'net:drive-save': NetDriveSaveEvent;
+  'net:hook-error': NetHookErrorEvent;
+  'net:stats': HookStatsSnapshot;
+  'ui:open-settings': { pluginId?: string };
+  [customEvent: `custom:${string}`]: unknown;
+}
+
+export interface MainWorldFlags {
+  noIdleMatchMedia: boolean;
+  noIdleKeepAlive: boolean;
+  usageMeterNet: boolean;
+}
+
+export type MainWorldFlagKey = keyof MainWorldFlags;
+
+export interface ToastAction {
+  label: string;
+  onClick: () => void | Promise<void>;
+}
+
+export interface ToastOptions {
+  level?: 'info' | 'warn' | 'error';
+  actions?: ToastAction[];
+  durationMs?: number;
+}
+
+export interface ToolbarButtonDef {
+  id: string;
+  label: string;
+  title?: string;
+  icon?: string;
+  onClick: () => void | Promise<void>;
+}
+
+export interface SelectOption {
+  value: string;
+  label: string;
+}
+
+export type SettingFieldSchema<TSettings extends Record<string, unknown> = Record<string, unknown>> =
+  | {
+      type: 'boolean';
+      key: keyof TSettings & string;
+      label: string;
+      description?: string;
+    }
+  | {
+      type: 'number';
+      key: keyof TSettings & string;
+      label: string;
+      description?: string;
+      min?: number;
+      max?: number;
+      step?: number;
+      unit?: string;
+      control?: 'input' | 'range';
+    }
+  | {
+      type: 'string';
+      key: keyof TSettings & string;
+      label: string;
+      description?: string;
+      placeholder?: string;
+      inputType?: 'text' | 'date';
+    }
+  | {
+      type: 'select';
+      key: keyof TSettings & string;
+      label: string;
+      description?: string;
+      options: SelectOption[] | (() => SelectOption[]);
+    }
+  | {
+      type: 'action';
+      key: string;
+      label: string;
+      description?: string;
+      buttonLabel: string;
+      variant?: 'default' | 'primary' | 'danger';
+      onClick: (ctx: PluginContext<TSettings>) => void | Promise<void>;
+    }
+  | {
+      type: 'info';
+      key: string;
+      label: string;
+      getValue: (ctx: PluginContext<TSettings>) => string | Promise<string>;
+    };
+
+export interface DisposableTracker {
+  setTimeout(fn: () => void, ms: number): number;
+  clearTimeout(id: number): void;
+  setInterval(fn: () => void, ms: number): number;
+  clearInterval(id: number): void;
+  addEventListener<K extends keyof WindowEventMap>(
+    target: Window,
+    type: K,
+    listener: (ev: WindowEventMap[K]) => void,
+    options?: boolean | AddEventListenerOptions
+  ): () => void;
+  addEventListener<K extends keyof DocumentEventMap>(
+    target: Document,
+    type: K,
+    listener: (ev: DocumentEventMap[K]) => void,
+    options?: boolean | AddEventListenerOptions
+  ): () => void;
+  addEventListener(
+    target: EventTarget,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions
+  ): () => void;
+  observeMutations(
+    target: Node,
+    options: MutationObserverInit,
+    callback: MutationCallback
+  ): MutationObserver;
+  createAbortController(): AbortController;
+  track(cleanup: () => void): () => void;
+  disposeAll(): void;
+}
+
+export interface TypedEventBus {
+  on<K extends keyof PowerpackEvents>(
+    event: K,
+    handler: (payload: PowerpackEvents[K]) => void
+  ): () => void;
+  once<K extends keyof PowerpackEvents>(
+    event: K,
+    handler: (payload: PowerpackEvents[K]) => void
+  ): () => void;
+  off<K extends keyof PowerpackEvents>(
+    event: K,
+    handler: (payload: PowerpackEvents[K]) => void
+  ): void;
+  emit<K extends keyof PowerpackEvents>(event: K, payload: PowerpackEvents[K]): void;
+}
+
+export interface MainBridgeClient {
+  setFlag(flag: MainWorldFlagKey, enabled: boolean): void;
+  setFlags(partial: Partial<MainWorldFlags>): void;
+  requestStats(): void;
+}
+
+export interface ScopedPluginStorage<TSettings extends Record<string, unknown>> {
+  getSettings(): Promise<TSettings>;
+  setSettings(partial: Partial<TSettings>): Promise<TSettings>;
+  getData<T>(key: string, fallback: T): Promise<T>;
+  setData<T>(key: string, value: T): Promise<void>;
+  mutateData<T>(key: string, fallback: T, mutator: (current: T) => T | void): Promise<T>;
+  removeData(key: string): Promise<void>;
+  onDataChange<T>(key: string, listener: (next: T | undefined, prev: T | undefined) => void): () => void;
+  onSettingsChange(listener: (next: TSettings, prev: TSettings) => void): () => void;
+  /** Read another plugin's public data key (read-only cross-plugin lookup). */
+  readExternalData<T>(otherPluginId: string, key: string, fallback: T): Promise<T>;
+}
+
+export interface ShadowUiHost {
+  toast(message: string, opts?: ToastOptions): void;
+  mountFloatingPanel(id: string, element: HTMLElement): void;
+  unmountFloatingPanel(id: string): void;
+  registerToolbarButton(def: ToolbarButtonDef): void;
+  unregisterToolbarButton(id: string): void;
+  mountDialog(id: string, dialogEl: HTMLDialogElement): void;
+  unmountDialog(id: string): void;
+  addStyleSheet(id: string, css: string): void;
+  removeStyleSheet(id: string): void;
+  openSettingsDrawer(pluginId?: string): void;
+  closeSettingsDrawer(): void;
+  resetLauncherPosition(): Promise<void>;
+  isOwnNode(node: EventTarget | null): boolean;
+}
+
+export interface PluginLogger {
+  debug(...args: unknown[]): void;
+  info(...args: unknown[]): void;
+  warn(...args: unknown[]): void;
+  error(...args: unknown[]): void;
+}
+
+export interface PluginContext<TSettings extends Record<string, unknown> = Record<string, unknown>> {
+  readonly pluginId: string;
+  readonly bus: TypedEventBus;
+  readonly bridge: MainBridgeClient;
+  readonly storage: ScopedPluginStorage<TSettings>;
+  readonly ui: ShadowUiHost;
+  readonly adapter: AiStudioAdapter;
+  readonly timers: DisposableTracker;
+  readonly logger: PluginLogger;
+}
+
+export interface PowerpackPlugin<TSettings extends Record<string, unknown> = Record<string, unknown>> {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly icon?: string;
+  readonly order?: number;
+  readonly defaultEnabled: boolean;
+  readonly defaultSettings: TSettings;
+  readonly settingsSchema: SettingFieldSchema<TSettings>[];
+  init(ctx: PluginContext<TSettings>): void | Promise<void>;
+  dispose(): void | Promise<void>;
+  onSettingsChange?(next: TSettings, prev: TSettings): void | Promise<void>;
+}
+
+export interface PluginRegistryEntry {
+  id: string;
+  name: string;
+  description: string;
+  icon?: string;
+  order: number;
+  defaultEnabled: boolean;
+}
+
+export interface PluginRuntimeInfo {
+  id: string;
+  status: 'active' | 'disabled' | 'error';
+  errorMessage?: string;
+}
+
+export const STORAGE_KEYS = {
+  ENABLED_MAP: 'aispp:enabled',
+  REGISTRY: 'aispp:registry',
+  MIGRATED_V1: 'aispp:migrated_v1',
+  LAUNCHER_POS: 'aispp:ui:launcher_pos',
+  settingsKey: (pluginId: string) => `aispp:settings:${pluginId}`,
+  dataKey: (pluginId: string, key: string) => `aispp:data:${pluginId}:${key}`,
+} as const;
+
+export const LOCAL_MIRROR_KEYS = {
+  FAST_MODEL_REDIRECT: '__aispp_fast_model_redirect',
+  MAIN_FLAGS: '__aispp_main_flags',
+} as const;

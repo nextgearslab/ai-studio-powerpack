@@ -1,0 +1,268 @@
+export const USAGE_METER_CSS = `
+.asum-hud {
+  position: fixed;
+  bottom: 16px;
+  right: 16px;
+  z-index: 2147483628;
+  background: rgba(24, 25, 28, 0.94);
+  backdrop-filter: blur(10px);
+  color: #e8eaed;
+  border: 1px solid #3c4043;
+  border-radius: 12px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  font-family: var(--aispp-font);
+  font-size: 12px;
+  min-width: 248px;
+  max-width: 310px;
+  user-select: none;
+  transition: border-color 0.2s;
+}
+.asum-hud:hover { border-color: #8ab4f8; }
+.asum-hud.asum-collapsed { min-width: auto; padding: 6px 10px; }
+
+.asum-hud-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px 5px;
+  cursor: grab;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  gap: 8px;
+  touch-action: none;
+}
+.asum-hud-head:active { cursor: grabbing; }
+.asum-hud-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  font-size: 12px;
+  color: #e8eaed;
+}
+.asum-dot {
+  width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0;
+}
+.asum-dot-ok { background: #81c995; box-shadow: 0 0 6px #81c995; }
+.asum-dot-warn { background: #fdd663; box-shadow: 0 0 6px #fdd663; }
+.asum-dot-crit { background: #f28b82; box-shadow: 0 0 6px #f28b82; }
+.asum-hud-body {
+  padding: 8px 10px 9px;
+  cursor: pointer;
+}
+.asum-hud-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.asum-mono {
+  font-family: var(--aispp-mono);
+  font-variant-numeric: tabular-nums;
+}
+.asum-bar-track {
+  width: 100%;
+  height: 7px;
+  background: #2d2f34;
+  border-radius: 99px;
+  overflow: hidden;
+  margin: 4px 0 6px;
+}
+.asum-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  transition: width 0.25s ease;
+}
+.asum-fill-ok { background: linear-gradient(90deg, #4285f4, #8ab4f8); }
+.asum-fill-warn { background: linear-gradient(90deg, #f9ab00, #fdd663); }
+.asum-fill-crit { background: linear-gradient(90deg, #ea4335, #f28b82); }
+.asum-muted { color: #9aa0a6; font-size: 11px; }
+.asum-icon-btn {
+  background: transparent;
+  border: none;
+  color: #9aa0a6;
+  cursor: pointer;
+  font-size: 13px;
+  padding: 2px 5px;
+  border-radius: 6px;
+  line-height: 1;
+}
+.asum-icon-btn:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+
+/* Native Modal Dashboard Dialog */
+dialog.asum-modal-dialog {
+  width: min(960px, 96vw);
+  max-height: 90dvh;
+  background: #18191c;
+  color: #e8eaed;
+  border: 1px solid #3c4043;
+  border-radius: 16px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+  font-size: 13px;
+  display: none;
+  flex-direction: column;
+  overflow: hidden;
+}
+dialog.asum-modal-dialog[open] {
+  display: flex;
+}
+
+.asum-m-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid #2d2f34;
+  background: #1e1f23;
+  gap: 12px;
+}
+.asum-m-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.asum-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #2a3140;
+  color: #8ab4f8;
+}
+.asum-badge-green { background: #1e3326; color: #81c995; }
+.asum-badge-amber { background: #3b2f16; color: #fdd663; }
+.asum-badge-red { background: #3d2020; color: #f28b82; }
+
+.asum-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 18px 0;
+  border-bottom: 1px solid #2d2f34;
+  background: #1b1c20;
+  overflow-x: auto;
+}
+.asum-tab {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: #9aa0a6;
+  padding: 8px 14px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.asum-tab:hover { color: #e8eaed; }
+.asum-tab.active { color: #8ab4f8; border-bottom-color: #8ab4f8; }
+
+.asum-m-content {
+  padding: 16px 18px;
+  overflow-y: auto;
+  flex: 1;
+}
+.asum-card {
+  background: #202126;
+  border: 1px solid #303238;
+  border-radius: 12px;
+  padding: 14px;
+  margin-bottom: 14px;
+}
+.asum-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #e8eaed;
+  margin-bottom: 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.asum-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.asum-stat-box {
+  background: #26282e;
+  border: 1px solid #33363e;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.asum-stat-label { font-size: 11px; color: #9aa0a6; margin-bottom: 4px; }
+.asum-stat-val { font-size: 17px; font-weight: 600; color: #fff; }
+
+.asum-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.asum-table th {
+  text-align: left;
+  color: #9aa0a6;
+  font-weight: 500;
+  padding: 7px 8px;
+  border-bottom: 1px solid #33363e;
+  white-space: nowrap;
+}
+.asum-table td {
+  padding: 7px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  vertical-align: middle;
+}
+.asum-table tr:hover td { background: rgba(255, 255, 255, 0.03); }
+.asum-num { text-align: right !important; }
+
+.asum-btn {
+  background: #2b2d33;
+  color: #e8eaed;
+  border: 1px solid #3f424a;
+  border-radius: 8px;
+  padding: 6px 11px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.asum-btn:hover { background: #363942; border-color: #5f6368; }
+.asum-btn-primary { background: #1a73e8; border-color: #1a73e8; color: #fff; }
+.asum-btn-primary:hover { background: #2b7de9; }
+.asum-btn-danger { background: #4a2323; border-color: #7d3232; color: #f28b82; }
+.asum-btn-danger:hover { background: #5e2a2a; }
+.asum-btn-sm { padding: 3px 8px; font-size: 11px; border-radius: 6px; }
+
+.asum-input, .asum-select {
+  background: #141518;
+  color: #e8eaed;
+  border: 1px solid #3c4043;
+  border-radius: 8px;
+  padding: 6px 9px;
+  font-size: 12px;
+}
+.asum-flex { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.asum-meter-item {
+  padding: 10px 12px;
+  background: #25272d;
+  border: 1px solid #32353d;
+  border-radius: 10px;
+  margin-bottom: 8px;
+}
+.asum-meter-item.locked { border-color: #f28b82; background: #2d2022; }
+
+.asum-form-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  gap: 12px;
+}
+`;

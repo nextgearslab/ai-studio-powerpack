@@ -1,0 +1,1554 @@
+import type { ToastOptions } from '../../core/types';
+import { clearChildren, h } from '../../core/ui/dom';
+import {
+  computeAnalytics,
+  recomputeLearnedCapsFromLockouts,
+  resolveCapForModel,
+} from './analytics';
+import {
+  buildLockoutMarkdownTable,
+  downloadTextFile,
+  exportDailyCsv,
+  exportTurnsCsv,
+} from './exporter';
+import { parseDrivePromptJson } from './parsers';
+import {
+  createEmptyMeterState,
+  DEFAULT_PLAN_CAPS,
+  getModelRates,
+  normalizeMeterState,
+  normalizeModel,
+} from './pricing';
+import { fmtInt, fmtM, fmtUsd, getResetCountdown, weekdayLabelFromDayStr } from './timezone';
+import { statusColorsForPct, type DashboardTab } from './hud';
+import type {
+  AnalyticsSnapshot,
+  DebugWireEntry,
+  MeterHookStats,
+  PlanTier,
+  ResolvedCap,
+  TimezoneMode,
+  TurnRecord,
+  UsageMeterState,
+} from './types';
+
+export interface DashboardCallbacks {
+  getState: () => UsageMeterState;
+  getDebugLog: () => DebugWireEntry[];
+  getHookStats: () => MeterHookStats;
+  mutateState: (fn: (st: UsageMeterState) => void) => Promise<UsageMeterState>;
+  recordManualLockout: (model: string) => void;
+  syncPlanFromDom: (force: boolean) => PlanTier | null;
+  getDomDiagnostics: () => {
+    plan: PlanTier | null;
+    model: string;
+    tokens: number | null;
+    chatId: string;
+  };
+  requestMainStats: () => void;
+  toast: (msg: string, opts?: ToastOptions) => void;
+}
+
+export class UsageMeterDashboard {
+  private readonly cb: DashboardCallbacks;
+  private dialogEl: HTMLDialogElement | null = null;
+  private activeTab: DashboardTab = 'live';
+
+  constructor(cb: DashboardCallbacks) {
+    this.cb = cb;
+  }
+
+  getDialog(): HTMLDialogElement {
+    if (!this.dialogEl) {
+      const dlg = h('dialog', {
+        className: 'aispp-dialog asum-modal-dialog',
+        'aria-labelledby': 'asum-modal-title',
+        closedby: 'any',
+      });
+
+      if (!('closedBy' in HTMLDialogElement.prototype)) {
+        let pressedOutside = false;
+        const isOutside = (e: PointerEvent) => {
+          const r = dlg.getBoundingClientRect();
+          return (
+            e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
+          );
+        };
+        dlg.addEventListener('pointerdown', (e) => {
+          pressedOutside = isOutside(e);
+        });
+        dlg.addEventListener('pointerup', (e) => {
+          if (pressedOutside && isOutside(e)) dlg.close();
+        });
+      }
+
+      this.dialogEl = dlg;
+    }
+    return this.dialogEl;
+  }
+
+  isOpen(): boolean {
+    return Boolean(this.dialogEl?.open);
+  }
+
+  getActiveTab(): DashboardTab {
+    return this.activeTab;
+  }
+
+  open(tab: DashboardTab = 'live'): void {
+    this.activeTab = tab;
+    const dlg = this.getDialog();
+    if (tab === 'tools') this.cb.requestMainStats();
+    this.render();
+    if (!dlg.open) {
+      dlg.showModal();
+    }
+  }
+
+  close(): void {
+    if (this.dialogEl?.open) {
+      this.dialogEl.close();
+    }
+  }
+
+  render(): void {
+    if (!this.dialogEl) return;
+    const state = this.cb.getState();
+    const an = computeAnalytics(state);
+    const settings = state.settings;
+
+    clearChildren(this.dialogEl);
+
+    const header = h(
+      'div',
+      { className: 'asum-m-header' },
+      h(
+        'h1',
+        { id: 'asum-modal-title', className: 'asum-m-title' },
+        h('span', {}, 'AI Studio Usage Meter'),
+        h(
+          'span',
+          { className: 'asum-badge' },
+          `${settings.plan} • ${an.today} ${an.reset.isWeekend ? 'Wkend' : 'Wkday'}`
+        ),
+        h('span', { className: 'asum-muted asum-mono' }, `Resets in ${an.reset.text} (Pacific)`)
+      ),
+      h(
+        'div',
+        { className: 'asum-flex' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'asum-btn asum-btn-sm',
+            onClick: () => {
+              void this.cb.mutateState((st) => {
+                st.settings.primaryMetric = st.settings.primaryMetric === 'raw' ? 'w5' : 'raw';
+              });
+            },
+          },
+          settings.primaryMetric === 'raw'
+            ? 'Bar: Raw Total (Switch to 5x)'
+            : 'Bar: 5x Weighted (Switch to Raw)'
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'asum-icon-btn',
+            style: { fontSize: '18px' },
+            'aria-label': 'Close Usage Meter',
+            autofocus: true,
+            onClick: () => this.close(),
+          },
+          '✕'
+        )
+      )
+    );
+
+    const tabDefs: Array<[DashboardTab, string]> = [
+      ['live', 'Live Today Meter'],
+      ['caps', `Learned Caps & Lockouts (${state.lockouts.filter((x) => !x.ignored).length})`],
+      ['history', 'History & Billing Audit'],
+      ['tools', 'Import / Export & Debug'],
+      ['settings', 'Settings'],
+    ];
+
+    const tabsBar = h(
+      'div',
+      { className: 'asum-tabs', role: 'tablist' },
+      tabDefs.map(([id, label]) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            role: 'tab',
+            'aria-selected': String(this.activeTab === id),
+            className: `asum-tab ${this.activeTab === id ? 'active' : ''}`,
+            onClick: () => {
+              this.activeTab = id;
+              if (id === 'tools') this.cb.requestMainStats();
+              this.render();
+            },
+          },
+          label
+        )
+      )
+    );
+
+    const content = h('div', { className: 'asum-m-content' });
+    if (this.activeTab === 'live') this.renderTabLive(content, state, an);
+    else if (this.activeTab === 'caps') this.renderTabCaps(content, state, an);
+    else if (this.activeTab === 'history') this.renderTabHistory(content, state, an);
+    else if (this.activeTab === 'tools') this.renderTabTools(content, state, an);
+    else this.renderTabSettings(content, state);
+
+    this.dialogEl.append(header, tabsBar, content);
+  }
+
+  private renderTabLive(
+    container: HTMLElement,
+    state: UsageMeterState,
+    an: AnalyticsSnapshot
+  ): void {
+    const settings = state.settings;
+    const useW5 = settings.primaryMetric === 'w5';
+    const models = Object.keys(an.todayByModel).sort(
+      (a, b) => an.todayByModel[b].rawTok - an.todayByModel[a].rawTok
+    );
+
+    container.appendChild(
+      h(
+        'div',
+        { className: 'asum-grid-4' },
+        h(
+          'div',
+          { className: 'asum-stat-box' },
+          h('div', { className: 'asum-stat-label' }, 'Today Combined Raw'),
+          h('div', { className: 'asum-stat-val asum-mono' }, fmtM(an.todayCombined.rawTok)),
+          h(
+            'div',
+            { className: 'asum-muted asum-mono' },
+            `5x Weighted: ${fmtM(an.todayCombined.w5Tok)}`
+          )
+        ),
+        h(
+          'div',
+          { className: 'asum-stat-box' },
+          h('div', { className: 'asum-stat-label' }, 'Today Token Split'),
+          h('div', { className: 'asum-stat-val asum-mono' }, `${fmtM(an.todayCombined.inTok)} in`),
+          h(
+            'div',
+            { className: 'asum-muted asum-mono' },
+            `${fmtM(an.todayCombined.outTok)} out + ${fmtM(an.todayCombined.thinkTok)} think`
+          )
+        ),
+        h(
+          'div',
+          { className: 'asum-stat-box' },
+          h('div', { className: 'asum-stat-label' }, 'Activity Today'),
+          h('div', { className: 'asum-stat-val asum-mono' }, `${an.todayCombined.turns} turns`),
+          h(
+            'div',
+            { className: 'asum-muted' },
+            `${an.todayCombined.chats.size} chats • ${an.todayCombined.safetyBlocks} safety • ${an.todayCombined.crashes} 5xx`
+          )
+        ),
+        h(
+          'div',
+          { className: 'asum-stat-box' },
+          h('div', { className: 'asum-stat-label' }, 'Est. API Value Today'),
+          h('div', { className: 'asum-stat-val asum-mono' }, fmtUsd(an.todayCombined.costUncached)),
+          h(
+            'div',
+            { className: 'asum-muted asum-mono' },
+            `~75% cache: ${fmtUsd(an.todayCombined.costCached75)}`
+          )
+        )
+      )
+    );
+
+    const metersCard = h(
+      'div',
+      { className: 'asum-card' },
+      h(
+        'div',
+        { className: 'asum-card-title' },
+        h('span', {}, `Per-Model Daily Usage (${an.today} Pacific • Separate Caps)`),
+        h('span', { className: 'asum-muted' }, `Showing ${useW5 ? '5x Weighted' : 'Raw Total'} bars`)
+      )
+    );
+
+    if (models.length === 0) {
+      metersCard.appendChild(
+        h(
+          'div',
+          { className: 'asum-muted', style: { padding: '12px 0' } },
+          '0.0% used across all models so far today. Send a prompt in AI Studio and it will appear here automatically with per-turn model tracking.'
+        )
+      );
+    } else {
+      for (const m of models) {
+        const s = an.todayByModel[m];
+        const cap = resolveCapForModel(state, settings.plan, m, an.reset.isWeekend);
+        const used = useW5 ? s.w5Tok : s.rawTok;
+        const limit = useW5 ? cap.weighted : cap.raw;
+        const pct = limit > 0 ? (used / limit) * 100 : 0;
+        const remRaw = Math.max(cap.raw - s.rawTok, 0);
+        const w5Pct = cap.weighted > 0 ? (s.w5Tok / cap.weighted) * 100 : 0;
+        const rawPct = cap.raw > 0 ? (s.rawTok / cap.raw) * 100 : 0;
+        const isLocked = an.lockedToday.has(m);
+        const colors = statusColorsForPct(pct, isLocked);
+
+        const capBadgeClass = cap.source.startsWith('Learned')
+          ? 'asum-badge asum-badge-green'
+          : cap.source === 'Custom'
+            ? 'asum-badge asum-badge-amber'
+            : 'asum-badge';
+
+        metersCard.appendChild(
+          h(
+            'div',
+            { className: `asum-meter-item ${isLocked ? 'locked' : ''}` },
+            h(
+              'div',
+              { className: 'asum-flex', style: { justifyContent: 'space-between', marginBottom: '4px' } },
+              h(
+                'div',
+                { className: 'asum-flex' },
+                h('strong', { style: { fontSize: '13.5px' } }, (isLocked ? '🔒 ' : '') + m),
+                h('span', { className: capBadgeClass }, cap.source),
+                isLocked ? h('span', { className: 'asum-badge asum-badge-red' }, 'LOCKED TODAY') : null
+              ),
+              h(
+                'div',
+                { className: 'asum-flex' },
+                h(
+                  'span',
+                  { className: 'asum-mono', style: { fontWeight: '600', fontSize: '13px' } },
+                  `${pct.toFixed(1)}%`
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'asum-btn asum-btn-sm',
+                    title: "Snapshot current usage as today's learned daily lockout cap for this model",
+                    onClick: () => this.cb.recordManualLockout(m),
+                  },
+                  '🔒 Hit Limit Now'
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'asum-btn asum-btn-sm',
+                    onClick: () => this.promptEditModelCap(settings.plan, m, cap),
+                  },
+                  'Edit Cap'
+                )
+              )
+            ),
+            h(
+              'div',
+              { className: 'asum-bar-track', style: { height: '9px' } },
+              h('div', {
+                className: `asum-bar-fill ${colors.fill}`,
+                style: { width: `${Math.min(pct, 100)}%` },
+              })
+            ),
+            h(
+              'div',
+              {
+                className: 'asum-flex asum-muted asum-mono',
+                style: { justifyContent: 'space-between', marginTop: '4px' },
+              },
+              h(
+                'span',
+                {},
+                `Raw: ${fmtM(s.rawTok)} / ${fmtM(cap.raw)} (${rawPct.toFixed(1)}%) • ~${fmtM(remRaw)} left`
+              ),
+              h('span', {}, `5x: ${fmtM(s.w5Tok)} / ${fmtM(cap.weighted)} (${w5Pct.toFixed(1)}%)`)
+            ),
+            h(
+              'div',
+              {
+                className: 'asum-flex asum-muted asum-mono',
+                style: { justifyContent: 'space-between', marginTop: '2px' },
+              },
+              h(
+                'span',
+                {},
+                `In: ${fmtInt(s.inTok)} | Out: ${fmtInt(s.outTok)} | Think: ${fmtInt(s.thinkTok)}`
+              ),
+              h('span', {}, `${s.turns} turns • ${s.chats.size} chats • API ${fmtUsd(s.costUncached)}`)
+            )
+          )
+        );
+      }
+    }
+    container.appendChild(metersCard);
+
+    const turnsCard = h(
+      'div',
+      { className: 'asum-card' },
+      h(
+        'div',
+        { className: 'asum-card-title' },
+        h('span', {}, `Today's Per-Turn Log (${an.todayTurns.length})`),
+        h('span', { className: 'asum-muted' }, 'Exact model captured per turn')
+      )
+    );
+
+    if (an.todayTurns.length === 0) {
+      turnsCard.appendChild(h('div', { className: 'asum-muted' }, 'No turns recorded yet today.'));
+    } else {
+      turnsCard.appendChild(
+        h(
+          'table',
+          { className: 'asum-table' },
+          h(
+            'thead',
+            {},
+            h(
+              'tr',
+              {},
+              h('th', {}, 'Time'),
+              h('th', {}, 'Model'),
+              h('th', { className: 'asum-num' }, 'Input'),
+              h('th', { className: 'asum-num' }, 'Out'),
+              h('th', { className: 'asum-num' }, 'Think'),
+              h('th', { className: 'asum-num' }, 'Raw'),
+              h('th', {}, 'Status / Src'),
+              h('th', {}, '')
+            )
+          ),
+          h(
+            'tbody',
+            {},
+            an.todayTurns.slice(0, 60).map((t) => {
+              const raw = (t.inTok || 0) + (t.outTok || 0) + (t.thinkTok || 0);
+              const timeStr = new Date(t.ts).toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+              });
+              const stBadge =
+                t.status === 'safety_block'
+                  ? h('span', { className: 'asum-badge asum-badge-amber' }, 'safety')
+                  : t.status === 'crash_5xx'
+                    ? h('span', { className: 'asum-badge asum-badge-red' }, t.note || '5xx')
+                    : h('span', { className: 'asum-badge asum-badge-green' }, 'ok');
+              return h(
+                'tr',
+                {},
+                h('td', { className: 'asum-mono asum-muted' }, timeStr),
+                h('td', {}, t.model),
+                h('td', { className: 'asum-num asum-mono' }, fmtInt(t.inTok)),
+                h('td', { className: 'asum-num asum-mono' }, fmtInt(t.outTok)),
+                h('td', { className: 'asum-num asum-mono' }, fmtInt(t.thinkTok)),
+                h('td', { className: 'asum-num asum-mono' }, fmtInt(raw)),
+                h(
+                  'td',
+                  {},
+                  h(
+                    'div',
+                    { className: 'asum-flex', style: { gap: '4px' } },
+                    stBadge,
+                    h('span', { className: 'asum-muted' }, t.source)
+                  )
+                ),
+                h(
+                  'td',
+                  {},
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'asum-icon-btn',
+                      title: 'Delete turn',
+                      onClick: () => {
+                        void this.cb.mutateState((st) => {
+                          st.turns = st.turns.filter((x) => x.id !== t.id);
+                        });
+                      },
+                    },
+                    '🗑'
+                  )
+                )
+              );
+            })
+          )
+        )
+      );
+    }
+    container.appendChild(turnsCard);
+  }
+
+  private promptEditModelCap(plan: string, model: string, currentCap: ResolvedCap): void {
+    const rawStr = window.prompt(
+      `Custom RAW daily cap for ${model} on ${plan} (in millions, e.g. 11.3 — leave blank to clear override):`,
+      (currentCap.raw / 1_000_000).toFixed(2)
+    );
+    if (rawStr === null) return;
+    const key = `${plan.toUpperCase()}::${normalizeModel(model)}`;
+    if (rawStr.trim() === '') {
+      void this.cb.mutateState((st) => {
+        delete st.customCaps[key];
+      });
+      this.cb.toast(`Cleared custom override for ${model}`, { level: 'info' });
+      return;
+    }
+    const rawM = parseFloat(rawStr);
+    if (!Number.isFinite(rawM) || rawM <= 0) return;
+    const w5Str = window.prompt(
+      `Custom 5x WEIGHTED daily cap for ${model} on ${plan} (in millions):`,
+      (rawM * 1.22).toFixed(2)
+    );
+    const parsedW5 = w5Str ? parseFloat(w5Str) : NaN;
+    const w5M = Number.isFinite(parsedW5) && parsedW5 > 0 ? parsedW5 : rawM * 1.22;
+    void this.cb.mutateState((st) => {
+      st.customCaps[key] = {
+        raw: Math.round(rawM * 1_000_000),
+        weighted: Math.round(w5M * 1_000_000),
+      };
+    });
+  }
+
+  private renderTabCaps(
+    container: HTMLElement,
+    state: UsageMeterState,
+    an: AnalyticsSnapshot
+  ): void {
+    const settings = state.settings;
+    const modelSet = new Set<string>([
+      ...Object.keys(an.byModel),
+      ...Object.keys(an.todayByModel),
+      ...state.lockouts.map((l) => normalizeModel(l.model)),
+      ...Object.keys(state.customCaps)
+        .map((k) => k.split('::')[1])
+        .filter((x): x is string => Boolean(x)),
+    ]);
+    modelSet.delete('unknown');
+    const allModels = Array.from(modelSet).sort();
+
+    const learnedCard = h(
+      'div',
+      { className: 'asum-card' },
+      h(
+        'div',
+        { className: 'asum-card-title' },
+        h('span', {}, `Active & Learned Daily Caps (${settings.plan} Plan)`),
+        h('span', { className: 'asum-muted' }, 'Weekday & Weekend caps are learned independently')
+      )
+    );
+
+    if (allModels.length === 0) {
+      learnedCard.appendChild(h('div', { className: 'asum-muted' }, 'No models tracked yet.'));
+    } else {
+      const p = settings.plan.toUpperCase();
+      learnedCard.appendChild(
+        h(
+          'table',
+          { className: 'asum-table' },
+          h(
+            'thead',
+            {},
+            h(
+              'tr',
+              {},
+              h('th', {}, 'Model'),
+              h('th', {}, 'Weekday Learned'),
+              h('th', {}, 'Weekend Learned'),
+              h('th', {}, 'Custom Override'),
+              h('th', {}, 'Active Today'),
+              h('th', {}, '')
+            )
+          ),
+          h(
+            'tbody',
+            {},
+            allModels.map((m) => {
+              const wkday = state.learnedCaps[`${p}::${m}::wkday`];
+              const wkend = state.learnedCaps[`${p}::${m}::wkend`];
+              const custom = state.customCaps[`${p}::${m}`];
+              const active = resolveCapForModel(state, p, m, an.reset.isWeekend);
+              return h(
+                'tr',
+                {},
+                h('td', { style: { fontWeight: '500' } }, m),
+                h(
+                  'td',
+                  { className: 'asum-mono' },
+                  wkday ? `${fmtM(wkday.raw)} / ${fmtM(wkday.weighted)} 5x (n=${wkday.samples})` : '—'
+                ),
+                h(
+                  'td',
+                  { className: 'asum-mono' },
+                  wkend ? `${fmtM(wkend.raw)} / ${fmtM(wkend.weighted)} 5x (n=${wkend.samples})` : '—'
+                ),
+                h(
+                  'td',
+                  { className: 'asum-mono' },
+                  custom ? `${fmtM(custom.raw)} / ${fmtM(custom.weighted)} 5x` : '—'
+                ),
+                h('td', { className: 'asum-mono' }, `${fmtM(active.raw)} (${active.source})`),
+                h(
+                  'td',
+                  {},
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'asum-btn asum-btn-sm',
+                      onClick: () => this.promptEditModelCap(p, m, active),
+                    },
+                    'Set Custom'
+                  )
+                )
+              );
+            })
+          )
+        )
+      );
+    }
+    container.appendChild(learnedCard);
+
+    const activeLockouts = state.lockouts.slice().sort((a, b) => b.ts - a.ts);
+    const lockCard = h(
+      'div',
+      { className: 'asum-card' },
+      h(
+        'div',
+        { className: 'asum-card-title' },
+        h('span', {}, `Recorded Daily Lockouts (${activeLockouts.filter((x) => !x.ignored).length})`),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'asum-btn asum-btn-sm',
+            onClick: () => {
+              void navigator.clipboard?.writeText(buildLockoutMarkdownTable(state));
+              this.cb.toast('Copied Markdown table to clipboard!', { level: 'info', durationMs: 3000 });
+            },
+          },
+          '📋 Copy Markdown Table'
+        )
+      )
+    );
+
+    if (activeLockouts.length === 0) {
+      lockCard.appendChild(
+        h(
+          'div',
+          { className: 'asum-muted' },
+          'No lockouts recorded yet. Whenever AI Studio triggers a daily limit (429 / lockout dialog) or you click "Hit Limit Now", it will be logged here and used to calibrate your progress bars.'
+        )
+      );
+    } else {
+      lockCard.appendChild(
+        h(
+          'table',
+          { className: 'asum-table' },
+          h(
+            'thead',
+            {},
+            h(
+              'tr',
+              {},
+              h('th', {}, 'Date (PST)'),
+              h('th', {}, 'Plan'),
+              h('th', {}, 'Model'),
+              h('th', { className: 'asum-num' }, 'Chats / Turns'),
+              h('th', { className: 'asum-num' }, 'Raw Total'),
+              h('th', { className: 'asum-num' }, '5x Weighted'),
+              h('th', { className: 'asum-num' }, 'Next Rejected'),
+              h('th', {}, 'Trigger'),
+              h('th', {}, '')
+            )
+          ),
+          h(
+            'tbody',
+            {},
+            activeLockouts.map((lo) =>
+              h(
+                'tr',
+                { style: lo.ignored ? { opacity: '0.45', textDecoration: 'line-through' } : {} },
+                h('td', { className: 'asum-mono' }, `${lo.pstDay} (${lo.dayOfWeek})`),
+                h('td', {}, lo.plan),
+                h('td', {}, lo.model),
+                h('td', { className: 'asum-num asum-mono' }, `${lo.chats} / ${lo.turns}`),
+                h('td', { className: 'asum-num asum-mono' }, fmtM(lo.rawTok)),
+                h('td', { className: 'asum-num asum-mono' }, fmtM(lo.w5Tok)),
+                h(
+                  'td',
+                  { className: 'asum-num asum-mono asum-muted' },
+                  lo.attemptedInTok ? fmtM(lo.attemptedInTok) : '—'
+                ),
+                h('td', { className: 'asum-muted' }, lo.triggerSource),
+                h(
+                  'td',
+                  {},
+                  h(
+                    'div',
+                    { className: 'asum-flex', style: { gap: '4px' } },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'asum-btn asum-btn-sm',
+                        onClick: () => {
+                          void this.cb.mutateState((st) => {
+                            const target = st.lockouts.find((x) => x.id === lo.id);
+                            if (target) target.ignored = !target.ignored;
+                            recomputeLearnedCapsFromLockouts(st);
+                          });
+                        },
+                      },
+                      lo.ignored ? 'Restore' : 'Ignore'
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'asum-icon-btn',
+                        title: 'Delete',
+                        onClick: () => {
+                          void this.cb.mutateState((st) => {
+                            st.lockouts = st.lockouts.filter((x) => x.id !== lo.id);
+                            recomputeLearnedCapsFromLockouts(st);
+                          });
+                        },
+                      },
+                      '🗑'
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      );
+    }
+    container.appendChild(lockCard);
+  }
+
+  private renderTabHistory(
+    container: HTMLElement,
+    state: UsageMeterState,
+    an: AnalyticsSnapshot
+  ): void {
+    const settings = state.settings;
+    const planCap = settings.planCaps[settings.plan] || DEFAULT_PLAN_CAPS.ULTRA;
+    const projUncached = (an.inCycle.costUncached / an.daysElapsed) * 30;
+    const projCached = (an.inCycle.costCached75 / an.daysElapsed) * 30;
+
+    container.appendChild(
+      h(
+        'div',
+        { className: 'asum-card' },
+        h(
+          'div',
+          { className: 'asum-card-title' },
+          h('span', {}, `Billing Cycle Audit — ${settings.plan} (${fmtUsd(planCap.monthlyUsd)}/mo)`),
+          h(
+            'span',
+            { className: 'asum-muted' },
+            `Since ${settings.billingStart} (Day ${an.daysElapsed}/30 • ${an.activeCycleDays} active days)`
+          )
+        ),
+        h(
+          'div',
+          { className: 'asum-grid-4', style: { marginBottom: '0' } },
+          h(
+            'div',
+            { className: 'asum-stat-box' },
+            h('div', { className: 'asum-stat-label' }, 'Cycle Combined Tokens'),
+            h('div', { className: 'asum-stat-val asum-mono' }, fmtM(an.inCycle.rawTok)),
+            h(
+              'div',
+              { className: 'asum-muted asum-mono' },
+              `${an.inCycle.turns} turns • ${an.inCycle.chats.size} chats`
+            )
+          ),
+          h(
+            'div',
+            { className: 'asum-stat-box' },
+            h('div', { className: 'asum-stat-label' }, 'API Value (Uncached)'),
+            h('div', { className: 'asum-stat-val asum-mono' }, fmtUsd(an.inCycle.costUncached)),
+            h('div', { className: 'asum-muted asum-mono' }, `30d pace: ${fmtUsd(projUncached)}/mo`)
+          ),
+          h(
+            'div',
+            { className: 'asum-stat-box' },
+            h('div', { className: 'asum-stat-label' }, 'API Value (~75% Cache)'),
+            h('div', { className: 'asum-stat-val asum-mono' }, fmtUsd(an.inCycle.costCached75)),
+            h('div', { className: 'asum-muted asum-mono' }, `30d pace: ${fmtUsd(projCached)}/mo`)
+          ),
+          h(
+            'div',
+            { className: 'asum-stat-box' },
+            h('div', { className: 'asum-stat-label' }, `Pre-${settings.billingStart} History`),
+            h('div', { className: 'asum-stat-val asum-mono' }, fmtUsd(an.preCycle.costUncached)),
+            h(
+              'div',
+              { className: 'asum-muted asum-mono' },
+              `${an.preCycle.turns} turns • ${fmtM(an.preCycle.rawTok)}`
+            )
+          )
+        )
+      )
+    );
+
+    const sortedDays = Object.keys(an.daily).sort().reverse().slice(0, 60);
+    const dailyCard = h(
+      'div',
+      { className: 'asum-card' },
+      h(
+        'div',
+        { className: 'asum-card-title' },
+        h('span', {}, `Daily Usage in Pacific Time (* = in billing cycle since ${settings.billingStart})`),
+        h('span', { className: 'asum-muted' }, `${sortedDays.length} days`)
+      )
+    );
+    if (sortedDays.length === 0) {
+      dailyCard.appendChild(h('div', { className: 'asum-muted' }, 'No daily history yet.'));
+    } else {
+      dailyCard.appendChild(
+        h(
+          'table',
+          { className: 'asum-table' },
+          h(
+            'thead',
+            {},
+            h(
+              'tr',
+              {},
+              h('th', {}, 'Date (PST)'),
+              h('th', { className: 'asum-num' }, 'Chats'),
+              h('th', { className: 'asum-num' }, 'Turns'),
+              h('th', { className: 'asum-num' }, 'Input Tok'),
+              h('th', { className: 'asum-num' }, 'Out Tok'),
+              h('th', { className: 'asum-num' }, 'Think Tok'),
+              h('th', { className: 'asum-num' }, 'API (NoC)'),
+              h('th', { className: 'asum-num' }, 'API (75%C)')
+            )
+          ),
+          h(
+            'tbody',
+            {},
+            sortedDays.map((day) => {
+              const d = an.daily[day];
+              const mark = day >= settings.billingStart ? '*' : '';
+              const wk = weekdayLabelFromDayStr(day).name;
+              return h(
+                'tr',
+                {},
+                h('td', { className: 'asum-mono' }, `${day}${mark} (${wk})`),
+                h('td', { className: 'asum-num asum-mono' }, d.chats.size),
+                h('td', { className: 'asum-num asum-mono' }, d.turns),
+                h('td', { className: 'asum-num asum-mono' }, fmtInt(d.inTok)),
+                h('td', { className: 'asum-num asum-mono' }, fmtInt(d.outTok)),
+                h('td', { className: 'asum-num asum-mono' }, fmtInt(d.thinkTok)),
+                h('td', { className: 'asum-num asum-mono' }, fmtUsd(d.costUncached)),
+                h('td', { className: 'asum-num asum-mono' }, fmtUsd(d.costCached75))
+              );
+            })
+          )
+        )
+      );
+    }
+    container.appendChild(dailyCard);
+
+    const sortedWeeks = Object.keys(an.weekly).sort().reverse();
+    if (sortedWeeks.length > 0) {
+      const wkCard = h(
+        'div',
+        { className: 'asum-card' },
+        h('div', { className: 'asum-card-title' }, h('span', {}, 'Weekly Usage')),
+        h(
+          'table',
+          { className: 'asum-table' },
+          h(
+            'thead',
+            {},
+            h(
+              'tr',
+              {},
+              h('th', {}, 'Week'),
+              h('th', { className: 'asum-num' }, 'Chats'),
+              h('th', { className: 'asum-num' }, 'Turns'),
+              h('th', { className: 'asum-num' }, 'Input Tok'),
+              h('th', { className: 'asum-num' }, 'Out + Think'),
+              h('th', { className: 'asum-num' }, 'API (NoC)'),
+              h('th', { className: 'asum-num' }, 'API (75%C)')
+            )
+          ),
+          h(
+            'tbody',
+            {},
+            sortedWeeks.map((wk) => {
+              const w = an.weekly[wk];
+              return h(
+                'tr',
+                {},
+                h('td', { className: 'asum-mono' }, wk),
+                h('td', { className: 'asum-num asum-mono' }, w.chats.size),
+                h('td', { className: 'asum-num asum-mono' }, w.turns),
+                h('td', { className: 'asum-num asum-mono' }, fmtInt(w.inTok)),
+                h('td', { className: 'asum-num asum-mono' }, fmtInt(w.outTok + w.thinkTok)),
+                h('td', { className: 'asum-num asum-mono' }, fmtUsd(w.costUncached)),
+                h('td', { className: 'asum-num asum-mono' }, fmtUsd(w.costCached75))
+              );
+            })
+          )
+        )
+      );
+      container.appendChild(wkCard);
+    }
+
+    const modelEntries = Object.entries(an.byModel).sort(
+      (a, b) => b[1].costUncached - a[1].costUncached
+    );
+    if (modelEntries.length > 0) {
+      container.appendChild(
+        h(
+          'div',
+          { className: 'asum-card' },
+          h('div', { className: 'asum-card-title' }, h('span', {}, 'All-Time Model Breakdown')),
+          h(
+            'table',
+            { className: 'asum-table' },
+            h(
+              'thead',
+              {},
+              h(
+                'tr',
+                {},
+                h('th', {}, 'Model'),
+                h('th', {}, '$/1M (In/Out)'),
+                h('th', { className: 'asum-num' }, 'Chats'),
+                h('th', { className: 'asum-num' }, 'Turns'),
+                h('th', { className: 'asum-num' }, 'Input Tok'),
+                h('th', { className: 'asum-num' }, 'Out + Think'),
+                h('th', { className: 'asum-num' }, 'API (NoC)')
+              )
+            ),
+            h(
+              'tbody',
+              {},
+              modelEntries.map(([m, s]) => {
+                const [ir, , or] = getModelRates(m);
+                return h(
+                  'tr',
+                  {},
+                  h('td', {}, m),
+                  h('td', { className: 'asum-mono asum-muted' }, `$${ir}/$${or}`),
+                  h('td', { className: 'asum-num asum-mono' }, s.chats.size),
+                  h('td', { className: 'asum-num asum-mono' }, s.turns),
+                  h('td', { className: 'asum-num asum-mono' }, fmtInt(s.inTok)),
+                  h('td', { className: 'asum-num asum-mono' }, fmtInt(s.outTok + s.thinkTok)),
+                  h('td', { className: 'asum-num asum-mono' }, fmtUsd(s.costUncached))
+                );
+              })
+            )
+          )
+        )
+      );
+    }
+  }
+
+  private renderTabTools(
+    container: HTMLElement,
+    state: UsageMeterState,
+    an: AnalyticsSnapshot
+  ): void {
+    const fileInput = h('input', {
+      type: 'file',
+      multiple: true,
+      style: { display: 'none' },
+      onChange: async (e: Event) => {
+        const input = e.target as HTMLInputElement;
+        const files = Array.from(input.files || []);
+        if (!files.length) return;
+        let importedCount = 0;
+        let fileCount = 0;
+        const newTurns: TurnRecord[] = [];
+        for (const f of files) {
+          try {
+            const text = await f.text();
+            const parsed = parseDrivePromptJson(
+              f.name,
+              text,
+              f.lastModified,
+              state.settings.timezoneMode
+            );
+            if (parsed.length > 0) {
+              fileCount++;
+              newTurns.push(...parsed);
+            }
+          } catch {}
+        }
+        if (newTurns.length > 0) {
+          await this.cb.mutateState((st) => {
+            const existing = new Set(st.turns.map((t) => t.id));
+            for (const t of newTurns) {
+              if (!existing.has(t.id)) {
+                st.turns.push(t);
+                importedCount++;
+              }
+            }
+          });
+        }
+        this.cb.toast(
+          `Imported ${importedCount} new turns from ${fileCount} Drive prompt files (duplicates skipped).`,
+          { level: 'info', durationMs: 6000 }
+        );
+        input.value = '';
+      },
+    });
+
+    const jsonBackupInput = h('input', {
+      type: 'file',
+      accept: '.json,application/json',
+      style: { display: 'none' },
+      onChange: async (e: Event) => {
+        const input = e.target as HTMLInputElement;
+        const f = input.files?.[0];
+        if (!f) return;
+        try {
+          const parsed: unknown = JSON.parse(await f.text());
+          const normalized = normalizeMeterState(parsed);
+          await this.cb.mutateState((st) => {
+            Object.assign(st, normalized);
+          });
+          this.cb.toast('Full backup restored!', { level: 'info' });
+        } catch {
+          this.cb.toast('Invalid JSON backup file.', { level: 'error' });
+        }
+        input.value = '';
+      },
+    });
+
+    container.appendChild(
+      h(
+        'div',
+        { className: 'asum-card' },
+        h('div', { className: 'asum-card-title' }, h('span', {}, 'Backfill & Export Data')),
+        h(
+          'p',
+          { className: 'asum-muted', style: { marginBottom: '10px', lineHeight: '1.45' } },
+          'Backfill historical Google Drive prompt files (My Drive > Google AI Studio) or restore an existing Tampermonkey Usage Meter JSON backup — duplicates are automatically skipped.'
+        ),
+        h(
+          'div',
+          { className: 'asum-flex' },
+          fileInput,
+          jsonBackupInput,
+          h(
+            'button',
+            { type: 'button', className: 'asum-btn asum-btn-primary', onClick: () => fileInput.click() },
+            '📥 Import Drive Prompt JSONs'
+          ),
+          h(
+            'button',
+            { type: 'button', className: 'asum-btn', onClick: () => exportDailyCsv(state) },
+            '📄 Export Daily CSV'
+          ),
+          h(
+            'button',
+            { type: 'button', className: 'asum-btn', onClick: () => exportTurnsCsv(state) },
+            '📄 Export All Turns CSV'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'asum-btn',
+              onClick: () =>
+                downloadTextFile(
+                  `aistudio_meter_backup_${an.today}.json`,
+                  JSON.stringify(state, null, 2),
+                  'application/json'
+                ),
+            },
+            '💾 Export Full JSON Backup'
+          ),
+          h(
+            'button',
+            { type: 'button', className: 'asum-btn', onClick: () => jsonBackupInput.click() },
+            '📂 Restore JSON Backup'
+          )
+        )
+      )
+    );
+
+    const hookStats = this.cb.getHookStats();
+    const diag = this.cb.getDomDiagnostics();
+
+    container.appendChild(
+      h(
+        'div',
+        { className: 'asum-card' },
+        h(
+          'div',
+          { className: 'asum-card-title' },
+          h('span', {}, 'Interceptor & DOM Diagnostics'),
+          h('span', { className: 'asum-muted asum-mono' }, `MV3 Bridge • Errors: ${hookStats.errors}`)
+        ),
+        h(
+          'div',
+          { className: 'asum-grid-4', style: { marginBottom: '0' } },
+          h(
+            'div',
+            { className: 'asum-stat-box' },
+            h('div', { className: 'asum-stat-label' }, 'Network Hooks Seen'),
+            h(
+              'div',
+              { className: 'asum-stat-val asum-mono', style: { fontSize: '14px' } },
+              `fetch ${hookStats.fetchCalls} • xhr ${hookStats.xhrCalls}`
+            ),
+            h(
+              'div',
+              { className: 'asum-muted asum-mono' },
+              `resp stream ${hookStats.responseStreams} • method ${hookStats.responseMethods}`
+            )
+          ),
+          h(
+            'div',
+            { className: 'asum-stat-box' },
+            h('div', { className: 'asum-stat-label' }, 'Matched AI Studio RPCs'),
+            h(
+              'div',
+              { className: 'asum-stat-val asum-mono', style: { fontSize: '14px' } },
+              `Gen ${hookStats.matchedGen} • Upd ${hookStats.matchedUpdate}`
+            ),
+            h(
+              'div',
+              { className: 'asum-muted asum-mono' },
+              `Count ${hookStats.matchedCount} • DOM fb ${hookStats.domFallbacks}`
+            )
+          ),
+          h(
+            'div',
+            { className: 'asum-stat-box' },
+            h('div', { className: 'asum-stat-label' }, 'DOM Plan & Model'),
+            h(
+              'div',
+              { className: 'asum-stat-val asum-mono', style: { fontSize: '14px' } },
+              `${diag.plan || state.settings.detectedPlan || 'not visible'} (${state.settings.planSource})`
+            ),
+            h('div', { className: 'asum-muted asum-mono' }, diag.model)
+          ),
+          h(
+            'div',
+            { className: 'asum-stat-box' },
+            h('div', { className: 'asum-stat-label' }, 'DOM Header Tokens'),
+            h(
+              'div',
+              { className: 'asum-stat-val asum-mono', style: { fontSize: '14px' } },
+              diag.tokens !== null ? `${fmtInt(diag.tokens)} tok` : 'null'
+            ),
+            h('div', { className: 'asum-muted asum-mono' }, diag.chatId.slice(0, 22))
+          )
+        )
+      )
+    );
+
+    const debugLog = this.cb.getDebugLog();
+    const dbgCard = h(
+      'div',
+      { className: 'asum-card' },
+      h(
+        'div',
+        { className: 'asum-card-title' },
+        h('span', {}, `Live Network Capture Inspector (Last ${debugLog.length} RPCs)`),
+        h('span', { className: 'asum-muted' }, 'Verifies live GenerateContent / CountTokens / UpdatePrompt extraction')
+      )
+    );
+
+    if (debugLog.length === 0) {
+      dbgCard.appendChild(
+        h(
+          'div',
+          { className: 'asum-muted' },
+          'No AI Studio RPCs intercepted in this tab session yet. Send a message to see live captures.'
+        )
+      );
+    } else {
+      dbgCard.appendChild(
+        h(
+          'table',
+          { className: 'asum-table' },
+          h(
+            'thead',
+            {},
+            h(
+              'tr',
+              {},
+              h('th', {}, 'Time'),
+              h('th', {}, 'RPC'),
+              h('th', {}, 'Model'),
+              h('th', { className: 'asum-num' }, 'HTTP'),
+              h('th', { className: 'asum-num' }, 'In / Out / Think'),
+              h('th', {}, 'Source / Flags')
+            )
+          ),
+          h(
+            'tbody',
+            {},
+            debugLog.map((d) =>
+              h(
+                'tr',
+                {},
+                h('td', { className: 'asum-mono asum-muted' }, d.time),
+                h('td', {}, d.kind),
+                h('td', {}, d.model || '—'),
+                h('td', { className: 'asum-num asum-mono' }, d.http || '—'),
+                h(
+                  'td',
+                  { className: 'asum-num asum-mono' },
+                  `${fmtInt(d.inTok)} / ${fmtInt(d.outTok)} / ${fmtInt(d.thinkTok)}`
+                ),
+                h(
+                  'td',
+                  { className: 'asum-muted' },
+                  [
+                    d.source || '',
+                    d.dailyLimit ? 'DAILY_LIMIT' : '',
+                    d.rateLimit ? '429' : '',
+                    d.safety ? 'SAFETY' : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' • ')
+                )
+              )
+            )
+          )
+        )
+      );
+    }
+    container.appendChild(dbgCard);
+  }
+
+  private renderTabSettings(container: HTMLElement, state: UsageMeterState): void {
+    const s = state.settings;
+    const card = h(
+      'div',
+      { className: 'asum-card' },
+      h('div', { className: 'asum-card-title' }, h('span', {}, 'Plan, Billing & Tracking Configuration'))
+    );
+
+    card.appendChild(
+      h(
+        'div',
+        { className: 'asum-form-row' },
+        h(
+          'div',
+          {},
+          h('strong', {}, 'Current Plan Tier'),
+          h(
+            'div',
+            { className: 'asum-muted' },
+            s.planSource === 'auto'
+              ? `Auto-detected from AI Studio UI${s.detectedPlan ? ` (${s.detectedPlan})` : ' (open left sidebar to detect)'}`
+              : `Manual override${s.detectedPlan ? ` (UI badge shows ${s.detectedPlan})` : ''}`
+          )
+        ),
+        h(
+          'div',
+          { className: 'asum-flex' },
+          h(
+            'select',
+            {
+              className: 'asum-select',
+              value: s.plan,
+              onChange: (e: Event) => {
+                const val = (e.target as HTMLSelectElement).value as PlanTier;
+                void this.cb.mutateState((st) => {
+                  st.settings.plan = val;
+                  st.settings.planSource = 'manual';
+                });
+              },
+            },
+            (['FREE', 'PRO', 'ULTRA'] as PlanTier[]).map((p) =>
+              h(
+                'option',
+                { value: p, selected: s.plan === p },
+                `${p} ($${(s.planCaps[p]?.monthlyUsd ?? 0).toFixed(2)}/mo)`
+              )
+            )
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'asum-btn asum-btn-sm',
+              title: 'Detect plan tier from the AI Studio sidebar badge',
+              onClick: () => {
+                const found = this.cb.syncPlanFromDom(true);
+                if (found) {
+                  this.cb.toast(`Detected plan tier from AI Studio: ${found}`, {
+                    level: 'info',
+                    durationMs: 3500,
+                  });
+                } else {
+                  void this.cb.mutateState((st) => {
+                    st.settings.planSource = 'auto';
+                  });
+                  this.cb.toast(
+                    'Auto-detect enabled — expand the left AI Studio sidebar if your plan badge is hidden.',
+                    { level: 'warn', durationMs: 5000 }
+                  );
+                }
+              },
+            },
+            'Auto-detect'
+          )
+        )
+      )
+    );
+
+    card.appendChild(
+      h(
+        'div',
+        { className: 'asum-form-row' },
+        h(
+          'div',
+          {},
+          h('strong', {}, 'Billing Cycle Start Date'),
+          h('div', { className: 'asum-muted' }, 'Used for 30-day pace and cycle value audit')
+        ),
+        h('input', {
+          className: 'asum-input asum-mono',
+          type: 'date',
+          value: s.billingStart,
+          onChange: (e: Event) => {
+            const val = (e.target as HTMLInputElement).value;
+            if (val) {
+              void this.cb.mutateState((st) => {
+                st.settings.billingStart = val;
+              });
+            }
+          },
+        })
+      )
+    );
+
+    card.appendChild(
+      h(
+        'div',
+        { className: 'asum-form-row' },
+        h(
+          'div',
+          {},
+          h('strong', {}, 'Daily Reset Timezone'),
+          h('div', { className: 'asum-muted' }, 'AI Studio resets daily quotas at midnight Pacific')
+        ),
+        h(
+          'select',
+          {
+            className: 'asum-select',
+            value: s.timezoneMode,
+            onChange: (e: Event) => {
+              const val = (e.target as HTMLSelectElement).value as TimezoneMode;
+              void this.cb.mutateState((st) => {
+                st.settings.timezoneMode = val;
+              });
+            },
+          },
+          h(
+            'option',
+            { value: 'pacific', selected: s.timezoneMode === 'pacific' },
+            'America/Los_Angeles (Auto PST/PDT)'
+          ),
+          h(
+            'option',
+            { value: 'fixed_pst', selected: s.timezoneMode === 'fixed_pst' },
+            'Fixed UTC-8 (PST year-round)'
+          )
+        )
+      )
+    );
+
+    const addToggle = (
+      title: string,
+      desc: string,
+      prop: 'countSafetyBlocks' | 'countCrashes5xx' | 'autoSaveLockout'
+    ) => {
+      card.appendChild(
+        h(
+          'div',
+          { className: 'asum-form-row' },
+          h('div', {}, h('strong', {}, title), h('div', { className: 'asum-muted' }, desc)),
+          h('input', {
+            type: 'checkbox',
+            role: 'switch',
+            className: 'aispp-switch',
+            checked: Boolean(s[prop]),
+            onChange: (e: Event) => {
+              const checked = (e.target as HTMLInputElement).checked;
+              void this.cb.mutateState((st) => {
+                st.settings[prop] = checked;
+              });
+            },
+          })
+        )
+      );
+    };
+
+    addToggle(
+      'Count Safety Blocks toward daily cap',
+      'Empirically confirmed: safety-blocked prompts still deduct input tokens from your daily ceiling.',
+      'countSafetyBlocks'
+    );
+    addToggle(
+      'Count 500/503 crashes toward daily cap',
+      'Off by default (tracked separately in stats).',
+      'countCrashes5xx'
+    );
+    addToggle(
+      'Auto-learn cap on daily lockout detection',
+      'Automatically saves the daily cap when a daily limit RPC or lockout modal is detected (with Undo toast).',
+      'autoSaveLockout'
+    );
+
+    container.appendChild(card);
+
+    const capsCard = h(
+      'div',
+      { className: 'asum-card' },
+      h(
+        'div',
+        { className: 'asum-card-title' },
+        h('span', {}, 'Baseline Plan Caps (Fallback before a model cap is learned)')
+      )
+    );
+
+    for (const tier of ['FREE', 'PRO', 'ULTRA'] as PlanTier[]) {
+      const pc = s.planCaps[tier] || DEFAULT_PLAN_CAPS[tier];
+      capsCard.appendChild(
+        h(
+          'div',
+          { className: 'asum-form-row' },
+          h('strong', {}, tier),
+          h(
+            'div',
+            { className: 'asum-flex' },
+            h('span', { className: 'asum-muted' }, 'Raw (M):'),
+            h('input', {
+              className: 'asum-input asum-mono',
+              type: 'number',
+              step: '0.1',
+              style: { width: '80px' },
+              value: (pc.raw / 1_000_000).toFixed(1),
+              onChange: (e: Event) => {
+                const v = parseFloat((e.target as HTMLInputElement).value);
+                if (v > 0) {
+                  void this.cb.mutateState((st) => {
+                    st.settings.planCaps[tier].raw = Math.round(v * 1_000_000);
+                  });
+                }
+              },
+            }),
+            h('span', { className: 'asum-muted' }, '5x (M):'),
+            h('input', {
+              className: 'asum-input asum-mono',
+              type: 'number',
+              step: '0.1',
+              style: { width: '80px' },
+              value: (pc.weighted / 1_000_000).toFixed(1),
+              onChange: (e: Event) => {
+                const v = parseFloat((e.target as HTMLInputElement).value);
+                if (v > 0) {
+                  void this.cb.mutateState((st) => {
+                    st.settings.planCaps[tier].weighted = Math.round(v * 1_000_000);
+                  });
+                }
+              },
+            }),
+            h('span', { className: 'asum-muted' }, '$/mo:'),
+            h('input', {
+              className: 'asum-input asum-mono',
+              type: 'number',
+              step: '0.01',
+              style: { width: '75px' },
+              value: pc.monthlyUsd.toFixed(2),
+              onChange: (e: Event) => {
+                const v = parseFloat((e.target as HTMLInputElement).value);
+                if (v >= 0) {
+                  void this.cb.mutateState((st) => {
+                    st.settings.planCaps[tier].monthlyUsd = v;
+                  });
+                }
+              },
+            })
+          )
+        )
+      );
+    }
+    container.appendChild(capsCard);
+
+    container.appendChild(
+      h(
+        'div',
+        { className: 'asum-card' },
+        h('div', { className: 'asum-card-title' }, h('span', {}, 'Data Management')),
+        h(
+          'div',
+          { className: 'asum-flex' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'asum-btn',
+              onClick: () => {
+                void this.cb.mutateState((st) => {
+                  st.settings.hudPos = null;
+                  st.settings.hudCollapsed = false;
+                });
+              },
+            },
+            'Reset HUD Position'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'asum-btn asum-btn-danger',
+              onClick: () => {
+                const today = getResetCountdown(state.settings.timezoneMode).todayStr;
+                if (window.confirm(`Clear all turns recorded for today (${today})?`)) {
+                  void this.cb.mutateState((st) => {
+                    st.turns = st.turns.filter((t) => t.pstDay !== today);
+                  });
+                }
+              },
+            },
+            "Clear Today's Turns"
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'asum-btn asum-btn-danger',
+              onClick: () => {
+                if (
+                  window.confirm(
+                    'Erase ALL turns, lockout history, learned caps, and settings?'
+                  )
+                ) {
+                  void this.cb.mutateState((st) => {
+                    Object.assign(st, createEmptyMeterState());
+                  });
+                  this.cb.syncPlanFromDom(true);
+                }
+              },
+            },
+            'Factory Reset All Data'
+          )
+        )
+      )
+    );
+  }
+}

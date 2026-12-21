@@ -1,0 +1,413 @@
+import type { PluginManager } from '../plugin-manager';
+import type { PowerpackPlugin, SettingFieldSchema } from '../types';
+import { clearChildren, h } from './dom';
+import type { ShadowHostManager } from './shadow-host';
+
+const DRAWER_DIALOG_ID = '__core:settings-drawer';
+
+export class SettingsDrawer {
+  private readonly manager: PluginManager;
+  private readonly ui: ShadowHostManager;
+  private dialogEl: HTMLDialogElement | null = null;
+  private bodyEl: HTMLDivElement | null = null;
+  private expandedIds = new Set<string>();
+  private unsubStatus: (() => void) | null = null;
+
+  constructor(manager: PluginManager, ui: ShadowHostManager) {
+    this.manager = manager;
+    this.ui = ui;
+
+    this.ui.setSettingsDrawerHandlers({
+      open: (pluginId) => this.open(pluginId),
+      close: () => this.close(),
+    });
+
+    this.unsubStatus = this.manager.onStatusChange(() => {
+      if (this.dialogEl?.open) {
+        void this.renderBody();
+      }
+    });
+  }
+
+  open(focusPluginId?: string): void {
+    this.ensureDialog();
+    if (!this.dialogEl) return;
+
+    if (focusPluginId) {
+      this.expandedIds.add(focusPluginId);
+    }
+
+    void this.renderBody();
+
+    if (!this.dialogEl.open) {
+      this.dialogEl.showModal();
+    }
+  }
+
+  close(): void {
+    if (this.dialogEl?.open) {
+      this.dialogEl.close();
+    }
+  }
+
+  dispose(): void {
+    this.unsubStatus?.();
+    this.unsubStatus = null;
+    this.ui.unmountDialog(DRAWER_DIALOG_ID);
+    this.dialogEl = null;
+    this.bodyEl = null;
+  }
+
+  private ensureDialog(): void {
+    if (this.dialogEl) return;
+
+    const titleId = 'aispp-settings-drawer-title';
+    const closeBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-icon-btn',
+        'aria-label': 'Close Powerpack Settings',
+        autofocus: true,
+        onClick: () => this.close(),
+      },
+      '✕'
+    );
+
+    const header = h(
+      'div',
+      { className: 'aispp-drawer-head' },
+      h(
+        'h1',
+        { id: titleId, className: 'aispp-drawer-title' },
+        h('span', { 'aria-hidden': 'true' }, '⚡'),
+        h('span', {}, 'AI Studio Powerpack')
+      ),
+      closeBtn
+    );
+
+    this.bodyEl = h('div', { className: 'aispp-drawer-body' });
+
+    const resetPosBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-btn aispp-btn-sm',
+        onClick: async () => {
+          await this.ui.resetLauncherPosition();
+          this.ui.toast('Powerpack launcher position reset', { level: 'info', durationMs: 2000 });
+        },
+      },
+      'Reset Launcher Pos'
+    );
+
+    const footer = h(
+      'div',
+      { className: 'aispp-drawer-foot' },
+      h('span', {}, 'Local-only MV3 • Zero external calls'),
+      resetPosBtn
+    );
+
+    const dialog = h(
+      'dialog',
+      {
+        className: 'aispp-dialog aispp-drawer-dialog',
+        'aria-labelledby': titleId,
+        closedby: 'any',
+      },
+      header,
+      this.bodyEl,
+      footer
+    );
+
+    // Light-dismiss fallback for Chrome < 134 without closedby support
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      let pressedOutside = false;
+      const isOutside = (e: PointerEvent) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      dialog.addEventListener('pointerdown', (e) => {
+        pressedOutside = isOutside(e);
+      });
+      dialog.addEventListener('pointerup', (e) => {
+        if (pressedOutside && isOutside(e)) dialog.close();
+      });
+    }
+
+    this.dialogEl = dialog;
+    this.ui.mountDialog(DRAWER_DIALOG_ID, dialog);
+  }
+
+  private async renderBody(): Promise<void> {
+    if (!this.bodyEl) return;
+    const plugins = this.manager.getPlugins();
+    const enabledMap = await this.manager.getEnabledMap();
+
+    const cards = await Promise.all(
+      plugins.map((plugin) => this.renderPluginCard(plugin, Boolean(enabledMap[plugin.id])))
+    );
+
+    clearChildren(this.bodyEl);
+    for (const card of cards) {
+      this.bodyEl.appendChild(card);
+    }
+  }
+
+  private async renderPluginCard(
+    plugin: PowerpackPlugin<Record<string, unknown>>,
+    isEnabled: boolean
+  ): Promise<HTMLElement> {
+    const info = this.manager.getRuntimeInfo(plugin.id);
+    const isExpanded = this.expandedIds.has(plugin.id);
+
+    const statusPill =
+      info.status === 'error'
+        ? h('span', { className: 'aispp-pill aispp-pill-error' }, 'Error')
+        : isEnabled
+          ? h('span', { className: 'aispp-pill aispp-pill-active' }, 'Active')
+          : h('span', { className: 'aispp-pill' }, 'Off');
+
+    const toggleInput = h('input', {
+      type: 'checkbox',
+      role: 'switch',
+      className: 'aispp-switch',
+      checked: isEnabled,
+      'aria-checked': String(isEnabled),
+      'aria-label': `Toggle ${plugin.name}`,
+      onChange: async (e: Event) => {
+        const checked = (e.target as HTMLInputElement).checked;
+        await this.manager.setEnabled(plugin.id, checked);
+      },
+    });
+
+    const hasSchema = plugin.settingsSchema.length > 0;
+    const chevronBtn = hasSchema
+      ? h(
+          'button',
+          {
+            type: 'button',
+            className: 'aispp-icon-btn',
+            'aria-expanded': String(isExpanded),
+            'aria-label': `${isExpanded ? 'Collapse' : 'Expand'} ${plugin.name} settings`,
+            onClick: () => {
+              if (this.expandedIds.has(plugin.id)) this.expandedIds.delete(plugin.id);
+              else this.expandedIds.add(plugin.id);
+              void this.renderBody();
+            },
+          },
+          isExpanded ? '▾' : '▸'
+        )
+      : null;
+
+    const metaClick = () => {
+      if (!hasSchema) return;
+      if (this.expandedIds.has(plugin.id)) this.expandedIds.delete(plugin.id);
+      else this.expandedIds.add(plugin.id);
+      void this.renderBody();
+    };
+
+    const head = h(
+      'div',
+      { className: 'aispp-plugin-head' },
+      h(
+        'div',
+        { className: 'aispp-plugin-meta', onClick: metaClick },
+        h(
+          'div',
+          { className: 'aispp-plugin-title-row' },
+          plugin.icon ? h('span', { 'aria-hidden': 'true' }, plugin.icon) : null,
+          h('span', {}, plugin.name),
+          statusPill
+        ),
+        h('div', { className: 'aispp-plugin-desc' }, plugin.description)
+      ),
+      chevronBtn,
+      toggleInput
+    );
+
+    const card = h(
+      'section',
+      { className: `aispp-plugin-card ${info.status === 'error' ? 'is-error' : ''}` },
+      head
+    );
+
+    if (info.status === 'error' && info.errorMessage) {
+      card.appendChild(
+        h('div', { className: 'aispp-plugin-error-box' }, `Plugin error: ${info.errorMessage}`)
+      );
+    }
+
+    if (hasSchema && isExpanded) {
+      const settings = await this.manager.getPluginSettings(plugin.id);
+      const settingsWrap = h('div', { className: 'aispp-plugin-settings' });
+      for (const field of plugin.settingsSchema) {
+        const row = await this.renderSchemaField(plugin, field, settings);
+        settingsWrap.appendChild(row);
+      }
+      card.appendChild(settingsWrap);
+    }
+
+    return card;
+  }
+
+  private async renderSchemaField(
+    plugin: PowerpackPlugin<Record<string, unknown>>,
+    field: SettingFieldSchema<Record<string, unknown>>,
+    settings: Record<string, unknown>
+  ): Promise<HTMLElement> {
+    const labelWrap = h(
+      'div',
+      { className: 'aispp-field-label-wrap' },
+      h('div', { className: 'aispp-field-label' }, field.label),
+      'description' in field && field.description
+        ? h('div', { className: 'aispp-field-desc' }, field.description)
+        : null
+    );
+
+    if (field.type === 'info') {
+      const valueText = await this.manager.getFieldInfo(plugin.id, field.getValue);
+      return h(
+        'div',
+        { className: 'aispp-field-row' },
+        labelWrap,
+        h('span', { className: 'aispp-info-val', title: valueText }, valueText)
+      );
+    }
+
+    if (field.type === 'action') {
+      const variantCls =
+        field.variant === 'primary'
+          ? 'aispp-btn aispp-btn-sm aispp-btn-primary'
+          : field.variant === 'danger'
+            ? 'aispp-btn aispp-btn-sm aispp-btn-danger'
+            : 'aispp-btn aispp-btn-sm';
+      const btn = h(
+        'button',
+        {
+          type: 'button',
+          className: variantCls,
+          onClick: async () => {
+            await this.manager.runPluginAction(plugin.id, field.onClick);
+            if (this.dialogEl?.open) {
+              void this.renderBody();
+            }
+          },
+        },
+        field.buttonLabel
+      );
+      return h('div', { className: 'aispp-field-row' }, labelWrap, btn);
+    }
+
+    if (field.type === 'boolean') {
+      const checked = Boolean(settings[field.key]);
+      const sw = h('input', {
+        type: 'checkbox',
+        role: 'switch',
+        className: 'aispp-switch',
+        checked,
+        'aria-checked': String(checked),
+        'aria-label': field.label,
+        onChange: async (e: Event) => {
+          const val = (e.target as HTMLInputElement).checked;
+          await this.manager.updatePluginSettings(plugin.id, { [field.key]: val });
+        },
+      });
+      return h('div', { className: 'aispp-field-row' }, labelWrap, sw);
+    }
+
+    if (field.type === 'number') {
+      const numVal = Number(settings[field.key] ?? 0);
+      if (field.control === 'range') {
+        const readOut = h(
+          'span',
+          { style: { fontFamily: 'var(--aispp-mono)', fontSize: '11.5px', minWidth: '38px', textAlign: 'right' } },
+          `${numVal.toFixed(field.step && field.step < 1 ? 1 : 0)}${field.unit ?? ''}`
+        );
+        const slider = h('input', {
+          type: 'range',
+          className: 'aispp-range',
+          min: field.min ?? 0,
+          max: field.max ?? 100,
+          step: field.step ?? 1,
+          value: numVal,
+          'aria-label': field.label,
+          onInput: (e: Event) => {
+            const v = parseFloat((e.target as HTMLInputElement).value);
+            readOut.textContent = `${v.toFixed(field.step && field.step < 1 ? 1 : 0)}${field.unit ?? ''}`;
+          },
+          onChange: async (e: Event) => {
+            const v = parseFloat((e.target as HTMLInputElement).value);
+            if (Number.isFinite(v)) {
+              await this.manager.updatePluginSettings(plugin.id, { [field.key]: v });
+            }
+          },
+        });
+        return h(
+          'div',
+          { className: 'aispp-field-row' },
+          labelWrap,
+          h('div', { className: 'aispp-field-control' }, slider, readOut)
+        );
+      }
+
+      const input = h('input', {
+        type: 'number',
+        className: 'aispp-input',
+        style: { width: '78px', fontFamily: 'var(--aispp-mono)' },
+        min: field.min,
+        max: field.max,
+        step: field.step ?? 1,
+        value: numVal,
+        'aria-label': field.label,
+        onChange: async (e: Event) => {
+          const v = parseFloat((e.target as HTMLInputElement).value);
+          if (Number.isFinite(v)) {
+            await this.manager.updatePluginSettings(plugin.id, { [field.key]: v });
+          }
+        },
+      });
+      return h('div', { className: 'aispp-field-row' }, labelWrap, input);
+    }
+
+    if (field.type === 'string') {
+      const strVal = String(settings[field.key] ?? '');
+      const input = h('input', {
+        type: field.inputType ?? 'text',
+        className: 'aispp-input',
+        style: { width: '150px' },
+        placeholder: field.placeholder ?? '',
+        value: strVal,
+        'aria-label': field.label,
+        onChange: async (e: Event) => {
+          await this.manager.updatePluginSettings(plugin.id, {
+            [field.key]: (e.target as HTMLInputElement).value,
+          });
+        },
+      });
+      return h('div', { className: 'aispp-field-row' }, labelWrap, input);
+    }
+
+    // select
+    const curVal = String(settings[field.key] ?? '');
+    const options = typeof field.options === 'function' ? field.options() : field.options;
+    const select = h(
+      'select',
+      {
+        className: 'aispp-select',
+        style: { maxWidth: '185px' },
+        value: curVal,
+        'aria-label': field.label,
+        onChange: async (e: Event) => {
+          await this.manager.updatePluginSettings(plugin.id, {
+            [field.key]: (e.target as HTMLSelectElement).value,
+          });
+        },
+      },
+      options.map((opt) =>
+        h('option', { value: opt.value, selected: opt.value === curVal }, opt.label)
+      )
+    );
+    return h('div', { className: 'aispp-field-row' }, labelWrap, select);
+  }
+}

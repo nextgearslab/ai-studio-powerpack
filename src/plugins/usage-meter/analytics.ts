@@ -1,0 +1,215 @@
+import { computeCosts, DEFAULT_PLAN_CAPS, normalizeModel } from './pricing';
+import { getIsoWeek, getPacificParts, getResetCountdown } from './timezone';
+import type {
+  AnalyticsSnapshot,
+  LearnedCapEntry,
+  LockoutRecord,
+  PlanTier,
+  ResolvedCap,
+  TurnRecord,
+  UsageBucket,
+  UsageMeterSettings,
+  UsageMeterState,
+} from './types';
+
+export function newBucket(): UsageBucket {
+  return {
+    chats: new Set<string>(),
+    turns: 0,
+    safetyBlocks: 0,
+    crashes: 0,
+    inTok: 0,
+    outTok: 0,
+    thinkTok: 0,
+    rawTok: 0,
+    w5Tok: 0,
+    costUncached: 0,
+    costCached75: 0,
+  };
+}
+
+export function turnCountsTowardQuota(turn: TurnRecord, settings: UsageMeterSettings): boolean {
+  if (turn.status === 'rate_limited') return false;
+  if (turn.status === 'safety_block') return Boolean(settings.countSafetyBlocks);
+  if (turn.status === 'crash_5xx') return Boolean(settings.countCrashes5xx);
+  return true;
+}
+
+export function resolveCapForModel(
+  state: UsageMeterState,
+  plan: string,
+  model: string,
+  isWeekend: boolean
+): ResolvedCap {
+  const p = (plan || state.settings.plan || 'ULTRA').toUpperCase() as PlanTier;
+  const m = normalizeModel(model);
+  const customKey = `${p}::${m}`;
+
+  if (state.customCaps[customKey] && state.customCaps[customKey].raw > 0) {
+    return {
+      raw: state.customCaps[customKey].raw,
+      weighted:
+        state.customCaps[customKey].weighted ||
+        Math.round(state.customCaps[customKey].raw * 1.2),
+      source: 'Custom',
+    };
+  }
+
+  const dayType = isWeekend ? 'wkend' : 'wkday';
+  const exactKey = `${p}::${m}::${dayType}`;
+  const otherKey = `${p}::${m}::${isWeekend ? 'wkday' : 'wkend'}`;
+
+  if (state.learnedCaps[exactKey] && state.learnedCaps[exactKey].raw > 0) {
+    const lc = state.learnedCaps[exactKey];
+    return {
+      raw: lc.raw,
+      weighted: lc.weighted,
+      source: `Learned (${isWeekend ? 'Wkend' : 'Wkday'} • n=${lc.samples || 1})`,
+    };
+  }
+
+  if (state.learnedCaps[otherKey] && state.learnedCaps[otherKey].raw > 0) {
+    const lc = state.learnedCaps[otherKey];
+    return {
+      raw: lc.raw,
+      weighted: lc.weighted,
+      source: `Learned (${isWeekend ? 'Wkday' : 'Wkend'} fallback)`,
+    };
+  }
+
+  const planCap = state.settings.planCaps[p] || DEFAULT_PLAN_CAPS.ULTRA;
+  return {
+    raw: planCap.raw,
+    weighted: planCap.weighted,
+    source: `${p} Baseline`,
+  };
+}
+
+export function recomputeLearnedCapsFromLockouts(state: UsageMeterState): void {
+  const groups: Record<string, LockoutRecord[]> = {};
+  for (const lo of state.lockouts) {
+    if (lo.ignored) continue;
+    if (!lo.rawTok || lo.rawTok <= 0) continue;
+    const dayType = lo.isWeekend ? 'wkend' : 'wkday';
+    const key = `${lo.plan.toUpperCase()}::${normalizeModel(lo.model)}::${dayType}`;
+    if (!groups[key]) groups[key] = [];
+    groups[key].push(lo);
+  }
+
+  const nextLearned: Record<string, LearnedCapEntry> = {};
+  for (const [key, items] of Object.entries(groups)) {
+    const raws = items.map((x) => x.rawTok).sort((a, b) => a - b);
+    const w5s = items.map((x) => x.w5Tok).sort((a, b) => a - b);
+    const mid = Math.floor(raws.length / 2);
+    const medRaw = raws.length % 2 ? raws[mid] : Math.round((raws[mid - 1] + raws[mid]) / 2);
+    const medW5 = w5s.length % 2 ? w5s[mid] : Math.round((w5s[mid - 1] + w5s[mid]) / 2);
+    const latest = items[items.length - 1];
+    nextLearned[key] = {
+      raw: medRaw,
+      weighted: medW5,
+      samples: items.length,
+      lastDate: latest.pstDay,
+      lastLockoutId: latest.id,
+    };
+  }
+
+  state.learnedCaps = nextLearned;
+}
+
+function addTurnToBucket(b: UsageBucket, t: TurnRecord, countsForQuota: boolean): void {
+  if (t.chatId) b.chats.add(t.chatId);
+  if (t.status === 'safety_block') b.safetyBlocks += 1;
+  if (t.status === 'crash_5xx') b.crashes += 1;
+  if (!countsForQuota) return;
+
+  const inT = t.inTok || 0;
+  const outT = t.outTok || 0;
+  const thT = t.thinkTok || 0;
+  const raw = inT + outT + thT;
+  const w5 = inT + 5 * (outT + thT);
+  const costs = computeCosts(t.model, inT, outT, thT);
+
+  b.turns += 1;
+  b.inTok += inT;
+  b.outTok += outT;
+  b.thinkTok += thT;
+  b.rawTok += raw;
+  b.w5Tok += w5;
+  b.costUncached += costs.costUncached;
+  b.costCached75 += costs.costCached75;
+}
+
+export function computeAnalytics(
+  state: UsageMeterState,
+  now: Date = new Date()
+): AnalyticsSnapshot {
+  const settings = state.settings;
+  const reset = getResetCountdown(settings.timezoneMode, now);
+  const today = reset.todayStr;
+
+  const todayByModel: Record<string, UsageBucket> = {};
+  const todayCombined = newBucket();
+  const todayTurns: TurnRecord[] = [];
+  const daily: Record<string, UsageBucket> = {};
+  const weekly: Record<string, UsageBucket> = {};
+  const byModel: Record<string, UsageBucket> = {};
+  const inCycle = newBucket();
+  const preCycle = newBucket();
+  const activeCycleDays = new Set<string>();
+
+  for (const t of state.turns) {
+    const counts = turnCountsTowardQuota(t, settings);
+    const day = t.pstDay || getPacificParts(t.ts, settings.timezoneMode).dayStr;
+    const model = normalizeModel(t.model);
+    const wk = getIsoWeek(day);
+
+    if (!daily[day]) daily[day] = newBucket();
+    if (!weekly[wk]) weekly[wk] = newBucket();
+    if (!byModel[model]) byModel[model] = newBucket();
+
+    addTurnToBucket(daily[day], t, counts);
+    addTurnToBucket(weekly[wk], t, counts);
+    addTurnToBucket(byModel[model], t, counts);
+
+    if (day >= settings.billingStart) {
+      addTurnToBucket(inCycle, t, counts);
+      if (counts) activeCycleDays.add(day);
+    } else {
+      addTurnToBucket(preCycle, t, counts);
+    }
+
+    if (day === today) {
+      todayTurns.push(t);
+      if (!todayByModel[model]) todayByModel[model] = newBucket();
+      addTurnToBucket(todayByModel[model], t, counts);
+      addTurnToBucket(todayCombined, t, counts);
+    }
+  }
+
+  const [sy, sm, sd] = (settings.billingStart || today).split('-').map(Number);
+  const [ty, tm, td] = today.split('-').map(Number);
+  const startUtc = Date.UTC(sy || 2026, (sm || 1) - 1, sd || 1);
+  const todayUtc = Date.UTC(ty || 2026, (tm || 1) - 1, td || 1);
+  const daysElapsed = Math.max(Math.floor((todayUtc - startUtc) / 86400000) + 1, 1);
+
+  const lockedToday = new Set<string>();
+  for (const lo of state.lockouts) {
+    if (!lo.ignored && lo.pstDay === today) lockedToday.add(normalizeModel(lo.model));
+  }
+
+  return {
+    reset,
+    today,
+    todayByModel,
+    todayCombined,
+    todayTurns: todayTurns.sort((a, b) => (b.ts || 0) - (a.ts || 0)),
+    lockedToday,
+    daily,
+    weekly,
+    byModel,
+    inCycle,
+    preCycle,
+    activeCycleDays: activeCycleDays.size,
+    daysElapsed,
+  };
+}

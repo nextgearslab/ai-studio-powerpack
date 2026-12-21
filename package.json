@@ -1,0 +1,21 @@
+{
+  "name": "ai-studio-powerpack",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Modular plugin-based Chrome Extension (MV3) for Google AI Studio",
+  "scripts": {
+    "dev": "node scripts/build.mjs --watch",
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "generate-icons": "node scripts/generate-icons.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.312",
+    "jsdom": "^26.1.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.1.1"
+  }
+}
