@@ -3,6 +3,11 @@ import { aistudioSelectors } from './selectors';
 import type { AiStudioAdapter } from './types';
 
 export { aistudioActions, aistudioSelectors };
+export {
+  extractMarkdownFromRpcPayload,
+  extractResponseMarkdown,
+  unwrapSingleFencedBlock,
+} from './extraction';
 export * from './types';
 
 export const aistudioAdapter: AiStudioAdapter = {

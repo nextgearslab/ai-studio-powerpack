@@ -119,13 +119,104 @@ export const CORE_SHADOW_CSS = `
 }
 
 .aispp-launcher-btn:focus-visible,
+.aispp-quick-btn:focus-visible,
+.aispp-quick-item:focus-visible,
 .aispp-btn:focus-visible,
 .aispp-icon-btn:focus-visible,
 .aispp-switch:focus-visible,
 .aispp-input:focus-visible,
+.aispp-textarea:focus-visible,
 .aispp-select:focus-visible {
   outline: 2px solid var(--aispp-accent);
   outline-offset: 2px;
+}
+
+.aispp-quick-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  background: transparent;
+  color: var(--aispp-muted);
+  border: none;
+  border-left: 1px solid var(--aispp-border-soft);
+  border-radius: 0 999px 999px 0;
+  padding: 0 2px;
+  font-family: var(--aispp-font);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  line-height: 1;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.aispp-quick-btn:hover,
+.aispp-quick-btn[aria-expanded='true'] {
+  background: rgba(138, 180, 248, 0.14);
+  color: var(--aispp-text);
+}
+
+.aispp-quick-btn[hidden] {
+  display: none;
+}
+
+.aispp-quick-menu {
+  position: fixed;
+  z-index: 2147483635;
+  min-width: 204px;
+  max-width: 280px;
+  padding: 5px;
+  border-radius: 12px;
+  background: rgba(28, 29, 34, 0.98);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--aispp-border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.aispp-quick-menu[hidden] {
+  display: none;
+}
+
+.aispp-quick-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  background: transparent;
+  color: var(--aispp-text);
+  border: none;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-family: var(--aispp-font);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  line-height: 1.25;
+  transition: background 0.12s ease;
+}
+
+.aispp-quick-item:hover,
+.aispp-quick-item:focus-visible {
+  background: rgba(138, 180, 248, 0.16);
+}
+
+.aispp-quick-item-icon {
+  font-size: 13px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.aispp-quick-item-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .aispp-toolbar-slot {
@@ -175,6 +266,7 @@ export const CORE_SHADOW_CSS = `
 .aispp-icon-btn:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
 
 .aispp-input,
+.aispp-textarea,
 .aispp-select {
   background: #131417;
   color: var(--aispp-text);
@@ -183,6 +275,18 @@ export const CORE_SHADOW_CSS = `
   padding: 5px 9px;
   font-family: var(--aispp-font);
   font-size: 12px;
+}
+
+.aispp-textarea {
+  resize: vertical;
+  line-height: 1.4;
+}
+
+.aispp-field-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 0;
 }
 
 .aispp-range {

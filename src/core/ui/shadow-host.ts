@@ -1,11 +1,12 @@
 import type { StorageManager } from '../storage';
 import {
   STORAGE_KEYS,
+  type QuickActionDef,
   type ShadowUiHost,
   type ToastOptions,
   type ToolbarButtonDef,
 } from '../types';
-import { h } from './dom';
+import { clearChildren, h } from './dom';
 import { CORE_SHADOW_CSS } from './styles';
 
 interface LauncherPosition {
@@ -22,6 +23,10 @@ export class ShadowHostManager implements ShadowUiHost {
   private toastWrap: HTMLDivElement | null = null;
   private toolbarEl: HTMLDivElement | null = null;
   private toolbarSlot: HTMLDivElement | null = null;
+  private quickActionsBtn: HTMLButtonElement | null = null;
+  private quickMenuEl: HTMLDivElement | null = null;
+  private quickMenuOpen = false;
+  private quickMenuDismissBound = false;
   private floatingLayer: HTMLDivElement | null = null;
   private dialogLayer: HTMLDivElement | null = null;
 
@@ -29,6 +34,7 @@ export class ShadowHostManager implements ShadowUiHost {
   private readonly extraSheets = new Map<string, CSSStyleSheet>();
   private readonly floatingPanels = new Map<string, HTMLElement>();
   private readonly toolbarButtons = new Map<string, { def: ToolbarButtonDef; el: HTMLButtonElement }>();
+  private readonly quickActions = new Map<string, QuickActionDef>();
   private readonly dialogs = new Map<string, HTMLDialogElement>();
   private onOpenSettingsCb: ((pluginId?: string) => void) | null = null;
   private onCloseSettingsCb: (() => void) | null = null;
@@ -67,7 +73,10 @@ export class ShadowHostManager implements ShadowUiHost {
 
     if (!this.resizeListenerBound) {
       this.resizeListenerBound = true;
-      window.addEventListener('resize', () => this.applyLauncherPosition());
+      window.addEventListener('resize', () => {
+        this.applyLauncherPosition();
+        if (this.quickMenuOpen) this.positionQuickMenu();
+      });
     }
   }
 
@@ -113,18 +122,59 @@ export class ShadowHostManager implements ShadowUiHost {
         h('span', {}, 'Powerpack')
       );
 
+      this.quickActionsBtn = h(
+        'button',
+        {
+          type: 'button',
+          className: 'aispp-quick-btn',
+          title: 'Quick actions',
+          'aria-label': 'Powerpack quick actions',
+          'aria-haspopup': 'menu',
+          'aria-expanded': 'false',
+          hidden: this.quickActions.size === 0,
+          onClick: (e: Event) => {
+            e.stopPropagation();
+            this.toggleQuickMenu();
+          },
+          onKeydown: (e: KeyboardEvent) => {
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              e.preventDefault();
+              this.openQuickMenu(e.key === 'ArrowUp' ? 'last' : 'first');
+            }
+          },
+        },
+        '⋮'
+      );
+
+      this.quickMenuEl = h('div', {
+        className: 'aispp-quick-menu',
+        role: 'menu',
+        'aria-label': 'Powerpack quick actions',
+        hidden: true,
+        onKeydown: (e: KeyboardEvent) => this.handleQuickMenuKeydown(e),
+      });
+
       this.toolbarEl = h(
         'div',
         { className: 'aispp-toolbar', role: 'toolbar', 'aria-label': 'AI Studio Powerpack' },
         dragHandle,
         launcherBtn,
+        this.quickActionsBtn,
         this.toolbarSlot
       );
 
       this.attachLauncherDrag(this.toolbarEl, dragHandle);
+      this.bindQuickMenuDismiss();
       this.applyLauncherPosition();
+      this.renderQuickMenu();
 
-      this.shadow.append(this.toastWrap, this.toolbarEl, this.floatingLayer, this.dialogLayer);
+      this.shadow.append(
+        this.toastWrap,
+        this.toolbarEl,
+        this.quickMenuEl,
+        this.floatingLayer,
+        this.dialogLayer
+      );
 
       // Re-attach any already-registered items
       for (const panel of this.floatingPanels.values()) {
@@ -235,6 +285,20 @@ export class ShadowHostManager implements ShadowUiHost {
       existing.el.remove();
       this.toolbarButtons.delete(id);
     }
+  }
+
+  registerQuickAction(def: QuickActionDef): void {
+    this.ensureMounted();
+    this.quickActions.set(def.id, def);
+    this.syncQuickActionsUi();
+  }
+
+  unregisterQuickAction(id: string): void {
+    if (!this.quickActions.delete(id)) return;
+    if (this.quickActions.size === 0 && this.quickMenuOpen) {
+      this.closeQuickMenu(false);
+    }
+    this.syncQuickActionsUi();
   }
 
   mountDialog(id: string, dialogEl: HTMLDialogElement): void {
@@ -356,6 +420,7 @@ export class ShadowHostManager implements ShadowUiHost {
 
     handle.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
+      if (this.quickMenuOpen) this.closeQuickMenu(false);
       dragging = true;
       pointerId = e.pointerId;
       const rect = toolbar.getBoundingClientRect();
@@ -396,5 +461,158 @@ export class ShadowHostManager implements ShadowUiHost {
 
     handle.addEventListener('pointerup', finishDrag);
     handle.addEventListener('pointercancel', finishDrag);
+  }
+
+  private syncQuickActionsUi(): void {
+    if (this.quickActionsBtn) {
+      this.quickActionsBtn.hidden = this.quickActions.size === 0;
+    }
+    this.renderQuickMenu();
+    if (this.quickMenuOpen) {
+      this.positionQuickMenu();
+    }
+  }
+
+  private renderQuickMenu(): void {
+    if (!this.quickMenuEl) return;
+    clearChildren(this.quickMenuEl);
+
+    for (const def of this.quickActions.values()) {
+      const item = h(
+        'button',
+        {
+          type: 'button',
+          role: 'menuitem',
+          className: 'aispp-quick-item',
+          tabIndex: -1,
+          onClick: () => {
+            this.closeQuickMenu(false);
+            Promise.resolve(def.onClick()).catch((err) => {
+              console.error(`[AI Studio Powerpack] Quick action "${def.id}" failed:`, err);
+            });
+          },
+        },
+        def.icon ? h('span', { className: 'aispp-quick-item-icon', 'aria-hidden': 'true' }, def.icon) : null,
+        h('span', { className: 'aispp-quick-item-label' }, def.label)
+      );
+      this.quickMenuEl.appendChild(item);
+    }
+  }
+
+  private bindQuickMenuDismiss(): void {
+    if (this.quickMenuDismissBound) return;
+    this.quickMenuDismissBound = true;
+
+    document.addEventListener(
+      'pointerdown',
+      (e) => {
+        if (!this.quickMenuOpen) return;
+        const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+        if (
+          (this.quickMenuEl && path.includes(this.quickMenuEl)) ||
+          (this.quickActionsBtn && path.includes(this.quickActionsBtn))
+        ) {
+          return;
+        }
+        this.closeQuickMenu(false);
+      },
+      true
+    );
+
+    document.addEventListener('keydown', (e) => {
+      if (!this.quickMenuOpen) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeQuickMenu(true);
+      }
+    });
+  }
+
+  private toggleQuickMenu(): void {
+    if (this.quickMenuOpen) {
+      this.closeQuickMenu(true);
+    } else {
+      this.openQuickMenu('first');
+    }
+  }
+
+  private openQuickMenu(focusTarget: 'first' | 'last'): void {
+    if (!this.quickMenuEl || !this.quickActionsBtn || this.quickActions.size === 0) return;
+    this.renderQuickMenu();
+    this.quickMenuOpen = true;
+    this.quickMenuEl.hidden = false;
+    this.quickActionsBtn.setAttribute('aria-expanded', 'true');
+    this.positionQuickMenu();
+
+    const items = Array.from(
+      this.quickMenuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')
+    );
+    if (items.length > 0) {
+      const target = focusTarget === 'last' ? items[items.length - 1] : items[0];
+      target.focus();
+    }
+  }
+
+  private closeQuickMenu(restoreFocus: boolean): void {
+    if (!this.quickMenuEl || !this.quickActionsBtn) return;
+    this.quickMenuOpen = false;
+    this.quickMenuEl.hidden = true;
+    this.quickActionsBtn.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) {
+      this.quickActionsBtn.focus();
+    }
+  }
+
+  private positionQuickMenu(): void {
+    if (!this.quickMenuEl || !this.quickActionsBtn) return;
+    const anchor = this.quickActionsBtn.getBoundingClientRect();
+    const menuRect = this.quickMenuEl.getBoundingClientRect();
+    const menuW = menuRect.width || 210;
+    const menuH = menuRect.height || 48;
+    const pad = 8;
+
+    let left = anchor.right - menuW;
+    left = Math.max(pad, Math.min(window.innerWidth - menuW - pad, left));
+
+    const spaceAbove = anchor.top - pad;
+    const top =
+      spaceAbove >= menuH + 6
+        ? anchor.top - menuH - 6
+        : Math.min(window.innerHeight - menuH - pad, anchor.bottom + 6);
+
+    this.quickMenuEl.style.left = `${Math.round(left)}px`;
+    this.quickMenuEl.style.top = `${Math.round(Math.max(pad, top))}px`;
+  }
+
+  private handleQuickMenuKeydown(e: KeyboardEvent): void {
+    if (!this.quickMenuEl) return;
+    const items = Array.from(
+      this.quickMenuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')
+    );
+    if (items.length === 0) return;
+
+    const active = this.shadow?.activeElement as HTMLButtonElement | null;
+    const curIdx = active ? items.indexOf(active) : -1;
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      items[(curIdx + 1) % items.length].focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      items[(curIdx - 1 + items.length) % items.length].focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      items[0].focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      items[items.length - 1].focus();
+    } else if (e.key === 'Tab') {
+      this.closeQuickMenu(false);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      this.closeQuickMenu(true);
+    }
   }
 }

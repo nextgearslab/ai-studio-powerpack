@@ -372,6 +372,22 @@ export class SettingsDrawer {
 
     if (field.type === 'string') {
       const strVal = String(settings[field.key] ?? '');
+      if (field.multiline) {
+        const textarea = h('textarea', {
+          className: 'aispp-textarea',
+          rows: field.rows ?? 5,
+          style: { width: '100%', fontFamily: 'var(--aispp-mono)', fontSize: '11.5px' },
+          placeholder: field.placeholder ?? '',
+          value: strVal,
+          'aria-label': field.label,
+          onChange: async (e: Event) => {
+            await this.manager.updatePluginSettings(plugin.id, {
+              [field.key]: (e.target as HTMLTextAreaElement).value,
+            });
+          },
+        });
+        return h('div', { className: 'aispp-field-col' }, labelWrap, textarea);
+      }
       const input = h('input', {
         type: field.inputType ?? 'text',
         className: 'aispp-input',

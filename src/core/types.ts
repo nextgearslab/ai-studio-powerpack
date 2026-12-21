@@ -84,6 +84,13 @@ export interface ToolbarButtonDef {
   onClick: () => void | Promise<void>;
 }
 
+export interface QuickActionDef {
+  id: string;
+  label: string;
+  icon?: string;
+  onClick: () => void | Promise<void>;
+}
+
 export interface SelectOption {
   value: string;
   label: string;
@@ -114,6 +121,8 @@ export type SettingFieldSchema<TSettings extends Record<string, unknown> = Recor
       description?: string;
       placeholder?: string;
       inputType?: 'text' | 'date';
+      multiline?: boolean;
+      rows?: number;
     }
   | {
       type: 'select';
@@ -212,6 +221,8 @@ export interface ShadowUiHost {
   unmountFloatingPanel(id: string): void;
   registerToolbarButton(def: ToolbarButtonDef): void;
   unregisterToolbarButton(id: string): void;
+  registerQuickAction(def: QuickActionDef): void;
+  unregisterQuickAction(id: string): void;
   mountDialog(id: string, dialogEl: HTMLDialogElement): void;
   unmountDialog(id: string): void;
   addStyleSheet(id: string, css: string): void;

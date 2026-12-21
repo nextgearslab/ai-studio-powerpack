@@ -1,4 +1,9 @@
 import {
+  extractMarkdownFromRpcPayload,
+  extractResponseMarkdown,
+  unwrapSingleFencedBlock,
+} from './extraction';
+import {
   extractCleanResponse,
   findLeftSidebar,
   findModelTurns,
@@ -308,6 +313,25 @@ export function getLastResponseText(opts: CleanResponseOptions = {}): string {
   return extractCleanResponse(turns[turns.length - 1], opts);
 }
 
+export function getLastResponseMarkdown(
+  opts: { preferredRawMarkdown?: string } = {}
+): string {
+  const turns = findModelTurns();
+  const domMd = turns.length > 0 ? extractResponseMarkdown(turns[turns.length - 1]) : '';
+  const rpcRaw = opts.preferredRawMarkdown ? opts.preferredRawMarkdown.trim() : '';
+  if (rpcRaw) {
+    const unwrappedRpc = unwrapSingleFencedBlock(
+      rpcRaw.startsWith(")]}'") || rpcRaw.startsWith('{') || rpcRaw.startsWith('[')
+        ? extractMarkdownFromRpcPayload(rpcRaw) || rpcRaw
+        : rpcRaw
+    );
+    if (unwrappedRpc && (domMd.length === 0 || unwrappedRpc.length >= domMd.length * 0.4)) {
+      return unwrappedRpc;
+    }
+  }
+  return domMd;
+}
+
 export async function navigateToNewChat(opts: NavigateNewChatOptions = {}): Promise<boolean> {
   const waitMs = opts.waitForReadyMs ?? 10_000;
   const signal = opts.signal;
@@ -432,6 +456,7 @@ export const aistudioActions: AiStudioActions = {
   waitForStreamComplete,
   getModelTurns,
   getLastResponseText,
+  getLastResponseMarkdown,
   navigateToNewChat,
   scrubPromptBoxOverlays,
 };

@@ -80,6 +80,9 @@ export interface AiStudioSelectors {
   isMicActive(btn: HTMLElement | null, restingSnapshot: MicSnapshot | null, fallbackKnown: boolean): boolean;
   findModelTurns(): Element[];
   extractCleanResponse(turnEl: Element | null, opts?: CleanResponseOptions): string;
+  extractResponseMarkdown(turnEl: Element | null): string;
+  extractMarkdownFromRpcPayload(rawText: string): string;
+  unwrapSingleFencedBlock(text: string): string;
   getTurnSignature(turnEl: Element, text: string): string;
   detectPlanFromDom(): 'FREE' | 'PRO' | 'ULTRA' | null;
   readModelForMeter(fallback?: string): string;
@@ -101,6 +104,7 @@ export interface AiStudioActions {
   waitForStreamComplete(opts?: WaitForStreamOptions): Promise<StreamCompleteResult>;
   getModelTurns(): Element[];
   getLastResponseText(opts?: CleanResponseOptions): string;
+  getLastResponseMarkdown(opts?: { preferredRawMarkdown?: string }): string;
   navigateToNewChat(opts?: NavigateNewChatOptions): Promise<boolean>;
   scrubPromptBoxOverlays(killClass: string): number;
 }

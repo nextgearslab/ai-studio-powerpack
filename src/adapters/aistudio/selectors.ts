@@ -1,3 +1,10 @@
+import {
+  RESPONSE_JUNK_SELECTORS,
+  extractMarkdownFromRpcPayload,
+  extractResponseMarkdown,
+  stripLeadingTrailingChromeLines,
+  unwrapSingleFencedBlock,
+} from './extraction';
 import type {
   AiStudioSelectors,
   CleanResponseOptions,
@@ -628,29 +635,7 @@ export function extractCleanResponse(
 
   const clone = turnEl.cloneNode(true) as Element;
 
-  const junkSelectors = [
-    'ms-thought-chunk',
-    '[class*="thought"]',
-    'mat-expansion-panel',
-    'ms-grounding-sources',
-    'ms-search-entry-point',
-    '[class*="grounding"]',
-    '[class*="citation"]',
-    '[class*="source-chip"]',
-    '[class*="turn-footer"]',
-    '[class*="actions-container"]',
-    '[class*="turn-options"]',
-    '[class*="role-label"]',
-    '.author-label',
-    'button',
-    'mat-icon',
-    '.material-symbols-outlined',
-    'sup',
-    'svg',
-    'style',
-    'script',
-  ];
-  clone.querySelectorAll(junkSelectors.join(',')).forEach((el) => el.remove());
+  clone.querySelectorAll(RESPONSE_JUNK_SELECTORS.join(',')).forEach((el) => el.remove());
 
   if (skipCodeBlocks) {
     clone.querySelectorAll('pre').forEach((pre) => {
@@ -667,7 +652,7 @@ export function extractCleanResponse(
 
   let text = clone.textContent || '';
   if (raw) {
-    return text.replace(/\n{3,}/g, '\n\n').trim();
+    return stripLeadingTrailingChromeLines(text.replace(/\n{3,}/g, '\n\n').trim());
   }
 
   text = text
@@ -843,6 +828,9 @@ export const aistudioSelectors: AiStudioSelectors = {
   isMicActive,
   findModelTurns,
   extractCleanResponse,
+  extractResponseMarkdown,
+  extractMarkdownFromRpcPayload,
+  unwrapSingleFencedBlock,
   getTurnSignature,
   detectPlanFromDom,
   readModelForMeter,

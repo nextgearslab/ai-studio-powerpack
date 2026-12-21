@@ -63,6 +63,8 @@ function createMockUi(): ShadowUiHost {
     unmountFloatingPanel: vi.fn(),
     registerToolbarButton: vi.fn(),
     unregisterToolbarButton: vi.fn(),
+    registerQuickAction: vi.fn(),
+    unregisterQuickAction: vi.fn(),
     mountDialog: vi.fn(),
     unmountDialog: vi.fn(),
     addStyleSheet: vi.fn(),

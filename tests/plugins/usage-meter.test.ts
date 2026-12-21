@@ -224,6 +224,8 @@ function createMockUi(): ShadowUiHost & {
     }),
     registerToolbarButton: vi.fn(),
     unregisterToolbarButton: vi.fn(),
+    registerQuickAction: vi.fn(),
+    unregisterQuickAction: vi.fn(),
     mountDialog: vi.fn((id: string, el: HTMLDialogElement) => {
       mountedDialogs.set(id, el);
     }),

@@ -358,6 +358,14 @@ export class PluginManager {
       unregisterToolbarButton: (btnId) => {
         this.ui.unregisterToolbarButton(`${plugin.id}:${btnId}`);
       },
+      registerQuickAction: (def) => {
+        const namespaced = `${plugin.id}:${def.id}`;
+        this.ui.registerQuickAction({ ...def, id: namespaced });
+        disposables.track(() => this.ui.unregisterQuickAction(namespaced));
+      },
+      unregisterQuickAction: (actionId) => {
+        this.ui.unregisterQuickAction(`${plugin.id}:${actionId}`);
+      },
       mountDialog: (dialogId, dialogEl) => {
         const namespaced = `${plugin.id}:${dialogId}`;
         this.ui.mountDialog(namespaced, dialogEl);
