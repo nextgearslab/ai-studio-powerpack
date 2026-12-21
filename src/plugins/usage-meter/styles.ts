@@ -92,6 +92,7 @@ export const USAGE_METER_CSS = `
 /* Native Modal Dashboard Dialog */
 dialog.asum-modal-dialog {
   width: min(960px, 96vw);
+  max-height: 90vh;
   max-height: 90dvh;
   background: #18191c;
   color: #e8eaed;
@@ -111,6 +112,9 @@ dialog.asum-modal-dialog[open] {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex: 0 0 auto;
+  overflow-x: auto;
+  overflow-y: hidden;
   padding: 14px 18px;
   border-bottom: 1px solid #2d2f34;
   background: #1e1f23;
@@ -140,21 +144,27 @@ dialog.asum-modal-dialog[open] {
 
 .asum-tabs {
   display: flex;
+  align-items: stretch;
+  flex: 0 0 auto;
   gap: 4px;
   padding: 8px 18px 0;
   border-bottom: 1px solid #2d2f34;
   background: #1b1c20;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 .asum-tab {
+  flex: 0 0 auto;
   background: transparent;
   border: none;
   border-bottom: 2px solid transparent;
   color: #9aa0a6;
-  padding: 8px 14px;
+  padding: 8px 14px 10px;
   cursor: pointer;
+  font-family: inherit;
   font-size: 13px;
   font-weight: 500;
+  line-height: 1.25;
   white-space: nowrap;
 }
 .asum-tab:hover { color: #e8eaed; }
@@ -162,8 +172,9 @@ dialog.asum-modal-dialog[open] {
 
 .asum-m-content {
   padding: 16px 18px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
-  flex: 1;
 }
 .asum-card {
   background: #202126;

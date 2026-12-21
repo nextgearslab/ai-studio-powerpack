@@ -23,6 +23,7 @@ import {
   parseDrivePromptJson,
 } from '../../src/plugins/usage-meter/parsers';
 import { createEmptyMeterState } from '../../src/plugins/usage-meter/pricing';
+import { USAGE_METER_CSS } from '../../src/plugins/usage-meter/styles';
 import { getPacificParts, getResetCountdown } from '../../src/plugins/usage-meter/timezone';
 import type { UsageMeterState } from '../../src/plugins/usage-meter/types';
 
@@ -205,10 +206,15 @@ function createMemoryBackend(): StorageBackend {
   };
 }
 
-function createMockUi(): ShadowUiHost & { mountedPanels: Map<string, HTMLElement> } {
+function createMockUi(): ShadowUiHost & {
+  mountedPanels: Map<string, HTMLElement>;
+  mountedDialogs: Map<string, HTMLDialogElement>;
+} {
   const mountedPanels = new Map<string, HTMLElement>();
+  const mountedDialogs = new Map<string, HTMLDialogElement>();
   return {
     mountedPanels,
+    mountedDialogs,
     toast: vi.fn(),
     mountFloatingPanel: vi.fn((id: string, el: HTMLElement) => {
       mountedPanels.set(id, el);
@@ -218,8 +224,12 @@ function createMockUi(): ShadowUiHost & { mountedPanels: Map<string, HTMLElement
     }),
     registerToolbarButton: vi.fn(),
     unregisterToolbarButton: vi.fn(),
-    mountDialog: vi.fn(),
-    unmountDialog: vi.fn(),
+    mountDialog: vi.fn((id: string, el: HTMLDialogElement) => {
+      mountedDialogs.set(id, el);
+    }),
+    unmountDialog: vi.fn((id: string) => {
+      mountedDialogs.delete(id);
+    }),
     addStyleSheet: vi.fn(),
     removeStyleSheet: vi.fn(),
     openSettingsDrawer: vi.fn(),
@@ -629,5 +639,240 @@ describe('Usage Meter multi-tab model isolation', () => {
     nextSel.textContent = 'gemini-helium';
     document.dispatchEvent(new Event('visibilitychange'));
     expect(getHudText()).toContain('gemini-helium');
+  });
+});
+
+describe('Usage Meter dashboard modal layout & Clear Lock action', () => {
+  let manager: PluginManager | null = null;
+  let storage: StorageManager;
+  let bus: EventBus;
+  let ui: ShadowUiHost & {
+    mountedPanels: Map<string, HTMLElement>;
+    mountedDialogs: Map<string, HTMLDialogElement>;
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.textContent = '';
+    storage = new StorageManager(createMemoryBackend());
+    bus = new EventBus();
+    ui = createMockUi();
+  });
+
+  afterEach(async () => {
+    if (manager) {
+      await manager.setEnabled('usage-meter', false);
+      manager = null;
+    }
+    document.body.textContent = '';
+    vi.useRealTimers();
+  });
+
+  async function bootUsageMeter(): Promise<void> {
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({
+      bus,
+      bridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+    });
+    manager.register(usageMeterPlugin);
+    await manager.boot();
+  }
+
+  it('locks modal header & tab bar against flex shrink while making only content scrollable', () => {
+    expect(USAGE_METER_CSS).toMatch(
+      /dialog\.asum-modal-dialog\s*\{[\s\S]*max-height:\s*90vh;[\s\S]*flex-direction:\s*column;[\s\S]*overflow:\s*hidden;/
+    );
+    expect(USAGE_METER_CSS).toMatch(
+      /\.asum-m-header\s*\{[\s\S]*flex:\s*0 0 auto;[\s\S]*overflow-x:\s*auto;[\s\S]*overflow-y:\s*hidden;/
+    );
+    expect(USAGE_METER_CSS).toMatch(
+      /\.asum-tabs\s*\{[\s\S]*flex:\s*0 0 auto;[\s\S]*overflow-x:\s*auto;[\s\S]*overflow-y:\s*hidden;/
+    );
+    expect(USAGE_METER_CSS).toMatch(
+      /\.asum-tab\s*\{[\s\S]*flex:\s*0 0 auto;[\s\S]*white-space:\s*nowrap;/
+    );
+    expect(USAGE_METER_CSS).toMatch(
+      /\.asum-m-content\s*\{[\s\S]*flex:\s*1 1 auto;[\s\S]*min-height:\s*0;[\s\S]*overflow-y:\s*auto;/
+    );
+  });
+
+  it('renders Clear Lock on LOCKED TODAY cards, removes today lockout, recalculates learned cap, and shows toast', async () => {
+    const now = Date.now();
+    const todayParts = getPacificParts(now, 'pacific');
+    const today = todayParts.dayStr;
+    const isWeekend = todayParts.isWeekend;
+    const dayKey = isWeekend ? 'wkend' : 'wkday';
+
+    const seed = createEmptyMeterState();
+    seed.settings.plan = 'PRO';
+    seed.turns = [
+      {
+        id: 't-unlocked',
+        ts: now,
+        pstDay: today,
+        isWeekend,
+        model: 'gemini-4-hydrogen',
+        chatId: 'c1',
+        chatTitle: 'Chat 1',
+        inTok: 100_000,
+        outTok: 50_000,
+        thinkTok: 0,
+        status: 'ok',
+        source: 'usage_metadata',
+        note: '',
+      },
+      {
+        id: 't-locked',
+        ts: now,
+        pstDay: today,
+        isWeekend,
+        model: 'gemini-3-neon',
+        chatId: 'c2',
+        chatTitle: 'Chat 2',
+        inTok: 200_000,
+        outTok: 100_000,
+        thinkTok: 0,
+        status: 'ok',
+        source: 'usage_metadata',
+        note: '',
+      },
+    ];
+    seed.lockouts = [
+      {
+        id: 'lo-prior',
+        ts: now - 86400_000 * 7,
+        pstDay: '2026-12-14',
+        dayOfWeek: 'Mon',
+        isWeekend,
+        plan: 'PRO',
+        model: 'gemini-3-neon',
+        chats: 1,
+        turns: 10,
+        safetyBlocks: 0,
+        crashes: 0,
+        inTok: 8_000_000,
+        outTok: 1_000_000,
+        thinkTok: 0,
+        rawTok: 9_000_000,
+        w5Tok: 13_000_000,
+        attemptedInTok: 0,
+        triggerSource: 'rpc_daily_limit',
+        reasonText: '',
+        ignored: false,
+      },
+      {
+        id: 'lo-today-false',
+        ts: now,
+        pstDay: today,
+        dayOfWeek: 'Mon',
+        isWeekend,
+        plan: 'PRO',
+        model: 'gemini-3-neon',
+        chats: 1,
+        turns: 1,
+        safetyBlocks: 0,
+        crashes: 0,
+        inTok: 200_000,
+        outTok: 100_000,
+        thinkTok: 0,
+        rawTok: 300_000,
+        w5Tok: 700_000,
+        attemptedInTok: 0,
+        triggerSource: 'dom_lockout_modal',
+        reasonText: 'false lock',
+        ignored: false,
+      },
+      {
+        id: 'lo-today-other-model',
+        ts: now,
+        pstDay: today,
+        dayOfWeek: 'Mon',
+        isWeekend,
+        plan: 'PRO',
+        model: 'gemini-helium',
+        chats: 0,
+        turns: 0,
+        safetyBlocks: 0,
+        crashes: 0,
+        inTok: 0,
+        outTok: 0,
+        thinkTok: 0,
+        rawTok: 0,
+        w5Tok: 0,
+        attemptedInTok: 0,
+        triggerSource: 'dom_lockout_modal',
+        reasonText: '0-turn lock',
+        ignored: false,
+      },
+    ];
+    recomputeLearnedCapsFromLockouts(seed);
+    expect(seed.learnedCaps[`PRO::gemini-3-neon::${dayKey}`]?.raw).toBe(4_650_000);
+
+    await storage.set(STORAGE_KEYS.dataKey('usage-meter', 'state'), seed);
+    await bootUsageMeter();
+    await flushMutationsAndTimers();
+
+    // Open dashboard via HUD click (jsdom may not implement showModal)
+    const dialog = ui.mountedDialogs.get('usage-meter:dashboard');
+    expect(dialog).toBeDefined();
+    if (dialog && typeof dialog.showModal !== 'function') {
+      dialog.showModal = () => {
+        dialog.setAttribute('open', '');
+      };
+      dialog.close = () => {
+        dialog.removeAttribute('open');
+      };
+    }
+
+    const hudBody = ui.mountedPanels.get('usage-meter:hud')?.querySelector('.asum-hud-body') as HTMLElement | null;
+    expect(hudBody).not.toBeNull();
+    hudBody?.click();
+    await flushMutationsAndTimers();
+
+    const cards = Array.from(dialog?.querySelectorAll('.asum-meter-item') ?? []);
+    // Includes unlocked model, locked model with turns, and 0-turn locked model
+    expect(cards.length).toBe(3);
+
+    const unlockedCard = cards.find((c) => c.textContent?.includes('gemini-4-hydrogen'));
+    const lockedCard = cards.find((c) => c.textContent?.includes('gemini-3-neon'));
+    const zeroTurnLockedCard = cards.find((c) => c.textContent?.includes('gemini-helium'));
+
+    expect(unlockedCard?.textContent).not.toContain('Clear Lock');
+    expect(lockedCard?.textContent).toContain('LOCKED TODAY');
+    expect(zeroTurnLockedCard?.textContent).toContain('LOCKED TODAY');
+
+    const clearBtn = Array.from(lockedCard?.querySelectorAll('button') ?? []).find(
+      (b) => b.textContent === 'Clear Lock'
+    );
+    expect(clearBtn).toBeDefined();
+    clearBtn?.click();
+    await flushMutationsAndTimers();
+
+    const updated = await storage.get<UsageMeterState>(
+      STORAGE_KEYS.dataKey('usage-meter', 'state'),
+      createEmptyMeterState()
+    );
+    expect(updated.lockouts.map((l) => l.id)).toEqual(['lo-prior', 'lo-today-other-model']);
+    // Learned cap recalculated strictly from lo-prior (9M raw)
+    expect(updated.learnedCaps[`PRO::gemini-3-neon::${dayKey}`]?.raw).toBe(9_000_000);
+    expect(updated.learnedCaps[`PRO::gemini-3-neon::${dayKey}`]?.samples).toBe(1);
+    // Confirmation toast triggered
+    expect(ui.toast).toHaveBeenCalledWith(
+      expect.stringContaining('gemini-3-neon'),
+      expect.objectContaining({ level: 'info' })
+    );
+    // UI re-rendered without LOCKED TODAY on gemini-3-neon
+    const refreshedNeonCard = Array.from(dialog?.querySelectorAll('.asum-meter-item') ?? []).find(
+      (c) => c.textContent?.includes('gemini-3-neon')
+    );
+    expect(refreshedNeonCard?.textContent).not.toContain('LOCKED TODAY');
+    expect(refreshedNeonCard?.textContent).not.toContain('Clear Lock');
   });
 });

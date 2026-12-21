@@ -2,6 +2,7 @@ import type { ToastOptions } from '../../core/types';
 import { clearChildren, h } from '../../core/ui/dom';
 import {
   computeAnalytics,
+  newBucket,
   recomputeLearnedCapsFromLockouts,
   resolveCapForModel,
 } from './analytics';
@@ -213,8 +214,12 @@ export class UsageMeterDashboard {
   ): void {
     const settings = state.settings;
     const useW5 = settings.primaryMetric === 'w5';
-    const models = Object.keys(an.todayByModel).sort(
-      (a, b) => an.todayByModel[b].rawTok - an.todayByModel[a].rawTok
+    const modelSet = new Set<string>([
+      ...Object.keys(an.todayByModel),
+      ...an.lockedToday,
+    ]);
+    const models = Array.from(modelSet).sort(
+      (a, b) => (an.todayByModel[b]?.rawTok ?? 0) - (an.todayByModel[a]?.rawTok ?? 0)
     );
 
     container.appendChild(
@@ -289,7 +294,7 @@ export class UsageMeterDashboard {
       );
     } else {
       for (const m of models) {
-        const s = an.todayByModel[m];
+        const s = an.todayByModel[m] ?? newBucket();
         const cap = resolveCapForModel(state, settings.plan, m, an.reset.isWeekend);
         const used = useW5 ? s.w5Tok : s.rawTok;
         const limit = useW5 ? cap.weighted : cap.raw;
@@ -328,6 +333,19 @@ export class UsageMeterDashboard {
                   { className: 'asum-mono', style: { fontWeight: '600', fontSize: '13px' } },
                   `${pct.toFixed(1)}%`
                 ),
+                isLocked
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'asum-btn asum-btn-sm asum-btn-danger',
+                        title:
+                          "Remove today's lockout entry for this model and recalculate its learned cap",
+                        onClick: () => this.clearLockoutForToday(m, an.today),
+                      },
+                      'Clear Lock'
+                    )
+                  : null,
                 h(
                   'button',
                   {
@@ -483,6 +501,30 @@ export class UsageMeterDashboard {
       );
     }
     container.appendChild(turnsCard);
+  }
+
+  private clearLockoutForToday(model: string, today: string): void {
+    const targetModel = normalizeModel(model);
+    let removedCount = 0;
+    void this.cb
+      .mutateState((st) => {
+        const before = st.lockouts.length;
+        st.lockouts = st.lockouts.filter(
+          (lo) => !(!lo.ignored && lo.pstDay === today && normalizeModel(lo.model) === targetModel)
+        );
+        removedCount = before - st.lockouts.length;
+        recomputeLearnedCapsFromLockouts(st);
+      })
+      .then(() => {
+        if (removedCount > 0) {
+          this.cb.toast(
+            removedCount === 1
+              ? `Cleared today's lock for ${targetModel} and recalculated learned cap.`
+              : `Cleared ${removedCount} lock entries for ${targetModel} today and recalculated learned cap.`,
+            { level: 'info', durationMs: 4000 }
+          );
+        }
+      });
   }
 
   private promptEditModelCap(plan: string, model: string, currentCap: ResolvedCap): void {
