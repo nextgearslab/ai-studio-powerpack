@@ -8,6 +8,7 @@ import {
   consumePendingHandoff,
   isPendingHandoffValid,
   loadHandoffHistory,
+  validateHandoffBrief,
   type HandoffHistoryEntry,
   type HandoffWorkflowSettings,
   type PendingHandoff,
@@ -91,9 +92,11 @@ class HandoffWorkflowController {
   private consumeAbort: AbortController | null = null;
   private progressTimerId = -1;
   private progressStartMs = 0;
+  private progressTitleEl: HTMLSpanElement | null = null;
   private progressStepEl: HTMLDivElement | null = null;
   private progressElapsedEl: HTMLSpanElement | null = null;
   private progressCopyBtn: HTMLButtonElement | null = null;
+  private progressCancelBtn: HTMLButtonElement | null = null;
   private progressBars: HTMLDivElement[] = [];
   private lastExtractedBrief = '';
 
@@ -177,9 +180,11 @@ class HandoffWorkflowController {
     this.noteEl = null;
     this.autoSendEl = null;
     this.segButtons.clear();
+    this.progressTitleEl = null;
     this.progressStepEl = null;
     this.progressElapsedEl = null;
     this.progressCopyBtn = null;
+    this.progressCancelBtn = null;
     this.progressBars = [];
     this.rpcCaptureActive = false;
     this.rpcCapturedRawText = '';
@@ -487,6 +492,7 @@ class HandoffWorkflowController {
 
     if (!this.progressStepEl) {
       this.progressStartMs = Date.now();
+      this.progressTitleEl = h('span', {}, '↪ Handoff in progress');
       this.progressElapsedEl = h('span', { className: 'aispp-handoff-progress-elapsed' }, '0s');
       this.progressBars = [1, 2, 3, 4, 5].map(() =>
         h('div', { className: 'aispp-handoff-step-bar' })
@@ -509,7 +515,7 @@ class HandoffWorkflowController {
         'Copy Brief'
       );
 
-      const cancelBtn = h(
+      this.progressCancelBtn = h(
         'button',
         {
           type: 'button',
@@ -525,12 +531,17 @@ class HandoffWorkflowController {
         h(
           'div',
           { className: 'aispp-handoff-progress-head' },
-          h('span', {}, '↪ Handoff in progress'),
+          this.progressTitleEl,
           this.progressElapsedEl
         ),
         h('div', { className: 'aispp-handoff-steps' }, this.progressBars),
         this.progressStepEl,
-        h('div', { className: 'aispp-handoff-progress-actions' }, this.progressCopyBtn, cancelBtn)
+        h(
+          'div',
+          { className: 'aispp-handoff-progress-actions' },
+          this.progressCopyBtn,
+          this.progressCancelBtn
+        )
       );
 
       ctx.ui.mountFloatingPanel(PROGRESS_PANEL_ID, panel);
@@ -543,6 +554,13 @@ class HandoffWorkflowController {
       }, 1000);
     }
 
+    if (this.progressTitleEl) {
+      this.progressTitleEl.textContent = '↪ Handoff in progress';
+    }
+    if (this.progressCancelBtn) {
+      this.progressCancelBtn.textContent = 'Cancel';
+      this.progressCancelBtn.className = 'aispp-btn aispp-btn-sm aispp-btn-danger';
+    }
     this.progressBars.forEach((bar, idx) => {
       const n = idx + 1;
       bar.classList.toggle('is-done', n < step);
@@ -556,12 +574,29 @@ class HandoffWorkflowController {
     }
   }
 
+  private showProgressError(message: string): void {
+    this.showProgressPanel(3, message);
+    this.stopProgressTimer();
+    if (this.progressTitleEl) {
+      this.progressTitleEl.textContent = '⚠ Extraction failed';
+    }
+    if (this.progressStepEl) {
+      this.progressStepEl.textContent = message;
+    }
+    if (this.progressCancelBtn) {
+      this.progressCancelBtn.textContent = 'Dismiss';
+      this.progressCancelBtn.className = 'aispp-btn aispp-btn-sm';
+    }
+  }
+
   private hideProgressPanel(): void {
     this.stopProgressTimer();
     this.ctx?.ui.unmountFloatingPanel(PROGRESS_PANEL_ID);
+    this.progressTitleEl = null;
     this.progressStepEl = null;
     this.progressElapsedEl = null;
     this.progressCopyBtn = null;
+    this.progressCancelBtn = null;
     this.progressBars = [];
   }
 
@@ -596,6 +631,7 @@ class HandoffWorkflowController {
     this.activeAbort = ac;
     const signal = ac.signal;
     this.lastExtractedBrief = '';
+    let keepErrorPanelVisible = false;
 
     const sourceTitle = ctx.adapter.selectors.getCurrentChatTitle();
     const timeoutMs = Math.max(15, Number(this.settings.timeoutSeconds) || 180) * 1000;
@@ -640,20 +676,40 @@ class HandoffWorkflowController {
         return;
       }
 
-      // Step 3: Extract clean handoff brief, best-effort copy, save to last-5 history
+      // Step 3: Extract clean handoff brief, sanity-check, best-effort copy, save to last-5 history
       this.showProgressPanel(3);
-      const okDelay = await abortableDelay(ctx, 180, signal);
-      if (!okDelay || signal.aborted) return;
+      // Give an in-flight net:rpc-complete event a brief window to arrive after DOM settles
+      const rpcWaitStart = Date.now();
+      while (!this.rpcCapturedRawText && Date.now() - rpcWaitStart < 600) {
+        const okDelay = await abortableDelay(ctx, 100, signal);
+        if (!okDelay || signal.aborted) return;
+      }
 
       const brief = ctx.adapter.actions.getLastResponseMarkdown({
         preferredRawMarkdown: this.rpcCapturedRawText,
       });
       this.rpcCaptureActive = false;
 
-      if (!brief.trim()) {
-        ctx.ui.toast('Could not extract a handoff brief from the AI response.', {
+      const check = validateHandoffBrief(brief);
+      if (!check.ok) {
+        const turns = ctx.adapter.actions.getModelTurns();
+        const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+        const hasNativeCopy = ctx.adapter.selectors.hasCodeBlockCopyButton(lastTurn);
+        ctx.logger.warn('Handoff extraction failed sanity guard:', {
+          reason: check.reason,
+          length: brief.trim().length,
+          hasNativeCopy,
+          usedRpc: Boolean(this.rpcCapturedRawText),
+        });
+        keepErrorPanelVisible = true;
+        this.showProgressError(
+          hasNativeCopy
+            ? 'Could not extract handoff brief — please click Copy on the Markdown block and paste it manually.'
+            : 'Could not extract handoff brief — please copy it manually.'
+        );
+        ctx.ui.toast('Could not extract handoff brief — please copy it manually', {
           level: 'error',
-          durationMs: 4000,
+          durationMs: 6000,
         });
         return;
       }
@@ -712,7 +768,9 @@ class HandoffWorkflowController {
       this.rpcCaptureActive = false;
       if (this.activeAbort === ac) {
         this.activeAbort = null;
-        this.hideProgressPanel();
+        if (!keepErrorPanelVisible) {
+          this.hideProgressPanel();
+        }
       }
     }
   }

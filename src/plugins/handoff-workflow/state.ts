@@ -34,8 +34,38 @@ export const PENDING_HANDOFF_KEY = 'pendingHandoff';
 export const HISTORY_DATA_KEY = 'history';
 export const MAX_HANDOFF_HISTORY = 5;
 export const PENDING_HANDOFF_TTL_MS = 2 * 60 * 1000;
+export const MIN_HANDOFF_LENGTH = 80;
 /** Wait past draft-guard's initial restore (350ms) + re-verify (650ms) window. */
 export const DRAFT_GUARD_SETTLE_MS = 1050;
+
+const TIMESTAMP_ONLY_RE = /^\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?(?:[\s·•\-–—|]*[\d.]*\s*(?:s|sec|secs|seconds|m|min|mins|minute|minutes)?)?$/i;
+const DURATION_OR_LABEL_ONLY_RE = /^(?:(?:thought for\s+)?\d+(?:\.\d+)?\s*(?:s|sec|secs|seconds)|(?:<>\s*)?(?:markdown|md|text|txt|copy|content_copy|download|model|thought|thoughts))$/i;
+
+export type HandoffValidationResult =
+  | { ok: true }
+  | { ok: false; reason: 'empty' | 'timestamp' | 'too_short' };
+
+export function validateHandoffBrief(text: string): HandoffValidationResult {
+  const trimmed = (text ?? '').trim();
+  if (!trimmed) return { ok: false, reason: 'empty' };
+
+  const nonEmptyLines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (
+    nonEmptyLines.length === 0 ||
+    nonEmptyLines.every((line) => TIMESTAMP_ONLY_RE.test(line) || DURATION_OR_LABEL_ONLY_RE.test(line))
+  ) {
+    return { ok: false, reason: 'timestamp' };
+  }
+
+  if (trimmed.length < MIN_HANDOFF_LENGTH) {
+    return { ok: false, reason: 'too_short' };
+  }
+
+  return { ok: true };
+}
 
 export function isPendingHandoffValid(
   pending: unknown,

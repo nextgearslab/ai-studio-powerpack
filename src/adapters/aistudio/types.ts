@@ -83,6 +83,7 @@ export interface AiStudioSelectors {
   extractResponseMarkdown(turnEl: Element | null): string;
   extractMarkdownFromRpcPayload(rawText: string): string;
   unwrapSingleFencedBlock(text: string): string;
+  hasCodeBlockCopyButton(turnEl: Element | null): boolean;
   getTurnSignature(turnEl: Element, text: string): string;
   detectPlanFromDom(): 'FREE' | 'PRO' | 'ULTRA' | null;
   readModelForMeter(fallback?: string): string;

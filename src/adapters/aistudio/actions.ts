@@ -1,6 +1,7 @@
 import {
   extractMarkdownFromRpcPayload,
   extractResponseMarkdown,
+  isTimestampOrChromeOnly,
   unwrapSingleFencedBlock,
 } from './extraction';
 import {
@@ -325,7 +326,11 @@ export function getLastResponseMarkdown(
         ? extractMarkdownFromRpcPayload(rpcRaw) || rpcRaw
         : rpcRaw
     );
-    if (unwrappedRpc && (domMd.length === 0 || unwrappedRpc.length >= domMd.length * 0.4)) {
+    if (
+      unwrappedRpc &&
+      !isTimestampOrChromeOnly(unwrappedRpc) &&
+      (domMd.length === 0 || isTimestampOrChromeOnly(domMd) || unwrappedRpc.length >= domMd.length * 0.4)
+    ) {
       return unwrappedRpc;
     }
   }

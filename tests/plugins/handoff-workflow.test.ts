@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   extractMarkdownFromRpcPayload,
   extractResponseMarkdown,
+  hasCodeBlockCopyButton,
   unwrapSingleFencedBlock,
 } from '../../src/adapters/aistudio';
 import { getLastResponseMarkdown } from '../../src/adapters/aistudio/actions';
@@ -9,15 +10,18 @@ import { EventBus } from '../../src/core/event-bus';
 import { PluginManager } from '../../src/core/plugin-manager';
 import { StorageManager, type StorageBackend } from '../../src/core/storage';
 import type { MainBridgeClient, PowerpackPlugin, ShadowUiHost } from '../../src/core/types';
+import { plugin as handoffPlugin } from '../../src/plugins/handoff-workflow';
 import {
   DEFAULT_HANDOFF_SETTINGS,
   MAX_HANDOFF_HISTORY,
+  MIN_HANDOFF_LENGTH,
   PENDING_HANDOFF_KEY,
   PENDING_HANDOFF_TTL_MS,
   appendHandoffHistory,
   consumePendingHandoff,
   isPendingHandoffValid,
   loadHandoffHistory,
+  validateHandoffBrief,
   type HandoffWorkflowSettings,
   type PendingHandoff,
 } from '../../src/plugins/handoff-workflow/state';
@@ -264,6 +268,230 @@ describe('handoff-workflow clean response extraction', () => {
       '## 1. Goal\nRaw RPC markdown with exact formatting.'
     );
     expect(getLastResponseMarkdown()).toBe('Flattened DOM text with missing nuance.');
+  });
+
+  it('extracts live AI Studio ms-code-block wrapped in mat-expansion-panel and ignores footer timestamp', () => {
+    const briefBody = [
+      '## 1. Goal',
+      'Fix response extraction so the handoff brief inside the collapsible Markdown card is preserved verbatim.',
+      '',
+      '## 2. Current State',
+      'Updated src/adapters/aistudio/extraction.ts to keep mat-expansion-panel code cards intact.',
+      '',
+      HANDOFF_CLOSING_LINE,
+    ].join('\n');
+
+    const turn = document.createElement('ms-chat-turn');
+    turn.setAttribute('data-turn-role', 'Model');
+
+    // Collapsible Thought panel (must be stripped)
+    const thoughtPanel = document.createElement('mat-expansion-panel');
+    const thoughtHeader = document.createElement('mat-expansion-panel-header');
+    thoughtHeader.textContent = 'Thoughts';
+    const thoughtBody = document.createElement('div');
+    const thoughtPre = document.createElement('pre');
+    thoughtPre.textContent = 'Internal chain of thought code sample';
+    thoughtBody.appendChild(thoughtPre);
+    thoughtPanel.append(thoughtHeader, thoughtBody);
+
+    // AI Studio <> Markdown code-block card wrapped in mat-expansion-panel (must be preserved!)
+    const codeBlock = document.createElement('ms-code-block');
+    const codePanel = document.createElement('mat-expansion-panel');
+    const codeHeader = document.createElement('mat-expansion-panel-header');
+    const codeLabel = document.createElement('span');
+    codeLabel.textContent = 'Markdown';
+    const dlBtn = document.createElement('button');
+    dlBtn.setAttribute('aria-label', 'Download');
+    dlBtn.textContent = 'download';
+    const copyBtn = document.createElement('button');
+    copyBtn.setAttribute('aria-label', 'Copy code');
+    copyBtn.textContent = 'content_copy';
+    const collapseBtn = document.createElement('button');
+    collapseBtn.setAttribute('aria-label', 'Collapse');
+    collapseBtn.textContent = 'expand_less';
+    codeHeader.append(codeLabel, dlBtn, copyBtn, collapseBtn);
+
+    const codeContent = document.createElement('div');
+    codeContent.className = 'mat-expansion-panel-content';
+    const pre = document.createElement('pre');
+    const code = document.createElement('code');
+    code.textContent = briefBody;
+    pre.appendChild(code);
+    codeContent.appendChild(pre);
+    codePanel.append(codeHeader, codeContent);
+    codeBlock.appendChild(codePanel);
+
+    // Footer with timestamp + duration (must NEVER be extracted as the response)
+    const footer = document.createElement('div');
+    footer.className = 'model-turn-footer';
+    const ts = document.createElement('span');
+    ts.textContent = '4:19 PM-42.2s';
+    const thumbUp = document.createElement('button');
+    thumbUp.textContent = 'thumb_up';
+    footer.append(ts, thumbUp);
+
+    turn.append(thoughtPanel, codeBlock, footer);
+
+    expect(hasCodeBlockCopyButton(turn)).toBe(true);
+    const extracted = extractResponseMarkdown(turn);
+    expect(extracted).toBe(briefBody);
+    expect(extracted).not.toContain('4:19 PM');
+    expect(extracted).not.toContain('42.2s');
+    expect(extracted).not.toContain('Internal chain of thought');
+    expect(extracted).not.toContain('content_copy');
+    expect(extracted).not.toMatch(/^Markdown$/m);
+  });
+
+  it('returns empty string for timestamp-footer-only turns and prefers valid RPC over footer DOM', () => {
+    document.body.textContent = '';
+    const turn = document.createElement('ms-chat-turn');
+    turn.setAttribute('data-turn-role', 'Model');
+    const ts = document.createElement('div');
+    ts.textContent = '4:19 PM-42.2s';
+    turn.appendChild(ts);
+    document.body.appendChild(turn);
+
+    expect(extractResponseMarkdown(turn)).toBe('');
+    expect(getLastResponseMarkdown()).toBe('');
+
+    const rawRpc = '```markdown\n## 1. Goal\nRecovered from raw RPC stream.\n```';
+    expect(getLastResponseMarkdown({ preferredRawMarkdown: rawRpc })).toBe(
+      '## 1. Goal\nRecovered from raw RPC stream.'
+    );
+  });
+});
+
+describe('handoff-workflow sanity guard', () => {
+  it('rejects empty, timestamp/duration-only, and suspiciously short extracts', () => {
+    expect(validateHandoffBrief('')).toEqual({ ok: false, reason: 'empty' });
+    expect(validateHandoffBrief('4:19 PM-42.2s')).toEqual({ ok: false, reason: 'timestamp' });
+    expect(validateHandoffBrief('4:19 PM · 42.2s')).toEqual({ ok: false, reason: 'timestamp' });
+    expect(validateHandoffBrief('Markdown')).toEqual({ ok: false, reason: 'timestamp' });
+    expect(validateHandoffBrief('Too short to be a handoff brief.')).toEqual({
+      ok: false,
+      reason: 'too_short',
+    });
+
+    const validBrief = 'A'.repeat(MIN_HANDOFF_LENGTH);
+    expect(validateHandoffBrief(validBrief)).toEqual({ ok: true });
+  });
+
+  it('aborts navigation and keeps a dismissible error panel when extraction returns footer-only text', async () => {
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const mountedPanels = new Map<string, HTMLElement>();
+    const mountedDialogs = new Map<string, HTMLDialogElement>();
+    const registeredQuickActions: Array<{ id: string; label: string; onClick: () => void | Promise<void> }> = [];
+    const toastSpy = vi.fn();
+    const navigateSpy = vi.fn(async () => true);
+
+    const ui: ShadowUiHost = {
+      toast: toastSpy,
+      mountFloatingPanel: vi.fn((id, el) => {
+        mountedPanels.set(id, el);
+      }),
+      unmountFloatingPanel: vi.fn((id) => {
+        mountedPanels.delete(id);
+      }),
+      registerToolbarButton: vi.fn(),
+      unregisterToolbarButton: vi.fn(),
+      registerQuickAction: vi.fn((def) => {
+        registeredQuickActions.push(def);
+      }),
+      unregisterQuickAction: vi.fn(),
+      mountDialog: vi.fn((id, el) => {
+        Object.assign(el, {
+          showModal: () => {
+            el.setAttribute('open', '');
+          },
+          close: () => {
+            el.removeAttribute('open');
+          },
+        });
+        mountedDialogs.set(id, el);
+      }),
+      unmountDialog: vi.fn((id) => {
+        mountedDialogs.delete(id);
+      }),
+      addStyleSheet: vi.fn(),
+      removeStyleSheet: vi.fn(),
+      openSettingsDrawer: vi.fn(),
+      closeSettingsDrawer: vi.fn(),
+      resetLauncherPosition: vi.fn(async () => {}),
+      isOwnNode: () => false,
+    };
+
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+
+    const manager = new PluginManager({
+      bus,
+      bridge,
+      storage,
+      ui,
+      adapter: {
+        selectors: {
+          getCurrentChatTitle: () => 'Test Chat',
+          isNewChatPath: () => false,
+          extractMarkdownFromRpcPayload: () => '',
+          hasCodeBlockCopyButton: () => true,
+        } as never,
+        actions: {
+          setPromptText: vi.fn(async () => true),
+          submitPrompt: vi.fn(async () => true),
+          waitForStreamComplete: vi.fn(async () => ({ completed: true, turnEl: null, text: '' })),
+          getLastResponseMarkdown: vi.fn(() => '4:19 PM-42.2s'),
+          getModelTurns: vi.fn(() => []),
+          navigateToNewChat: navigateSpy,
+        } as never,
+      },
+    });
+
+    manager.register(handoffPlugin);
+    await manager.boot();
+
+    const quickAction = registeredQuickActions.find((a) => a.label === 'Continue in New Chat');
+    expect(quickAction).toBeDefined();
+    await quickAction!.onClick();
+
+    // Wait a microtask for dialog to mount, then click primary "Continue in New Chat" button
+    await Promise.resolve();
+    await Promise.resolve();
+    const dialog = Array.from(mountedDialogs.values())[0];
+    expect(dialog).toBeDefined();
+    const submitBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Continue in New Chat'
+    );
+    expect(submitBtn).toBeDefined();
+    submitBtn!.click();
+
+    // Wait for step 3's 600ms RPC grace window + guard failure
+    await new Promise((r) => setTimeout(r, 800));
+
+    expect(navigateSpy).not.toHaveBeenCalled();
+    const scoped = storage.createScoped<HandoffWorkflowSettings>(
+      'handoff-workflow',
+      DEFAULT_HANDOFF_SETTINGS
+    );
+    expect(await scoped.getData(PENDING_HANDOFF_KEY, null)).toBeNull();
+    expect(toastSpy).toHaveBeenCalledWith(
+      'Could not extract handoff brief — please copy it manually',
+      expect.objectContaining({ level: 'error' })
+    );
+
+    const progressPanel = mountedPanels.get('handoff-workflow:progress');
+    expect(progressPanel).toBeDefined();
+    const dismissBtn = Array.from(progressPanel!.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Dismiss'
+    );
+    expect(dismissBtn).toBeDefined();
+    dismissBtn!.click();
+    expect(mountedPanels.has('handoff-workflow:progress')).toBe(false);
+
+    await manager.disposeAll();
   });
 });
 

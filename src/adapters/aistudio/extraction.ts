@@ -1,13 +1,16 @@
 export const RESPONSE_JUNK_SELECTORS = [
   'ms-thought-chunk',
-  '[class*="thought"]',
-  'mat-expansion-panel',
+  '[class*="thought-chunk"]',
+  '[class*="thought-container"]',
+  '[class*="thought-panel"]',
+  '[data-test-id*="thought" i]',
   'ms-grounding-sources',
   'ms-search-entry-point',
   '[class*="grounding"]',
   '[class*="citation"]',
   '[class*="source-chip"]',
   '[class*="turn-footer"]',
+  '[class*="model-turn-footer"]',
   '[class*="actions-container"]',
   '[class*="turn-options"]',
   '[class*="turn-actions"]',
@@ -15,6 +18,7 @@ export const RESPONSE_JUNK_SELECTORS = [
   '.author-label',
   '[class*="turn-header"]',
   '[class*="turn-metadata"]',
+  '[class*="turn-timestamp"]',
   '[class*="timestamp"]',
   'time',
   '[class*="model-response-time"]',
@@ -23,9 +27,9 @@ export const RESPONSE_JUNK_SELECTORS = [
   '[class*="code-header"]',
   '.code-block-decoration',
   'ms-code-block header',
+  'ms-code-block mat-expansion-panel-header',
   'ms-code-block [class*="toolbar"]',
   'ms-code-block [class*="actions"]',
-  'ms-code-block [class*="header"]',
   '.copy-button',
   '.download-button',
   'button',
@@ -49,18 +53,156 @@ const OUTER_WRAPPER_LANGS = new Set([
   'plaintext',
 ]);
 
+const TIMESTAMP_DURATION_RE =
+  /^\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?(?:[\s·•\-–—|]+\d+(?:\.\d+)?\s*(?:s|sec|secs|seconds|m|min|mins|minute|minutes))?$/i;
+
 const CHROME_LINE_PATTERNS: RegExp[] = [
   /^(?:model|assistant|thought|thoughts|thinking)$/i,
-  /^(?:text|copy|content_copy|download|thumb_up|thumb_down|more_vert|more_horiz|expand_less|expand_more|check|edit|refresh|delete|close_fullscreen|open_in_full)$/i,
+  /^(?:<>\s*)?(?:markdown|md|text|txt|plain|code)$/i,
+  /^(?:copy|content_copy|download|thumb_up|thumb_down|more_vert|more_horiz|expand_less|expand_more|check|edit|refresh|delete|close_fullscreen|open_in_full|code_blocks?)$/i,
   /^(?:thought for\s+[\d.]+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes))$/i,
   /^\d+(?:\.\d+)?\s*(?:s|sec|secs|seconds)$/i,
-  /^\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?$/i,
+  TIMESTAMP_DURATION_RE,
 ];
 
 function isChromeLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return true;
   return CHROME_LINE_PATTERNS.some((re) => re.test(trimmed));
+}
+
+export function isTimestampOrChromeOnly(text: string): boolean {
+  const lines = text
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return true;
+  return lines.every((line) => isChromeLine(line));
+}
+
+function getHeaderLabelText(el: Element): string {
+  const clone = el.cloneNode(true) as Element;
+  clone.querySelectorAll('mat-icon, svg, button, .material-symbols-outlined, .material-symbols-rounded, .material-icons').forEach((n) => n.remove());
+  return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+}
+
+function isThoughtExpansionPanel(panel: Element): boolean {
+  if (panel.closest('ms-code-block')) return false;
+  const header = panel.querySelector('mat-expansion-panel-header, [class*="panel-header"], summary');
+  if (header) {
+    const label = getHeaderLabelText(header);
+    if (/^(?:thoughts?|thinking|thought for\b)/i.test(label)) {
+      return true;
+    }
+  }
+  if (panel.querySelector('ms-thought-chunk, [class*="thought-chunk"], [class*="thought-container"], [class*="thought-panel"]')) {
+    return !panel.querySelector('ms-code-block');
+  }
+  const cls = typeof panel.className === 'string' ? panel.className : '';
+  return /\bthought/i.test(cls) && !panel.querySelector('ms-code-block');
+}
+
+function isCodeBlockContainer(el: Element): boolean {
+  return (
+    el.tagName === 'MS-CODE-BLOCK' ||
+    el.tagName === 'PRE' ||
+    (typeof el.className === 'string' && /\bcode-block\b/i.test(el.className))
+  );
+}
+
+/**
+ * Removes thought panels and UI chrome WITHOUT deleting collapsible code-block cards
+ * (AI Studio wraps `ms-code-block` inside `mat-expansion-panel`).
+ */
+export function stripResponseJunk(root: Element): void {
+  // 1. Remove thought expansion panels explicitly BEFORE generic class pruning
+  Array.from(root.querySelectorAll('mat-expansion-panel')).forEach((panel) => {
+    if (isThoughtExpansionPanel(panel)) {
+      panel.remove();
+    }
+  });
+
+  // 2. Remove code-block header/chrome bars safely (never remove a node holding <pre>/<code>)
+  Array.from(
+    root.querySelectorAll(
+      'ms-code-block [class*="header"], [class*="code-block"] mat-expansion-panel-header, [class*="code-block"] [class*="toolbar"], [class*="code-block"] [class*="actions"], [class*="code-block"] header'
+    )
+  ).forEach((el) => {
+    if (!el.querySelector('pre, code, ms-code-block')) {
+      el.remove();
+    }
+  });
+
+  // 3. Remove generic thought elements only if they do not wrap code blocks
+  Array.from(root.querySelectorAll('[class*="thought"]')).forEach((el) => {
+    if (
+      el.tagName === 'MS-THOUGHT-CHUNK' ||
+      el.matches('[class*="thought-chunk"], [class*="thought-container"], [class*="thought-panel"], [data-test-id*="thought" i]')
+    ) {
+      el.remove();
+      return;
+    }
+    if (!el.querySelector('ms-code-block, pre')) {
+      el.remove();
+    }
+  });
+
+  // 4. Remove remaining non-content junk selectors (protecting anything containing <pre>/ms-code-block)
+  root.querySelectorAll(RESPONSE_JUNK_SELECTORS.join(',')).forEach((el) => {
+    if (!root.contains(el)) return;
+    if (
+      (el.matches('[class*="header"], [class*="toolbar"], [class*="actions"], [class*="turn-header"], [class*="turn-footer"]') &&
+        el.querySelector('ms-code-block, pre')) ||
+      isCodeBlockContainer(el)
+    ) {
+      return;
+    }
+    el.remove();
+  });
+}
+
+function readCodeElementText(container: Element): string {
+  const pre = container.tagName === 'PRE' ? container : container.querySelector('pre');
+  const codeEl = pre?.querySelector('code') ?? container.querySelector('code');
+  const target = codeEl ?? pre;
+  if (!target) return '';
+
+  const clone = target.cloneNode(true) as Element;
+  clone.querySelectorAll('br').forEach((br) => br.replaceWith(document.createTextNode('\n')));
+  return (clone.textContent || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
+}
+
+function collectOutermostCodeBlocks(root: Element): Element[] {
+  const candidates = Array.from(
+    root.querySelectorAll('ms-code-block, [class*="code-block"], pre')
+  ).filter((el) => {
+    if (!el.querySelector('pre, code') && el.tagName !== 'PRE') return false;
+    return readCodeElementText(el).trim().length > 0;
+  });
+
+  // Keep only outermost matching containers so `ms-code-block` + inner `pre` aren't double-counted
+  return candidates.filter(
+    (node) => !candidates.some((other) => other !== node && other.contains(node))
+  );
+}
+
+export function hasCodeBlockCopyButton(turnEl: Element | null): boolean {
+  if (!turnEl) return false;
+  const codeBlock = turnEl.querySelector('ms-code-block, [class*="code-block"]');
+  if (!codeBlock) return false;
+  return Array.from(codeBlock.querySelectorAll('button')).some((btn) => {
+    const meta = [
+      btn.getAttribute('aria-label'),
+      btn.getAttribute('title'),
+      btn.getAttribute('mattooltip'),
+      btn.textContent,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return meta.includes('copy') || meta.includes('content_copy');
+  });
 }
 
 export function stripLeadingTrailingChromeLines(text: string): string {
@@ -162,14 +304,19 @@ function detectCodeBlockLang(container: Element): string {
   const dataLang = container.getAttribute('data-language') || codeEl?.getAttribute('data-language');
   if (dataLang) return dataLang.trim().toLowerCase();
 
+  const header = container.querySelector(
+    'mat-expansion-panel-header, [class*="code-block-header"], [class*="code-header"], header'
+  );
+  if (header) {
+    const label = getHeaderLabelText(header).replace(/^<>\s*/, '').toLowerCase();
+    if (/^[a-z0-9_+-]+$/.test(label)) return label;
+  }
+
   return '';
 }
 
 function formatCodeBlock(container: Element): string {
-  const pre = container.tagName === 'PRE' ? container : container.querySelector('pre');
-  const codeEl = pre?.querySelector('code') ?? container.querySelector('code');
-  const raw = (codeEl?.textContent ?? pre?.textContent ?? '').replace(/\r\n/g, '\n');
-  const body = raw.replace(/\n+$/, '');
+  const body = readCodeElementText(container);
   const lang = detectCodeBlockLang(container);
   const fenceLen = Math.max(3, longestFenceRun(body, '`') + 1);
   const fence = '`'.repeat(fenceLen);
@@ -434,7 +581,12 @@ export function extractMarkdownFromRpcPayload(rawText: string): string {
         .slice(2)
         .some((v) => v === true || (v === 1 && node.length >= 10));
       const val = node[1];
-      if (!isThoughtPart && !val.startsWith('models/') && !val.startsWith('text/')) {
+      if (
+        !isThoughtPart &&
+        !val.startsWith('models/') &&
+        !val.startsWith('text/') &&
+        !/^[A-Za-z0-9+/=_-]{120,}$/.test(val)
+      ) {
         protoChunks.push(val);
       }
       return;
@@ -452,11 +604,50 @@ export function extractResponseMarkdown(turnEl: Element | null): string {
   if (!turnEl) return '';
   const clone = turnEl.cloneNode(true) as Element;
 
-  // Strip thought chunks, headers, footers, buttons, icons, timestamps, citations
-  clone.querySelectorAll(RESPONSE_JUNK_SELECTORS.join(',')).forEach((el) => el.remove());
+  // Capture code-block header language hints BEFORE stripping header chrome
+  const preHints = new Map<Element, string>();
+  Array.from(clone.querySelectorAll('ms-code-block, [class*="code-block"]')).forEach((el) => {
+    const lang = detectCodeBlockLang(el);
+    if (lang) preHints.set(el, lang);
+  });
 
+  // Strip thought panels, headers, footers, buttons, icons, timestamps, citations
+  // while preserving collapsible code-block cards (mat-expansion-panel wrapping pre/code).
+  stripResponseJunk(clone);
+
+  // Fast path: single prominent fenced code block (e.g. AI Studio's `<> Markdown` card)
+  const codeBlocks = collectOutermostCodeBlocks(clone);
+  if (codeBlocks.length === 1) {
+    const blockEl = codeBlocks[0];
+    const blockText = readCodeElementText(blockEl).trim();
+    const blockLang = preHints.get(blockEl) || detectCodeBlockLang(blockEl);
+    if (blockText.length > 0) {
+      const outsideClone = clone.cloneNode(true) as Element;
+      const outsideBlocks = collectOutermostCodeBlocks(outsideClone);
+      for (const ob of outsideBlocks) ob.remove();
+      const outsideRaw = Array.from(outsideClone.childNodes)
+        .map(serializeBlock)
+        .join('')
+        .replace(/\r\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+      const outsideClean = stripLeadingTrailingChromeLines(outsideRaw);
+      const isWrapperLang = OUTER_WRAPPER_LANGS.has(blockLang);
+      const outsideIsNegligible =
+        outsideClean.length === 0 ||
+        isTimestampOrChromeOnly(outsideClean) ||
+        outsideClean.length < Math.min(120, Math.round(blockText.length * 0.25));
+
+      if (isWrapperLang || outsideIsNegligible) {
+        return unwrapSingleFencedBlock(blockText);
+      }
+    }
+  }
+
+  // Fallback: serialize full cleaned response body
   const serialized = Array.from(clone.childNodes).map(serializeBlock).join('');
   const collapsed = serialized.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   const scrubbed = stripLeadingTrailingChromeLines(collapsed);
+  if (!scrubbed || isTimestampOrChromeOnly(scrubbed)) return '';
   return unwrapSingleFencedBlock(scrubbed);
 }

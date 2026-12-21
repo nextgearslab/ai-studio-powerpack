@@ -6,6 +6,8 @@ export { aistudioActions, aistudioSelectors };
 export {
   extractMarkdownFromRpcPayload,
   extractResponseMarkdown,
+  hasCodeBlockCopyButton,
+  isTimestampOrChromeOnly,
   unwrapSingleFencedBlock,
 } from './extraction';
 export * from './types';

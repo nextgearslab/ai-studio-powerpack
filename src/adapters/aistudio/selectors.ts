@@ -1,8 +1,10 @@
 import {
-  RESPONSE_JUNK_SELECTORS,
   extractMarkdownFromRpcPayload,
   extractResponseMarkdown,
+  hasCodeBlockCopyButton,
+  isTimestampOrChromeOnly,
   stripLeadingTrailingChromeLines,
+  stripResponseJunk,
   unwrapSingleFencedBlock,
 } from './extraction';
 import type {
@@ -635,7 +637,7 @@ export function extractCleanResponse(
 
   const clone = turnEl.cloneNode(true) as Element;
 
-  clone.querySelectorAll(RESPONSE_JUNK_SELECTORS.join(',')).forEach((el) => el.remove());
+  stripResponseJunk(clone);
 
   if (skipCodeBlocks) {
     clone.querySelectorAll('pre').forEach((pre) => {
@@ -652,7 +654,8 @@ export function extractCleanResponse(
 
   let text = clone.textContent || '';
   if (raw) {
-    return stripLeadingTrailingChromeLines(text.replace(/\n{3,}/g, '\n\n').trim());
+    const cleaned = stripLeadingTrailingChromeLines(text.replace(/\n{3,}/g, '\n\n').trim());
+    return isTimestampOrChromeOnly(cleaned) ? '' : cleaned;
   }
 
   text = text
@@ -831,6 +834,7 @@ export const aistudioSelectors: AiStudioSelectors = {
   extractResponseMarkdown,
   extractMarkdownFromRpcPayload,
   unwrapSingleFencedBlock,
+  hasCodeBlockCopyButton,
   getTurnSignature,
   detectPlanFromDom,
   readModelForMeter,
