@@ -428,7 +428,7 @@ class HandoffWorkflowController {
     if (!this.customHintEl) return;
     if (this.selectedTemplate === 'universal') {
       this.customHintEl.textContent =
-        'Dense 6-section brief inside a single fenced markdown block.';
+        'Dense 7-section brief inside a single fenced markdown block.';
     } else if (this.selectedTemplate === 'coding') {
       this.customHintEl.textContent =
         'Emphasizes repo paths, architecture invariants, commands, tests, and git status.';

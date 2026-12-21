@@ -87,7 +87,10 @@ describe('handoff-workflow prompt builder', () => {
     expect(prompt).toContain('3. Key Context & Hard Rules');
     expect(prompt).toContain('4. Dead Ends / Known Issues');
     expect(prompt).toContain('5. Exact Next Step');
-    expect(prompt).toContain('6. Relevant Artifacts');
+    expect(prompt).toContain('## 6. Working Style & Collaboration Preferences (CRITICAL)');
+    expect(prompt).toContain('## 7. Relevant Artifacts');
+    expect(prompt).toContain("collaboration/prompting preferences");
+    expect(prompt).toContain('smaller pending ideas/follow-ups');
     expect(prompt.endsWith(HANDOFF_CLOSING_LINE)).toBe(true);
   });
 
@@ -98,6 +101,10 @@ describe('handoff-workflow prompt builder', () => {
     expect(prompt).toContain('Architecture invariants');
     expect(prompt).toContain('git status');
     expect(prompt).toContain('verified test outcomes');
+    expect(prompt).toContain('## 6. Working Style & Collaboration Preferences (CRITICAL)');
+    expect(prompt).toContain('## 7. Relevant Artifacts');
+    expect(prompt).toContain("collaboration/prompting preferences");
+    expect(prompt).toContain('smaller pending ideas/follow-ups');
     expect(prompt.endsWith(HANDOFF_CLOSING_LINE)).toBe(true);
   });
 

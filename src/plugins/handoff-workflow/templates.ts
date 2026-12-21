@@ -9,6 +9,7 @@ Output requirements:
 - Output ONLY a single fenced \`markdown\` code block — no preamble, no commentary before or after.
 - Be dense, concrete, and factual. Preserve exact names, file paths, versions, numbers, identifiers, and constraints. No fluff or filler.
 - Omit nothing essential; mark unknown items explicitly rather than guessing.
+- Preserve both the exact technical state AND the user's collaboration/prompting preferences—and keep smaller pending ideas/follow-ups explicitly listed instead of silently dropping them.
 
 Include these sections inside the fenced markdown block:
 ## 1. Goal
@@ -26,7 +27,10 @@ Approaches already tried that failed, blockers, bugs, or caveats not to repeat.
 ## 5. Exact Next Step
 The single clearest immediate action to take next.
 
-## 6. Relevant Artifacts
+## 6. Working Style & Collaboration Preferences (CRITICAL)
+Capture specifically how the user wants the AI to respond and collaborate so the next chat feels identical from message #1: tone, verbosity/brevity, formatting rules, things to avoid/pet peeves, how tool/IDE prompts should be packaged (e.g. single bundled prompt vs split, verification & git commit rules, model/new-chat/screenshot recommendations), and any recurring workflow habits or constraints. Do NOT compress these into a single bullet.
+
+## 7. Relevant Artifacts
 (If any) Exact paths, URLs, snippets, specs, or outputs needed to continue.
 
 End the brief inside the code block with this exact line:
@@ -38,6 +42,7 @@ Output requirements:
 - Output ONLY a single fenced \`markdown\` code block — no preamble, no commentary before or after.
 - Be dense, concrete, and factual. Preserve exact repo file paths, symbol names, CLI commands, versions, error messages, and numbers. No fluff or filler.
 - Do not fabricate test results, diffs, or file contents; explicitly mark anything unverified.
+- Preserve both the exact technical state AND the user's collaboration/prompting preferences—and keep smaller pending ideas/follow-ups explicitly listed instead of silently dropping them.
 
 Include these sections inside the fenced markdown block:
 ## 1. Goal
@@ -55,7 +60,10 @@ Failed attempts, flaky behavior, edge cases, lint/type/build errors, or remainin
 ## 5. Exact Next Step
 The single clearest next file edit, command, or verification step to execute.
 
-## 6. Relevant Artifacts
+## 6. Working Style & Collaboration Preferences (CRITICAL)
+Capture specifically how the user wants the AI to respond and collaborate so the next chat feels identical from message #1: tone, verbosity/brevity, formatting rules, things to avoid/pet peeves, how tool/IDE prompts should be packaged (e.g. single bundled prompt vs split, verification & git commit rules, model/new-chat/screenshot recommendations), and any recurring workflow habits or constraints. Do NOT compress these into a single bullet.
+
+## 7. Relevant Artifacts
 (If any) Exact file paths, test suites, build/typecheck/test commands, verified test outcomes, and key config or schema snippets.
 
 End the brief inside the code block with this exact line:
