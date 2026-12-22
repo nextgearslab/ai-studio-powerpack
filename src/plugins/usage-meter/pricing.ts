@@ -63,11 +63,12 @@ export function normalizeMeterState(raw: unknown): UsageMeterState {
 
 export function normalizeModel(modelId: string | null | undefined): string {
   if (!modelId || typeof modelId !== 'string') return 'unknown';
-  return modelId
+  const cleaned = modelId
     .trim()
     .toLowerCase()
     .replace(/^models\//, '')
     .replace(/^publishers\/google\/models\//, '');
+  return cleaned || 'unknown';
 }
 
 export function getModelRates(modelId: string): [number, number, number] {

@@ -15,34 +15,111 @@ export interface ParsedGenerateResponse {
   estThinkChars: number;
 }
 
+const MODEL_RESOURCE_RE = /^(?:publishers\/google\/)?models\/([a-z0-9._-]+)$/i;
+const KNOWN_MODEL_PREFIX_RE = /^(?:gemini|gemma|learnlm|imagen|veo)-[a-z0-9._-]+$/i;
+
+function matchModelResourceString(val: unknown): string | null {
+  if (typeof val !== 'string') return null;
+  const m = val.trim().match(MODEL_RESOURCE_RE);
+  if (!m) return null;
+  const normalized = normalizeModel(m[1]);
+  return normalized !== 'unknown' ? normalized : null;
+}
+
+function normalizeKnownModelString(val: unknown): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  const fromResource = matchModelResourceString(trimmed);
+  if (fromResource) return fromResource;
+  if (KNOWN_MODEL_PREFIX_RE.test(trimmed)) {
+    const normalized = normalizeModel(trimmed);
+    return normalized !== 'unknown' ? normalized : null;
+  }
+  return null;
+}
+
 export function extractModelFromRequest(url: string, bodyText: string): string | null {
   const urlMatch = String(url).match(/\/models\/([a-z0-9._-]+)(?:[:/?]|$)/i);
-  if (urlMatch) return normalizeModel(urlMatch[1]);
+  if (urlMatch) {
+    const normalized = normalizeModel(urlMatch[1]);
+    if (normalized !== 'unknown') return normalized;
+  }
 
   if (bodyText && typeof bodyText === 'string') {
     try {
       const parsed: unknown = JSON.parse(bodyText);
       if (Array.isArray(parsed)) {
-        if (typeof parsed[0] === 'string' && parsed[0].includes('models/')) {
-          return normalizeModel(parsed[0]);
+        const direct0 = matchModelResourceString(parsed[0]);
+        if (direct0) return direct0;
+        if (Array.isArray(parsed[0])) {
+          const nested0 = matchModelResourceString(parsed[0][0]);
+          if (nested0) return nested0;
         }
-        for (const item of parsed.slice(0, 5)) {
-          if (typeof item === 'string' && /^models\/[a-z0-9._-]+$/i.test(item)) {
-            return normalizeModel(item);
+        // Skip parsed[1] (prompt/conversation contents) to avoid false matches in user text.
+        for (let i = 2; i < Math.min(parsed.length, 6); i++) {
+          const itemMatch = matchModelResourceString(parsed[i]);
+          if (itemMatch) return itemMatch;
+          if (i === 3 && Array.isArray(parsed[3])) {
+            const slotMatch = matchModelResourceString(parsed[3][2]);
+            if (slotMatch) return slotMatch;
           }
         }
-      } else if (
-        parsed &&
-        typeof parsed === 'object' &&
-        'model' in parsed &&
-        typeof (parsed as { model?: unknown }).model === 'string'
-      ) {
-        return normalizeModel((parsed as { model: string }).model);
+      } else if (parsed && typeof parsed === 'object') {
+        const rec = parsed as Record<string, unknown>;
+        if (typeof rec.model === 'string') {
+          const normalized = normalizeModel(rec.model);
+          if (normalized !== 'unknown') return normalized;
+        }
+        if (typeof rec.modelVersion === 'string') {
+          const normalized = normalizeKnownModelString(rec.modelVersion);
+          if (normalized) return normalized;
+        }
       }
     } catch {
-      const m = bodyText.match(/"models\/([a-z0-9._-]+)"/i);
-      if (m) return normalizeModel(m[1]);
+      const m = bodyText.match(
+        /"(?:publishers\/google\/)?models\/((?:gemini|gemma|learnlm|imagen|veo)-[a-z0-9._-]+)"/i
+      );
+      if (m) {
+        const normalized = normalizeModel(m[1]);
+        if (normalized !== 'unknown') return normalized;
+      }
     }
+  }
+  return null;
+}
+
+export function extractModelFromResponse(rawText: string): string | null {
+  if (!rawText || typeof rawText !== 'string') return null;
+  const roots = safeParseStreamingJson(rawText);
+
+  const inspect = (node: unknown, depth: number): string | null => {
+    if (depth > 4 || node == null || typeof node !== 'object') return null;
+    if (Array.isArray(node)) {
+      for (const item of node.slice(0, 6)) {
+        const found = inspect(item, depth + 1);
+        if (found) return found;
+      }
+      return null;
+    }
+    const rec = node as Record<string, unknown>;
+    if (typeof rec.modelVersion === 'string') {
+      const fromVersion = normalizeKnownModelString(rec.modelVersion);
+      if (fromVersion) return fromVersion;
+    }
+    if (typeof rec.model === 'string') {
+      const fromModel = matchModelResourceString(rec.model);
+      if (fromModel) return fromModel;
+    }
+    for (const v of Object.values(rec)) {
+      const found = inspect(v, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  for (const r of roots) {
+    const found = inspect(r, 0);
+    if (found) return found;
   }
   return null;
 }

@@ -38,11 +38,12 @@ function isElementVisible(el: Element): boolean {
 
 export function normalizeModelId(modelId: string | null | undefined): string {
   if (!modelId || typeof modelId !== 'string') return 'unknown';
-  return modelId
+  const cleaned = modelId
     .trim()
     .toLowerCase()
     .replace(/^models\//, '')
     .replace(/^publishers\/google\/models\//, '');
+  return cleaned || 'unknown';
 }
 
 export function isNewChatPath(pathname: string = location.pathname): boolean {
@@ -61,10 +62,18 @@ export function getUrlModel(urlStr: string = location.href): string | null {
   }
 }
 
-export function getCurrentChatId(): string {
-  const m = location.pathname.match(/\/prompts\/([^/?#]+)/i);
+export function getCurrentChatId(urlStr?: string): string {
+  let pathname = location.pathname;
+  if (urlStr) {
+    try {
+      pathname = new URL(urlStr, location.origin).pathname;
+    } catch {
+      // Fall back to current location.pathname
+    }
+  }
+  const m = pathname.match(/\/prompts\/([^/?#]+)/i);
   if (m) return m[1];
-  return `session:${location.pathname || 'new'}`;
+  return `session:${pathname || 'new'}`;
 }
 
 export function getCurrentChatTitle(): string {
@@ -725,7 +734,7 @@ export function readModelForMeter(fallback = 'unknown'): string {
     const txt = node.textContent;
 
     const slugMatch = txt.match(
-      /\b((?:gemini|gemma|learnlm|imagen|veo)-(?:[0-9][0-9a-z._-]*|(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|carbon|neon|argon|hydrogen|helium)[0-9a-z._-]*))\b/i
+      /\b((?:gemini|gemma|learnlm|imagen|veo)-(?:[0-9][0-9a-z._-]*|(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|live|carbon|neon|argon|hydrogen|helium)[0-9a-z._-]*))\b/i
     );
     if (slugMatch) {
       return normalizeModelId(slugMatch[1]);

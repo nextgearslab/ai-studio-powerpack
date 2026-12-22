@@ -53,7 +53,7 @@ export interface AiStudioSelectors {
   isNewChatPath(pathname?: string): boolean;
   isPromptPagePath(pathname?: string): boolean;
   getUrlModel(urlStr?: string): string | null;
-  getCurrentChatId(): string;
+  getCurrentChatId(urlStr?: string): string;
   getCurrentChatTitle(): string;
   findRunSettingsPanel(): HTMLElement | null;
   detectModelFromDom(panel?: HTMLElement | null): string | null;

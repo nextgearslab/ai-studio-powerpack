@@ -19,6 +19,8 @@ import {
   resolveCapForModel,
 } from '../../src/plugins/usage-meter/analytics';
 import {
+  extractModelFromRequest,
+  extractModelFromResponse,
   extractUsageAndContentFromResponse,
   parseDrivePromptJson,
 } from '../../src/plugins/usage-meter/parsers';
@@ -876,5 +878,432 @@ describe('Usage Meter dashboard modal layout & Clear Lock action', () => {
     );
     expect(refreshedNeonCard?.textContent).not.toContain('LOCKED TODAY');
     expect(refreshedNeonCard?.textContent).not.toContain('Clear Lock');
+  });
+});
+
+describe('Usage Meter cross-route model attribution & reconciliation', () => {
+  let manager: PluginManager | null = null;
+  let storage: StorageManager;
+  let bus: EventBus;
+  let ui: ShadowUiHost & {
+    mountedPanels: Map<string, HTMLElement>;
+    mountedDialogs: Map<string, HTMLDialogElement>;
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.textContent = '';
+    storage = new StorageManager(createMemoryBackend());
+    bus = new EventBus();
+    ui = createMockUi();
+  });
+
+  afterEach(async () => {
+    if (manager) {
+      await manager.setEnabled('usage-meter', false);
+      manager = null;
+    }
+    document.body.textContent = '';
+    vi.useRealTimers();
+  });
+
+  async function bootUsageMeter(): Promise<void> {
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({
+      bus,
+      bridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+    });
+    manager.register(usageMeterPlugin);
+    await manager.boot();
+  }
+
+  async function readMeterState(): Promise<UsageMeterState> {
+    return await storage.get<UsageMeterState>(
+      STORAGE_KEYS.dataKey('usage-meter', 'state'),
+      createEmptyMeterState()
+    );
+  }
+
+  function getHudText(): string {
+    return ui.mountedPanels.get('usage-meter:hud')?.textContent || '';
+  }
+
+  function mountTokenCounter(tokens: number): HTMLElement {
+    const existing = document.querySelector('ms-token-count');
+    if (existing) existing.remove();
+    const el = document.createElement('ms-token-count');
+    el.textContent = `${tokens.toLocaleString()} / 1,048,576`;
+    document.body.appendChild(el);
+    return el;
+  }
+
+  it('extracts models strictly from structured RPC request/response fields without false-matching prompt text', () => {
+    // Request array: model at [3][2], prompt text at [1] mentioning a fake model
+    const reqBody = JSON.stringify([
+      null,
+      [['user', 'I was talking about "models/gemini-live-1" earlier']],
+      null,
+      [null, null, 'models/gemini-4-neon'],
+    ]);
+    expect(
+      extractModelFromRequest('https://clients6.google.com/v1/GenerateContent', reqBody)
+    ).toBe('gemini-4-neon');
+
+    // Response JSON modelVersion
+    const resBody = `)]}'\n${JSON.stringify({
+      modelVersion: 'gemini-4-neon',
+      usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20, totalTokenCount: 120 },
+    })}`;
+    expect(extractModelFromResponse(resBody)).toBe('gemini-4-neon');
+  });
+
+  it('invalidates stale gemini-live-1 tabModel on route:change from /live to /prompts/abc and attributes next turn to gemini-4-neon', async () => {
+    const modelSel = mountModelSelector('gemini-live-1');
+    await bootUsageMeter();
+    await flushMutationsAndTimers();
+    expect(getHudText()).toContain('gemini-live-1');
+
+    // Navigate SPA-style from /live -> /prompts/abc while Angular still briefly renders gemini-live-1
+    bus.emit('route:change', {
+      url: 'https://aistudio.google.com/prompts/abc',
+      pathname: '/prompts/abc',
+      search: '',
+      prevUrl: 'https://aistudio.google.com/live',
+      prevPathname: '/live',
+      source: 'pushState',
+    });
+    // Immediately after navigation, stale gemini-live-1 must NOT stay pinned on the HUD pill
+    expect(getHudText()).not.toContain('gemini-live-1');
+    expect(getHudText()).toContain('Waiting for turn');
+
+    // Even if a GenerateContent event arrives with a stale preModel: 'gemini-live-1',
+    // payload model gemini-4-neon wins and attributes accurately
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: 'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent',
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'hi']]]),
+      status: 200,
+      resText: JSON.stringify({
+        usageMetadata: {
+          promptTokenCount: 52_625,
+          candidatesTokenCount: 944,
+          thoughtsTokenCount: 2_109,
+          totalTokenCount: 55_678,
+        },
+      }),
+      preDomTokens: 52_625,
+      preModel: 'gemini-live-1',
+      chatId: 'abc',
+      chatTitle: 'Neon Chat',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(50);
+
+    // Hydration retry locks onto sidebar gemini-4-neon when Angular finishes rendering
+    modelSel.textContent = 'gemini-4-neon';
+    await flushMutationsAndTimers(200);
+    expect(getHudText()).toContain('gemini-4-neon');
+    expect(getHudText()).not.toContain('gemini-live-1');
+
+    const state = await readMeterState();
+    expect(state.turns).toHaveLength(1);
+    expect(state.turns[0]).toMatchObject({
+      model: 'gemini-4-neon',
+      chatId: 'abc',
+      inTok: 52_625,
+      outTok: 944,
+      thinkTok: 2_109,
+    });
+    expect(state.turns.some((t) => t.model === 'gemini-live-1')).toBe(false);
+  });
+
+  it('prefers fresh live DOM over stale preModel when payload omits model after navigating from /live', async () => {
+    const modelSel = mountModelSelector('gemini-live-1');
+    await bootUsageMeter();
+    await flushMutationsAndTimers();
+
+    bus.emit('route:change', {
+      url: 'https://aistudio.google.com/prompts/abc',
+      pathname: '/prompts/abc',
+      search: '',
+      prevUrl: 'https://aistudio.google.com/live',
+      prevPathname: '/live',
+      source: 'pushState',
+    });
+    modelSel.textContent = 'gemini-4-neon';
+
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: 'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent',
+      reqBodyText: '',
+      status: 200,
+      resText: JSON.stringify({
+        usageMetadata: {
+          promptTokenCount: 1000,
+          candidatesTokenCount: 200,
+          totalTokenCount: 1200,
+        },
+      }),
+      preDomTokens: 1000,
+      preModel: 'gemini-live-1',
+      chatId: 'abc',
+      chatTitle: 'Neon Chat',
+      transport: 'resp.stream',
+    });
+    await flushMutationsAndTimers(100);
+
+    const state = await readMeterState();
+    expect(state.turns).toHaveLength(1);
+    expect(state.turns[0].model).toBe('gemini-4-neon');
+  });
+
+  it('resolves dom_fallback model via URL ?model= or same-chatId history instead of unknown', async () => {
+    const now = Date.now();
+    const today = getPacificParts(now, 'pacific').dayStr;
+    const seed = createEmptyMeterState();
+    seed.turns.push({
+      id: 'hist-turn-1',
+      ts: now - 60_000,
+      pstDay: today,
+      isWeekend: false,
+      model: 'gemini-4-neon',
+      chatId: 'hist-chat',
+      chatTitle: 'History Chat',
+      inTok: 10_000,
+      outTok: 500,
+      thinkTok: 0,
+      status: 'ok',
+      source: 'usage_metadata',
+      note: '',
+    });
+    await storage.set(STORAGE_KEYS.dataKey('usage-meter', 'state'), seed);
+
+    const runBtn = mountRunButton();
+    const tokEl = mountTokenCounter(10_500);
+    await bootUsageMeter();
+
+    // Case 1: URL ?model= present with no DOM model selector
+    bus.emit('route:change', {
+      url: 'https://aistudio.google.com/prompts/url-chat?model=gemini-3-neon',
+      pathname: '/prompts/url-chat',
+      search: '?model=gemini-3-neon',
+      prevUrl: 'https://aistudio.google.com/',
+      prevPathname: '/',
+      source: 'pushState',
+    });
+    await flushMutationsAndTimers(500);
+    tokEl.textContent = '10,500 / 1,048,576';
+    await flushMutationsAndTimers(500);
+
+    runBtn.click();
+    tokEl.textContent = '11,000 / 1,048,576';
+    await flushMutationsAndTimers(5000);
+
+    let state = await readMeterState();
+    const urlTurn = state.turns.find((t) => t.chatId === 'url-chat');
+    expect(urlTurn).toBeDefined();
+    expect(urlTurn?.source).toBe('dom_fallback');
+    expect(urlTurn?.model).toBe('gemini-3-neon');
+
+    // Case 2: No DOM model selector and no URL ?model=, resolves from same-chatId history today
+    bus.emit('route:change', {
+      url: 'https://aistudio.google.com/prompts/hist-chat',
+      pathname: '/prompts/hist-chat',
+      search: '',
+      prevUrl: 'https://aistudio.google.com/prompts/url-chat?model=gemini-3-neon',
+      prevPathname: '/prompts/url-chat',
+      source: 'pushState',
+    });
+    await flushMutationsAndTimers(500);
+    tokEl.textContent = '20,000 / 1,048,576';
+    await flushMutationsAndTimers(500);
+
+    runBtn.click();
+    tokEl.textContent = '21,000 / 1,048,576';
+    await flushMutationsAndTimers(5000);
+
+    state = await readMeterState();
+    const histFallbackTurn = state.turns.find(
+      (t) => t.chatId === 'hist-chat' && t.source === 'dom_fallback'
+    );
+    expect(histFallbackTurn).toBeDefined();
+    expect(histFallbackTurn?.model).toBe('gemini-4-neon');
+  });
+
+  it('retroactively reconciles a recent unknown dom_fallback turn when update_prompt arrives with gemini-4-neon', async () => {
+    const runBtn = mountRunButton();
+    const tokEl = mountTokenCounter(47_727);
+    await bootUsageMeter();
+
+    bus.emit('route:change', {
+      url: 'https://aistudio.google.com/prompts/cold-chat',
+      pathname: '/prompts/cold-chat',
+      search: '',
+      prevUrl: 'https://aistudio.google.com/',
+      prevPathname: '/',
+      source: 'pushState',
+    });
+    await flushMutationsAndTimers(500);
+
+    // Cold load: no DOM selector, no URL ?model=, no history -> logs as unknown dom_fallback
+    runBtn.click();
+    tokEl.textContent = '47,745 / 1,048,576';
+    await flushMutationsAndTimers(5000);
+
+    let state = await readMeterState();
+    const unknownTurn = state.turns.find((t) => t.chatId === 'cold-chat');
+    expect(unknownTurn).toBeDefined();
+    expect(unknownTurn?.source).toBe('dom_fallback');
+    expect(unknownTurn?.model).toBe('unknown');
+
+    // 43 seconds later, UpdatePrompt arrives with models/gemini-4-neon for the same chat
+    await vi.advanceTimersByTimeAsync(43_000);
+    const tsSec = Math.floor(Date.now() / 1000);
+    const updateChunk = (role: string, text: string, toks: number) => {
+      const ch: unknown[] = new Array(33).fill(null);
+      ch[0] = text;
+      ch[8] = role;
+      ch[18] = toks;
+      ch[19] = false;
+      ch[32] = [tsSec];
+      return ch;
+    };
+    const updateRoot: unknown[] = new Array(14).fill(null);
+    updateRoot[0] = 'prompts/cold-chat';
+    updateRoot[3] = [null, null, 'models/gemini-4-neon'];
+    updateRoot[4] = ['Cold Load Chat'];
+    updateRoot[13] = [[updateChunk('user', 'hi', 47_745), updateChunk('model', 'ok', 18)]];
+
+    bus.emit('net:rpc-complete', {
+      kind: 'update_prompt',
+      url: 'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/UpdatePrompt',
+      reqBodyText: '',
+      status: 200,
+      resText: JSON.stringify(updateRoot),
+      preDomTokens: null,
+      preModel: null,
+      chatId: 'cold-chat',
+      chatTitle: 'Cold Load Chat',
+      transport: 'xhr',
+    });
+    await flushMutationsAndTimers(100);
+
+    state = await readMeterState();
+    expect(state.turns).toHaveLength(1);
+    expect(state.turns[0].model).toBe('gemini-4-neon');
+    expect(state.turns[0].inTok).toBe(47_745);
+    expect(state.turns[0].outTok).toBe(18);
+    expect(state.turns.some((t) => t.model === 'unknown')).toBe(false);
+
+    // Also verify deleting the last turn removes its model card cleanly from Today's summary
+    const dialog = ui.mountedDialogs.get('usage-meter:dashboard');
+    expect(dialog).toBeDefined();
+    if (dialog && typeof dialog.showModal !== 'function') {
+      dialog.showModal = () => {
+        dialog.setAttribute('open', '');
+      };
+      dialog.close = () => {
+        dialog.removeAttribute('open');
+      };
+    }
+    const hudBody = ui.mountedPanels.get('usage-meter:hud')?.querySelector('.asum-hud-body') as HTMLElement | null;
+    hudBody?.click();
+    await flushMutationsAndTimers(100);
+
+    expect(dialog?.querySelectorAll('.asum-meter-item')).toHaveLength(1);
+    const deleteBtn = dialog?.querySelector('button[title="Delete turn"]') as HTMLButtonElement | null;
+    expect(deleteBtn).not.toBeNull();
+    deleteBtn?.click();
+    await flushMutationsAndTimers(200);
+
+    expect(dialog?.querySelectorAll('.asum-meter-item')).toHaveLength(0);
+    state = await readMeterState();
+    expect(state.turns).toHaveLength(0);
+  });
+
+  it('reconciles unknown dom_fallback turns within 5 minutes even outside the 45s recent window', async () => {
+    const now = Date.now();
+    const today = getPacificParts(now, 'pacific').dayStr;
+    const seed = createEmptyMeterState();
+    seed.turns.push(
+      {
+        id: 'old-unknown',
+        ts: now - 6 * 60_000, // 6 minutes ago -> outside 5m window
+        pstDay: today,
+        isWeekend: false,
+        model: 'unknown',
+        chatId: 'reconcile-chat',
+        chatTitle: 'Reconcile Chat',
+        inTok: 1000,
+        outTok: 50,
+        thinkTok: 0,
+        status: 'ok',
+        source: 'dom_fallback',
+        note: '',
+      },
+      {
+        id: 'recent-unknown',
+        ts: now - 3 * 60_000, // 3 minutes ago -> inside 5m window
+        pstDay: today,
+        isWeekend: false,
+        model: 'unknown',
+        chatId: 'reconcile-chat',
+        chatTitle: 'Reconcile Chat',
+        inTok: 47_727,
+        outTok: 18,
+        thinkTok: 0,
+        status: 'ok',
+        source: 'dom_fallback',
+        note: '',
+      },
+      {
+        id: 'other-chat-unknown',
+        ts: now - 60_000, // different chatId -> must stay untouched
+        pstDay: today,
+        isWeekend: false,
+        model: 'unknown',
+        chatId: 'other-chat',
+        chatTitle: 'Other Chat',
+        inTok: 2000,
+        outTok: 20,
+        thinkTok: 0,
+        status: 'ok',
+        source: 'dom_fallback',
+        note: '',
+      }
+    );
+    await storage.set(STORAGE_KEYS.dataKey('usage-meter', 'state'), seed);
+    await bootUsageMeter();
+
+    const updateRoot: unknown[] = new Array(14).fill(null);
+    updateRoot[0] = 'prompts/reconcile-chat';
+    updateRoot[3] = [null, null, 'models/gemini-4-neon'];
+    updateRoot[13] = [[]];
+
+    bus.emit('net:rpc-complete', {
+      kind: 'update_prompt',
+      url: 'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/UpdatePrompt',
+      reqBodyText: '',
+      status: 200,
+      resText: JSON.stringify(updateRoot),
+      preDomTokens: null,
+      preModel: null,
+      chatId: 'reconcile-chat',
+      chatTitle: 'Reconcile Chat',
+      transport: 'xhr',
+    });
+    await flushMutationsAndTimers(100);
+
+    const state = await readMeterState();
+    expect(state.turns.find((t) => t.id === 'recent-unknown')?.model).toBe('gemini-4-neon');
+    expect(state.turns.find((t) => t.id === 'old-unknown')?.model).toBe('unknown');
+    expect(state.turns.find((t) => t.id === 'other-chat-unknown')?.model).toBe('unknown');
   });
 });

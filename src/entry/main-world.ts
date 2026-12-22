@@ -68,6 +68,24 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
   // =========================================================================
   let lastUrl = location.href;
   let lastPathname = location.pathname;
+  let lastRouteChangeAt = 0;
+  let staleCrossRouteDomModel: string | null = null;
+  const CROSS_ROUTE_MODEL_GRACE_MS = 3000;
+
+  function capturePreModel(url: string, reqBodyText: string): string | null {
+    const fromReq = extractModelFromRequest(url, reqBodyText);
+    if (fromReq && fromReq !== 'unknown') return fromReq;
+    const domModel = readModelForMeter('unknown');
+    if (!domModel || domModel === 'unknown') return null;
+    if (
+      staleCrossRouteDomModel &&
+      Date.now() - lastRouteChangeAt < CROSS_ROUTE_MODEL_GRACE_MS &&
+      domModel === staleCrossRouteDomModel
+    ) {
+      return null;
+    }
+    return domModel;
+  }
 
   function emitRouteChange(
     source: 'pushState' | 'replaceState' | 'popstate',
@@ -77,6 +95,13 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     const nextParsed = new URL(nextUrl);
     const prevUrl = lastUrl;
     const prevPathname = lastPathname;
+    const prevChatId = getCurrentChatId(prevUrl);
+    const nextChatId = getCurrentChatId(nextParsed.href);
+    if (nextChatId !== prevChatId) {
+      const domModel = readModelForMeter('unknown');
+      lastRouteChangeAt = Date.now();
+      staleCrossRouteDomModel = domModel !== 'unknown' ? domModel : null;
+    }
     lastUrl = nextParsed.href;
     lastPathname = nextParsed.pathname;
 
@@ -233,17 +258,36 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     else if (kind === 'count_tokens') hookStats.matchedCount++;
     else if (kind === 'update_prompt') hookStats.matchedUpdate++;
 
+    const reqBodyText = opts.reqBodyText || '';
+    const fromReq = extractModelFromRequest(opts.url, reqBodyText);
+    const currentChatId = getCurrentChatId();
+    const sameRoute = !opts.chatId || opts.chatId === currentChatId;
+    const rawPreModel =
+      fromReq && fromReq !== 'unknown'
+        ? fromReq
+        : sameRoute && opts.preModel && opts.preModel !== 'unknown'
+          ? opts.preModel
+          : null;
+    const preModel =
+      !fromReq &&
+      rawPreModel &&
+      staleCrossRouteDomModel &&
+      Date.now() - lastRouteChangeAt < CROSS_ROUTE_MODEL_GRACE_MS &&
+      rawPreModel === staleCrossRouteDomModel
+        ? null
+        : rawPreModel;
+
     bridge.send({
       type: 'net:rpc-complete',
       payload: {
         kind,
         url: opts.url,
-        reqBodyText: opts.reqBodyText || '',
+        reqBodyText,
         status: opts.status ?? 200,
         resText: opts.resText || '',
         preDomTokens: opts.preDomTokens ?? null,
-        preModel: opts.preModel ?? null,
-        chatId: opts.chatId || getCurrentChatId(),
+        preModel,
+        chatId: opts.chatId || currentChatId,
         chatTitle: opts.chatTitle || getCurrentChatTitle(),
         transport: opts.transport,
       },
@@ -317,9 +361,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
       const kind = classifyRpcKind(url);
       const isGen = kind === 'generate';
       const preDomTokens = isGen ? readTokenCountFromDom() : null;
-      const preModel = isGen
-        ? extractModelFromRequest(url, reqBodyText) || readModelForMeter()
-        : null;
+      const preModel = isGen ? capturePreModel(url, reqBodyText) : null;
       const chatId = kind ? getCurrentChatId() : '';
       const chatTitle = isGen ? getCurrentChatTitle() : '';
 
@@ -383,7 +425,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
                   url: this.url,
                   status: this.status,
                   preDomTokens: isGenerateUrl(this.url) ? readTokenCountFromDom() : null,
-                  preModel: isGenerateUrl(this.url) ? readModelForMeter() : null,
+                  preModel: isGenerateUrl(this.url) ? capturePreModel(this.url, '') : null,
                   chatId: getCurrentChatId(),
                   chatTitle: isGenerateUrl(this.url) ? getCurrentChatTitle() : '',
                 });
@@ -404,7 +446,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
             flags.usageMeterNet && !handledResponses.has(this) && Boolean(classifyRpcKind(url));
           const status = shouldTap ? this.status : 0;
           const preDomTokens = shouldTap && isGenerateUrl(url) ? readTokenCountFromDom() : null;
-          const preModel = shouldTap && isGenerateUrl(url) ? readModelForMeter() : null;
+          const preModel = shouldTap && isGenerateUrl(url) ? capturePreModel(url, '') : null;
           const chatId = shouldTap ? getCurrentChatId() : '';
           const chatTitle = shouldTap && isGenerateUrl(url) ? getCurrentChatTitle() : '';
 
@@ -602,9 +644,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
 
     if (kind) {
       const preDomTokens = isGen ? readTokenCountFromDom() : null;
-      const preModel = isGen
-        ? extractModelFromRequest(url, reqBodyText) || readModelForMeter()
-        : null;
+      const preModel = isGen ? capturePreModel(url, reqBodyText) : null;
       const chatId = getCurrentChatId();
       const chatTitle = isGen ? getCurrentChatTitle() : '';
 

@@ -16,6 +16,7 @@ import {
   estimateRequestInputTokens,
   extractLastTurnFromDriveSaveBody,
   extractModelFromRequest,
+  extractModelFromResponse,
   extractUsageAndContentFromResponse,
   parseCountTokensResponse,
   safeParseStreamingJson,
@@ -37,6 +38,31 @@ export interface UsageMeterPluginSettings extends Record<string, unknown> {
 }
 
 const STATE_DATA_KEY = 'state';
+const RECONCILE_WINDOW_MS = 5 * 60 * 1000;
+const ROUTE_HYDRATION_RETRY_MS = [150, 500, 1200] as const;
+
+function reconcileUnknownDomFallbackTurns(
+  st: UsageMeterState,
+  chatId: string,
+  knownModel: string,
+  refTs: number
+): number {
+  const normalized = normalizeModel(knownModel);
+  if (!chatId || normalized === 'unknown') return 0;
+  let updated = 0;
+  for (const t of st.turns) {
+    if (
+      t.chatId === chatId &&
+      t.source === 'dom_fallback' &&
+      normalizeModel(t.model) === 'unknown' &&
+      Math.abs(refTs - (t.ts || 0)) <= RECONCILE_WINDOW_MS
+    ) {
+      t.model = normalized;
+      updated++;
+    }
+  }
+  return updated;
+}
 
 class UsageMeterController {
   private ctx: PluginContext<UsageMeterPluginSettings> | null = null;
@@ -59,6 +85,13 @@ class UsageMeterController {
   };
 
   private tabModel = 'unknown';
+  private tabModelChatId = '';
+  private currentChatId = '';
+  private locationChatIdAtLastRouteEvent = '';
+  private lastRouteUrl = '';
+  private stalePreRouteModel: string | null = null;
+  private stalePreRouteUntil = 0;
+  private routeRetryTimerIds: number[] = [];
   private lastCountTokensSnapshot: {
     model: string;
     tokens: number;
@@ -98,6 +131,11 @@ class UsageMeterController {
     const stored = await ctx.storage.getData<UsageMeterState | null>(STATE_DATA_KEY, null);
     this.appState = normalizeMeterState(stored);
 
+    this.locationChatIdAtLastRouteEvent = ctx.adapter.selectors.getCurrentChatId();
+    this.currentChatId = this.locationChatIdAtLastRouteEvent;
+    this.tabModelChatId = this.currentChatId;
+    this.lastRouteUrl = location.href;
+
     // Enable MAIN-world network hooks (and mirror to __aispp_main_flags synchronously)
     ctx.bridge.setFlag('usageMeterNet', true);
     ctx.bridge.requestStats();
@@ -119,14 +157,7 @@ class UsageMeterController {
     });
 
     ctx.bus.on('route:change', (ev) => {
-      const urlModel = normalizeModel(ctx.adapter.selectors.getUrlModel(ev.url));
-      if (urlModel !== 'unknown') {
-        if (this.handleLocalModelChange(urlModel)) {
-          this.scheduleUiRefresh();
-        }
-      } else if (this.syncTabModelFromDom(ev.url)) {
-        this.scheduleUiRefresh();
-      }
+      this.handleRouteChange(ev.url, ev.prevUrl);
     });
 
     // config:model-changed may originate from another tab's savedConfig sync,
@@ -207,7 +238,7 @@ class UsageMeterController {
     this.hud = new UsageMeterHud({
       getState: () => this.appState,
       getDomModel: () => this.readDomModelOnly(),
-      getTabModel: () => this.tabModel,
+      getTabModel: () => this.getTabModelForCurrentRoute(),
       openDashboard: (tab) => this.openDashboard(tab),
       mutateState: (fn) => this.mutateState(fn),
     });
@@ -277,6 +308,7 @@ class UsageMeterController {
         this.ctx.timers.clearTimeout(this.domFallbackState.pendingTimerId);
         this.domFallbackState.pendingTimerId = -1;
       }
+      this.clearRouteRetryTimers();
       this.dashboard?.close();
       this.ctx.ui.unmountFloatingPanel('hud');
       this.ctx.ui.unmountDialog('dashboard');
@@ -285,6 +317,13 @@ class UsageMeterController {
     this.staleLockoutElements = new WeakSet<Element>();
     this.activeGenerationAttempt = null;
     this.tabModel = 'unknown';
+    this.tabModelChatId = '';
+    this.currentChatId = '';
+    this.locationChatIdAtLastRouteEvent = '';
+    this.lastRouteUrl = '';
+    this.stalePreRouteModel = null;
+    this.stalePreRouteUntil = 0;
+    this.routeRetryTimerIds = [];
     this.lastCountTokensSnapshot = null;
     for (const k of Object.keys(this.lastLockoutNoticeByModel)) {
       delete this.lastLockoutNoticeByModel[k];
@@ -315,13 +354,216 @@ class UsageMeterController {
     return `${fmtM(an.todayCombined.rawTok)} today (${an.todayCombined.turns} turns • ${this.appState.settings.plan})`;
   }
 
+  private getActiveChatId(urlOverride?: string): string {
+    if (urlOverride) {
+      const fromUrl = this.ctx?.adapter.selectors.getCurrentChatId(urlOverride);
+      if (fromUrl) return fromUrl;
+    }
+    const fromLocation = this.ctx?.adapter.selectors.getCurrentChatId();
+    if (this.currentChatId && fromLocation === this.locationChatIdAtLastRouteEvent) {
+      return this.currentChatId;
+    }
+    return fromLocation || this.currentChatId || 'session:new';
+  }
+
+  private getTabModelForCurrentRoute(): string {
+    const curChat = this.getActiveChatId();
+    if (this.tabModel !== 'unknown' && this.tabModelChatId === curChat) {
+      return this.tabModel;
+    }
+    return 'unknown';
+  }
+
+  private isStalePreRouteModel(model: string): boolean {
+    return (
+      this.stalePreRouteModel !== null &&
+      Date.now() < this.stalePreRouteUntil &&
+      normalizeModel(model) === this.stalePreRouteModel
+    );
+  }
+
   private readDomModelOnly(): string {
-    return normalizeModel(this.ctx?.adapter.selectors.readModelForMeter('unknown'));
+    const raw = normalizeModel(this.ctx?.adapter.selectors.readModelForMeter('unknown'));
+    if (raw !== 'unknown' && this.isStalePreRouteModel(raw)) {
+      return 'unknown';
+    }
+    return raw;
   }
 
   private readModelFromDom(): string {
     const domModel = this.readDomModelOnly();
-    return domModel !== 'unknown' ? domModel : this.tabModel;
+    if (domModel !== 'unknown') return domModel;
+    return this.getTabModelForCurrentRoute();
+  }
+
+  private getLastKnownModelForChatToday(chatId: string): string {
+    if (!chatId) return 'unknown';
+    const today = getResetCountdown(this.appState.settings.timezoneMode).todayStr;
+    let bestTs = -1;
+    let bestModel = 'unknown';
+    for (const t of this.appState.turns) {
+      if (t.chatId !== chatId) continue;
+      const day = t.pstDay || getPacificParts(t.ts, this.appState.settings.timezoneMode).dayStr;
+      if (day !== today) continue;
+      const m = normalizeModel(t.model);
+      if (m === 'unknown') continue;
+      const ts = t.ts || 0;
+      if (ts >= bestTs) {
+        bestTs = ts;
+        bestModel = m;
+      }
+    }
+    return bestModel;
+  }
+
+  private resolveModelForChat(opts: {
+    chatId: string;
+    payloadModel?: string | null;
+    urlOverride?: string;
+    preModel?: string | null;
+  }): string {
+    // (a) Structured model field from RPC request/response payload
+    const payloadM = normalizeModel(opts.payloadModel);
+    if (payloadM !== 'unknown') return payloadM;
+
+    // (b) Fresh live DOM model RIGHT NOW
+    const domM = this.readDomModelOnly();
+    if (domM !== 'unknown') return domM;
+
+    // (c) Current tab's tabModel ONLY if observed on this exact chatId/route
+    const tabM = normalizeModel(this.tabModel);
+    if (tabM !== 'unknown' && this.tabModelChatId && this.tabModelChatId === opts.chatId) {
+      return tabM;
+    }
+
+    // (d) URL ?model= query param (if present for this route)
+    const routeUrl =
+      opts.urlOverride ||
+      (this.lastRouteUrl &&
+      this.ctx?.adapter.selectors.getCurrentChatId(this.lastRouteUrl) === opts.chatId
+        ? this.lastRouteUrl
+        : undefined);
+    const urlM = normalizeModel(
+      routeUrl
+        ? this.ctx?.adapter.selectors.getUrlModel(routeUrl)
+        : this.ctx?.adapter.selectors.getUrlModel()
+    );
+    if (urlM !== 'unknown') return urlM;
+
+    // (e) Last known non-'unknown' model recorded for this exact chatId today
+    const histM = this.getLastKnownModelForChatToday(opts.chatId);
+    if (histM !== 'unknown') return histM;
+
+    // Optional fallback to non-stale preModel from same route if still available
+    const preM = normalizeModel(opts.preModel);
+    if (preM !== 'unknown' && !this.isStalePreRouteModel(preM)) {
+      return preM;
+    }
+
+    // (f) 'unknown' only if all above are unavailable
+    return 'unknown';
+  }
+
+  private hasReconcilableUnknownTurns(chatId: string, refTs: number): boolean {
+    if (!chatId) return false;
+    return this.appState.turns.some(
+      (t) =>
+        t.chatId === chatId &&
+        t.source === 'dom_fallback' &&
+        normalizeModel(t.model) === 'unknown' &&
+        Math.abs(refTs - (t.ts || 0)) <= RECONCILE_WINDOW_MS
+    );
+  }
+
+  private clearRouteRetryTimers(): void {
+    if (!this.ctx) {
+      this.routeRetryTimerIds = [];
+      return;
+    }
+    for (const id of this.routeRetryTimerIds) {
+      this.ctx.timers.clearTimeout(id);
+    }
+    this.routeRetryTimerIds = [];
+  }
+
+  private scheduleRouteHydrationRetries(routeChatId: string): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    this.clearRouteRetryTimers();
+    for (const delay of ROUTE_HYDRATION_RETRY_MS) {
+      const id = ctx.timers.setTimeout(() => {
+        this.routeRetryTimerIds = this.routeRetryTimerIds.filter((tid) => tid !== id);
+        if (!this.ctx || this.getActiveChatId() !== routeChatId) return;
+        if (delay >= 500) {
+          this.stalePreRouteModel = null;
+          this.stalePreRouteUntil = 0;
+        }
+        this.syncPlanFromDom(false);
+        if (this.syncTabModelFromDom()) {
+          this.scheduleUiRefresh();
+        } else {
+          this.hud?.render();
+        }
+      }, delay);
+      this.routeRetryTimerIds.push(id);
+    }
+  }
+
+  private handleRouteChange(nextUrl: string, prevUrl?: string): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const nextChatId = ctx.adapter.selectors.getCurrentChatId(nextUrl);
+    const prevChatId =
+      this.currentChatId ||
+      (prevUrl
+        ? ctx.adapter.selectors.getCurrentChatId(prevUrl)
+        : ctx.adapter.selectors.getCurrentChatId());
+    const routeChanged = nextChatId !== prevChatId;
+
+    this.lastRouteUrl = nextUrl;
+    this.locationChatIdAtLastRouteEvent = ctx.adapter.selectors.getCurrentChatId();
+
+    if (routeChanged) {
+      const leavingModel =
+        this.tabModel !== 'unknown'
+          ? this.tabModel
+          : normalizeModel(ctx.adapter.selectors.readModelForMeter('unknown'));
+      this.currentChatId = nextChatId;
+      this.tabModel = 'unknown';
+      this.tabModelChatId = nextChatId;
+      this.domFallbackState.lastDomModel = '';
+      this.domFallbackState.chatId = nextChatId;
+      this.domFallbackState.baselineTokens = null;
+      if (this.domFallbackState.pendingTimerId !== -1) {
+        ctx.timers.clearTimeout(this.domFallbackState.pendingTimerId);
+        this.domFallbackState.pendingTimerId = -1;
+      }
+      this.activeGenerationAttempt = null;
+      this.markCurrentLockoutBannersStale();
+
+      if (leavingModel !== 'unknown') {
+        this.stalePreRouteModel = leavingModel;
+        this.stalePreRouteUntil = Date.now() + 500;
+      } else {
+        this.stalePreRouteModel = null;
+        this.stalePreRouteUntil = 0;
+      }
+    }
+
+    const domModel = this.readDomModelOnly();
+    const urlModel = normalizeModel(ctx.adapter.selectors.getUrlModel(nextUrl));
+    if (domModel !== 'unknown') {
+      this.handleLocalModelChange(domModel, nextChatId);
+    } else if (urlModel !== 'unknown') {
+      this.handleLocalModelChange(urlModel, nextChatId);
+    }
+
+    if (routeChanged || domModel === 'unknown') {
+      this.scheduleRouteHydrationRetries(nextChatId);
+    }
+
+    this.hud?.render();
+    this.scheduleUiRefresh();
   }
 
   private markCurrentLockoutBannersStale(): void {
@@ -332,32 +574,50 @@ class UsageMeterController {
     }
   }
 
-  private handleLocalModelChange(nextModel: string): boolean {
+  private handleLocalModelChange(nextModel: string, chatIdOverride?: string): boolean {
     const normalized = normalizeModel(nextModel);
     if (!normalized || normalized === 'unknown') return false;
+    const chatId = chatIdOverride || this.getActiveChatId();
     const prevModel = this.tabModel;
-    if (normalized === prevModel && this.domFallbackState.lastDomModel === normalized) {
+    const prevChatId = this.tabModelChatId;
+    if (
+      normalized === prevModel &&
+      prevChatId === chatId &&
+      this.domFallbackState.lastDomModel === normalized
+    ) {
       return false;
     }
     if (prevModel !== 'unknown' && normalized !== prevModel) {
       this.markCurrentLockoutBannersStale();
       this.activeGenerationAttempt = null;
     }
+    if (this.stalePreRouteModel && normalized !== this.stalePreRouteModel) {
+      this.stalePreRouteModel = null;
+      this.stalePreRouteUntil = 0;
+    }
     this.domFallbackState.lastDomModel = normalized;
     this.tabModel = normalized;
+    this.tabModelChatId = chatId;
     return true;
   }
 
   private syncTabModelFromDom(urlOverride?: string): boolean {
     const ctx = this.ctx;
     if (!ctx) return false;
+    const activeChatId = this.getActiveChatId(urlOverride);
     const domModel = this.readDomModelOnly();
+    const routeUrl =
+      urlOverride ||
+      (this.lastRouteUrl &&
+      ctx.adapter.selectors.getCurrentChatId(this.lastRouteUrl) === activeChatId
+        ? this.lastRouteUrl
+        : undefined);
     const urlModel = normalizeModel(
-      urlOverride ? ctx.adapter.selectors.getUrlModel(urlOverride) : ctx.adapter.selectors.getUrlModel()
+      routeUrl ? ctx.adapter.selectors.getUrlModel(routeUrl) : ctx.adapter.selectors.getUrlModel()
     );
     const detected = domModel !== 'unknown' ? domModel : urlModel;
     if (detected === 'unknown') return false;
-    return this.handleLocalModelChange(detected);
+    return this.handleLocalModelChange(detected, activeChatId);
   }
 
   private doesAttemptMatch(chatId: string, model: string): boolean {
@@ -435,10 +695,13 @@ class UsageMeterController {
 
   private recordTurn(turnData: Partial<TurnRecord>): TurnRecord {
     const now = turnData.ts || Date.now();
-    const model = normalizeModel(turnData.model || this.readModelFromDom());
-    if (model !== 'unknown') {
-      this.tabModel = model;
-      this.domFallbackState.lastDomModel = model;
+    const chatId = turnData.chatId || this.getActiveChatId() || 'unknown';
+    const model = this.resolveModelForChat({
+      chatId,
+      payloadModel: turnData.model,
+    });
+    if (model !== 'unknown' && chatId === this.getActiveChatId()) {
+      this.handleLocalModelChange(model, chatId);
     }
     const pst = getPacificParts(now, this.appState.settings.timezoneMode);
     const id = turnData.id || uid('turn');
@@ -449,7 +712,7 @@ class UsageMeterController {
       pstDay: turnData.pstDay || pst.dayStr,
       isWeekend: turnData.isWeekend !== undefined ? turnData.isWeekend : pst.isWeekend,
       model,
-      chatId: turnData.chatId || this.ctx?.adapter.selectors.getCurrentChatId() || 'unknown',
+      chatId,
       chatTitle: turnData.chatTitle || this.ctx?.adapter.selectors.getCurrentChatTitle() || 'unknown',
       inTok: Math.max(0, Math.round(turnData.inTok || 0)),
       outTok: Math.max(0, Math.round(turnData.outTok || 0)),
@@ -463,6 +726,9 @@ class UsageMeterController {
       const idx = st.turns.findIndex((x) => x.id === record.id);
       if (idx >= 0) st.turns[idx] = record;
       else st.turns.push(record);
+      if (record.model !== 'unknown') {
+        reconcileUnknownDomFallbackTurns(st, record.chatId, record.model, now);
+      }
     });
 
     this.lastActiveTurnIdByChat[record.chatId] = {
@@ -611,16 +877,22 @@ class UsageMeterController {
     if (!this.ctx) return;
     const { kind, url, reqBodyText, status, resText, preDomTokens, preModel, chatId, chatTitle, transport } = ev;
 
+    const targetChatId = chatId || this.getActiveChatId();
+
     if (kind === 'count_tokens') {
       this.hookStats.matchedCount++;
       const toks = parseCountTokensResponse(resText);
       if (toks && toks > 0) {
-        const model = extractModelFromRequest(url, reqBodyText) || this.readModelFromDom();
+        const model = this.resolveModelForChat({
+          chatId: targetChatId,
+          payloadModel: extractModelFromRequest(url, reqBodyText) || extractModelFromResponse(resText),
+          preModel,
+        });
         this.lastCountTokensSnapshot = {
           model,
           tokens: toks,
           ts: Date.now(),
-          chatId: chatId || this.ctx.adapter.selectors.getCurrentChatId(),
+          chatId: targetChatId,
         };
         this.pushDebug({
           kind: `CountTokens (${transport})`,
@@ -640,8 +912,13 @@ class UsageMeterController {
 
     // GenerateContent
     this.hookStats.matchedGen++;
-    const model =
-      extractModelFromRequest(url, reqBodyText) || preModel || this.readModelFromDom();
+    const payloadModel =
+      extractModelFromRequest(url, reqBodyText) || extractModelFromResponse(resText);
+    const model = this.resolveModelForChat({
+      chatId: targetChatId,
+      payloadModel,
+      preModel,
+    });
     const estReqIn = estimateRequestInputTokens(reqBodyText);
 
     let bestFallbackIn = estReqIn;
@@ -761,13 +1038,20 @@ class UsageMeterController {
     if (!Array.isArray(root)) return;
 
     const rawPromptId = typeof root[0] === 'string' ? root[0] : '';
-    const chatId =
-      rawPromptId.replace(/^prompts\//i, '') || this.ctx.adapter.selectors.getCurrentChatId();
-    const rpcModel =
+    const chatId = rawPromptId.replace(/^prompts\//i, '') || this.getActiveChatId();
+    const rpcModelRaw =
       Array.isArray(root[3]) && typeof root[3][2] === 'string' ? normalizeModel(root[3][2]) : '';
-    if (rpcModel && rpcModel !== 'unknown') {
-      this.tabModel = rpcModel;
-      this.domFallbackState.lastDomModel = rpcModel;
+    const rpcModel =
+      rpcModelRaw && rpcModelRaw !== 'unknown'
+        ? rpcModelRaw
+        : extractModelFromResponse(resText) || '';
+    const now = Date.now();
+    const resolvedModel = this.resolveModelForChat({
+      chatId,
+      payloadModel: rpcModel && rpcModel !== 'unknown' ? rpcModel : null,
+    });
+    if (rpcModel && rpcModel !== 'unknown' && chatId === this.getActiveChatId()) {
+      this.handleLocalModelChange(rpcModel, chatId);
     }
     const chatTitle =
       Array.isArray(root[4]) && typeof root[4][0] === 'string' && root[4][0].trim()
@@ -775,7 +1059,14 @@ class UsageMeterController {
         : this.ctx.adapter.selectors.getCurrentChatTitle();
     const chunks: unknown[] =
       Array.isArray(root[13]) && Array.isArray(root[13][0]) ? (root[13][0] as unknown[]) : [];
-    if (chunks.length === 0) return;
+    if (chunks.length === 0) {
+      if (resolvedModel !== 'unknown' && this.hasReconcilableUnknownTurns(chatId, now)) {
+        void this.mutateState((st) => {
+          reconcileUnknownDomFallbackTurns(st, chatId, resolvedModel, now);
+        });
+      }
+      return;
+    }
 
     let runningCtx = 0;
     let pendingUser = false;
@@ -819,7 +1110,7 @@ class UsageMeterController {
 
     this.pushDebug({
       kind: `UpdatePrompt (${transport})`,
-      model: rpcModel || this.readModelFromDom(),
+      model: resolvedModel,
       http: status,
       inTok: lastIn,
       outTok: lastOut,
@@ -827,9 +1118,15 @@ class UsageMeterController {
       source: 'update_prompt',
     });
 
-    if (lastModelIdx < 0 || (lastIn === 0 && lastOut === 0)) return;
+    if (lastModelIdx < 0 || (lastIn === 0 && lastOut === 0)) {
+      if (resolvedModel !== 'unknown' && this.hasReconcilableUnknownTurns(chatId, now)) {
+        void this.mutateState((st) => {
+          reconcileUnknownDomFallbackTurns(st, chatId, resolvedModel, now);
+        });
+      }
+      return;
+    }
 
-    const now = Date.now();
     const turnKey = `${chatId}::${lastModelIdx}::${Math.round(lastModelTsMs / 1000)}`;
     const recent = this.lastActiveTurnIdByChat[chatId];
 
@@ -837,34 +1134,55 @@ class UsageMeterController {
       this.seenUpdatePromptTurns.add(turnKey);
       void this.mutateState((st) => {
         const t = st.turns.find((x) => x.id === recent.id);
-        if (!t) return;
-        if (chatTitle && (!t.chatTitle || t.chatTitle === chatId)) t.chatTitle = chatTitle;
-        if (rpcModel && rpcModel !== 'unknown' && (t.model === 'unknown' || !t.model.includes('-'))) {
-          t.model = rpcModel;
+        if (t) {
+          if (chatTitle && (!t.chatTitle || t.chatTitle === chatId)) t.chatTitle = chatTitle;
+          if (
+            resolvedModel !== 'unknown' &&
+            (normalizeModel(t.model) === 'unknown' || !t.model.includes('-'))
+          ) {
+            t.model = resolvedModel;
+          }
+          if (t.source !== 'usage_metadata') {
+            t.inTok = lastIn;
+            t.outTok = lastOut;
+            t.thinkTok = Math.max(t.thinkTok || 0, lastThink);
+            t.source = 'update_prompt';
+            recent.source = 'update_prompt';
+          }
         }
-        if (t.source !== 'usage_metadata') {
-          t.inTok = lastIn;
-          t.outTok = lastOut;
-          t.thinkTok = Math.max(t.thinkTok || 0, lastThink);
-          t.source = 'update_prompt';
-          recent.source = 'update_prompt';
+        if (resolvedModel !== 'unknown') {
+          reconcileUnknownDomFallbackTurns(st, chatId, resolvedModel, now);
         }
       });
       return;
     }
 
     const isFresh = lastModelTsMs > 0 ? Math.abs(now - lastModelTsMs) < 120_000 : false;
-    if (!isFresh || this.seenUpdatePromptTurns.has(turnKey)) return;
+    if (!isFresh || this.seenUpdatePromptTurns.has(turnKey)) {
+      if (resolvedModel !== 'unknown' && this.hasReconcilableUnknownTurns(chatId, now)) {
+        void this.mutateState((st) => {
+          reconcileUnknownDomFallbackTurns(st, chatId, resolvedModel, now);
+        });
+      }
+      return;
+    }
 
     const alreadyInState = this.appState.turns.some(
       (t) => t.chatId === chatId && Math.abs((t.ts || 0) - lastModelTsMs) < 20_000
     );
     this.seenUpdatePromptTurns.add(turnKey);
-    if (alreadyInState) return;
+    if (alreadyInState) {
+      if (resolvedModel !== 'unknown' && this.hasReconcilableUnknownTurns(chatId, now)) {
+        void this.mutateState((st) => {
+          reconcileUnknownDomFallbackTurns(st, chatId, resolvedModel, now);
+        });
+      }
+      return;
+    }
 
     this.recordTurn({
       ts: lastModelTsMs || now,
-      model: rpcModel || this.readModelFromDom(),
+      model: resolvedModel,
       chatId,
       chatTitle,
       inTok: lastIn,
@@ -881,7 +1199,7 @@ class UsageMeterController {
     const { selectors } = ctx.adapter;
 
     const markUserSendTrigger = () => {
-      const curChat = selectors.getCurrentChatId();
+      const curChat = this.getActiveChatId();
       if (this.domFallbackState.chatId !== curChat) {
         this.domFallbackState.chatId = curChat;
         this.domFallbackState.baselineTokens = selectors.readTokenCountFromDom();
@@ -889,7 +1207,7 @@ class UsageMeterController {
         this.domFallbackState.baselineTokens = selectors.readTokenCountFromDom();
       }
       const now = Date.now();
-      const curModel = normalizeModel(this.readModelFromDom());
+      const curModel = this.resolveModelForChat({ chatId: curChat });
       if (
         curModel !== 'unknown' &&
         this.domFallbackState.lastDomModel &&
@@ -940,7 +1258,7 @@ class UsageMeterController {
     );
 
     const checkDomTokenFallback = () => {
-      const curChat = selectors.getCurrentChatId();
+      const curChat = this.getActiveChatId();
       const curTok = selectors.readTokenCountFromDom();
 
       if (curChat !== this.domFallbackState.chatId) {
@@ -969,7 +1287,7 @@ class UsageMeterController {
         }
         this.domFallbackState.pendingTimerId = ctx.timers.setTimeout(() => {
           this.domFallbackState.pendingTimerId = -1;
-          if (!this.ctx || selectors.getCurrentChatId() !== curChat) return;
+          if (!this.ctx || this.getActiveChatId() !== curChat) return;
           const finalTok = selectors.readTokenCountFromDom();
           if (finalTok === null || finalTok <= snapBaseline) return;
 
@@ -985,7 +1303,7 @@ class UsageMeterController {
           const estOut = Math.max(1, finalTok - estIn);
           this.domFallbackState.baselineTokens = finalTok;
 
-          const curModel = this.readModelFromDom();
+          const curModel = this.resolveModelForChat({ chatId: curChat });
           if (this.doesAttemptMatch(curChat, curModel) && this.activeGenerationAttempt) {
             this.activeGenerationAttempt.succeeded = true;
           }
@@ -1022,7 +1340,7 @@ class UsageMeterController {
       const alertElements = selectors.findLockoutAlertElements();
       if (alertElements.length === 0) return;
 
-      const curChat = selectors.getCurrentChatId();
+      const curChat = this.getActiveChatId();
       const curModel = normalizeModel(this.readModelFromDom());
       const attempt = this.activeGenerationAttempt;
       const now = Date.now();
@@ -1067,7 +1385,10 @@ class UsageMeterController {
           this.syncPlanFromDom(false);
 
           const curModel = this.readDomModelOnly();
-          if (curModel !== 'unknown' && curModel !== this.domFallbackState.lastDomModel) {
+          if (
+            curModel !== 'unknown' &&
+            (curModel !== this.domFallbackState.lastDomModel || this.tabModel === 'unknown')
+          ) {
             this.handleLocalModelChange(curModel);
             this.scheduleUiRefresh();
           }
