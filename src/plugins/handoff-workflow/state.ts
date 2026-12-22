@@ -1,10 +1,15 @@
 import type { ScopedPluginStorage } from '../../core/types';
-import type { HandoffTemplateId } from './templates';
+import {
+  getFactoryTemplate,
+  type HandoffTemplateId,
+  type TemplateOverrides,
+} from './templates';
 
 export interface HandoffWorkflowSettings extends Record<string, unknown> {
   defaultTemplate: HandoffTemplateId;
   autoSend: boolean;
   customTemplate: string;
+  templateOverrides: TemplateOverrides;
   timeoutSeconds: number;
 }
 
@@ -12,6 +17,7 @@ export const DEFAULT_HANDOFF_SETTINGS: HandoffWorkflowSettings = {
   defaultTemplate: 'universal',
   autoSend: false,
   customTemplate: '',
+  templateOverrides: {},
   timeoutSeconds: 180,
 };
 
@@ -114,4 +120,70 @@ export async function loadHandoffHistory(
 ): Promise<HandoffHistoryEntry[]> {
   const raw = await storage.getData<HandoffHistoryEntry[]>(HISTORY_DATA_KEY, []);
   return Array.isArray(raw) ? raw.slice(0, MAX_HANDOFF_HISTORY) : [];
+}
+
+export function normalizeTemplateOverrides(raw: unknown): TemplateOverrides {
+  if (!raw || typeof raw !== 'object') return {};
+  const src = raw as Record<string, unknown>;
+  const out: TemplateOverrides = {};
+  for (const key of ['universal', 'coding', 'custom'] as const) {
+    if (typeof src[key] === 'string' && src[key].trim().length > 0) {
+      out[key] = src[key].trim();
+    }
+  }
+  return out;
+}
+
+export async function saveTemplateOverride(
+  storage: ScopedPluginStorage<HandoffWorkflowSettings>,
+  templateId: HandoffTemplateId,
+  text: string
+): Promise<HandoffWorkflowSettings> {
+  const trimmed = text.trim();
+  const factory = getFactoryTemplate(templateId).trim();
+  const current = await storage.getSettings();
+  const nextOverrides = normalizeTemplateOverrides(current.templateOverrides);
+
+  // Smoothly migrate legacy customTemplate if present without an override entry
+  if (!nextOverrides.custom && current.customTemplate.trim().length > 0) {
+    nextOverrides.custom = current.customTemplate.trim();
+  }
+
+  const partial: Partial<HandoffWorkflowSettings> = {};
+  if (templateId === 'custom') {
+    if (trimmed.length > 0) {
+      nextOverrides.custom = trimmed;
+      partial.customTemplate = trimmed;
+    } else {
+      delete nextOverrides.custom;
+      partial.customTemplate = '';
+    }
+  } else if (trimmed.length === 0 || trimmed === factory) {
+    delete nextOverrides[templateId];
+  } else {
+    nextOverrides[templateId] = trimmed;
+  }
+
+  partial.templateOverrides = nextOverrides;
+  return await storage.setSettings(partial);
+}
+
+export async function resetTemplateOverride(
+  storage: ScopedPluginStorage<HandoffWorkflowSettings>,
+  templateId: HandoffTemplateId
+): Promise<HandoffWorkflowSettings> {
+  const current = await storage.getSettings();
+  const nextOverrides = normalizeTemplateOverrides(current.templateOverrides);
+  if (!nextOverrides.custom && current.customTemplate.trim().length > 0) {
+    nextOverrides.custom = current.customTemplate.trim();
+  }
+  delete nextOverrides[templateId];
+
+  const partial: Partial<HandoffWorkflowSettings> = {
+    templateOverrides: nextOverrides,
+  };
+  if (templateId === 'custom') {
+    partial.customTemplate = '';
+  }
+  return await storage.setSettings(partial);
 }

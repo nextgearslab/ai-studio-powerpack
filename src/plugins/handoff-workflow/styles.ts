@@ -1,7 +1,7 @@
 export const HANDOFF_WORKFLOW_CSS = `
 dialog.aispp-handoff-dialog {
-  width: min(490px, 94vw);
-  max-height: min(86dvh, 720px);
+  width: min(560px, 94vw);
+  max-height: min(88dvh, 780px);
   background: var(--aispp-bg);
   border: 1px solid var(--aispp-border);
   border-radius: 14px;
@@ -16,6 +16,7 @@ dialog.aispp-handoff-dialog[open] {
 }
 
 .aispp-handoff-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -35,11 +36,14 @@ dialog.aispp-handoff-dialog[open] {
 }
 
 .aispp-handoff-body {
+  flex: 1;
+  min-height: 0;
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
   gap: 12px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .aispp-handoff-label {
@@ -93,6 +97,145 @@ dialog.aispp-handoff-dialog[open] {
   outline-offset: 2px;
 }
 
+.aispp-handoff-dialog .aispp-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.aispp-handoff-editor {
+  border: 1px solid var(--aispp-border-soft);
+  border-radius: 10px;
+  background: var(--aispp-surface);
+  overflow: hidden;
+}
+
+.aispp-handoff-editor-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--aispp-text);
+  transition: background 0.14s ease;
+}
+
+.aispp-handoff-editor-summary::-webkit-details-marker {
+  display: none;
+}
+
+.aispp-handoff-editor-summary:hover {
+  background: var(--aispp-surface-2);
+}
+
+.aispp-handoff-editor-summary:focus-visible {
+  outline: 2px solid var(--aispp-accent);
+  outline-offset: -2px;
+}
+
+.aispp-handoff-editor-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.aispp-handoff-editor-chevron {
+  display: inline-block;
+  font-size: 10px;
+  color: var(--aispp-muted);
+  transition: transform 0.14s ease;
+}
+
+.aispp-handoff-editor[open] .aispp-handoff-editor-chevron {
+  transform: rotate(90deg);
+}
+
+.aispp-handoff-editor-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #2b2d33;
+  color: var(--aispp-muted);
+}
+
+.aispp-handoff-editor-badge.is-override {
+  background: rgba(138, 180, 248, 0.16);
+  color: var(--aispp-accent);
+}
+
+.aispp-handoff-editor-badge.is-dirty {
+  background: rgba(253, 214, 99, 0.16);
+  color: var(--aispp-amber);
+}
+
+.aispp-handoff-editor-panel {
+  border-top: 1px solid var(--aispp-border-soft);
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: #191a1e;
+}
+
+.aispp-handoff-prompt-editor {
+  width: 100%;
+  min-height: 150px;
+  height: 210px;
+  max-height: 360px;
+  resize: vertical;
+  background: #131417;
+  color: var(--aispp-text);
+  border: 1px solid var(--aispp-border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-family: var(--aispp-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.aispp-handoff-prompt-editor:focus-visible {
+  outline: 2px solid var(--aispp-accent);
+  outline-offset: 2px;
+}
+
+.aispp-handoff-editor-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.aispp-handoff-editor-status {
+  font-size: 11px;
+  color: var(--aispp-muted);
+  line-height: 1.3;
+}
+
+.aispp-handoff-editor-status.is-dirty {
+  color: var(--aispp-amber);
+}
+
+.aispp-handoff-editor-status.is-saved {
+  color: var(--aispp-green);
+}
+
+.aispp-handoff-editor-status.is-override {
+  color: var(--aispp-accent);
+}
+
+.aispp-handoff-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .aispp-handoff-note {
   width: 100%;
   min-height: 68px;
@@ -136,6 +279,7 @@ dialog.aispp-handoff-dialog[open] {
 }
 
 .aispp-handoff-foot {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: flex-end;

@@ -8,13 +8,21 @@ import {
   consumePendingHandoff,
   isPendingHandoffValid,
   loadHandoffHistory,
+  resetTemplateOverride,
+  saveTemplateOverride,
   validateHandoffBrief,
   type HandoffHistoryEntry,
   type HandoffWorkflowSettings,
   type PendingHandoff,
 } from './state';
 import { HANDOFF_WORKFLOW_CSS } from './styles';
-import { buildHandoffPrompt, type HandoffTemplateId } from './templates';
+import {
+  buildHandoffPrompt,
+  getBaseTemplate,
+  getFactoryTemplate,
+  hasTemplateOverride,
+  type HandoffTemplateId,
+} from './templates';
 
 const DIALOG_ID = 'modal';
 const PROGRESS_PANEL_ID = 'progress';
@@ -83,6 +91,15 @@ class HandoffWorkflowController {
   private dialogEl: HTMLDialogElement | null = null;
   private historyListEl: HTMLDivElement | null = null;
   private customHintEl: HTMLDivElement | null = null;
+  private editorDetailsEl: HTMLDetailsElement | null = null;
+  private editorBadgeEl: HTMLSpanElement | null = null;
+  private editorEl: HTMLTextAreaElement | null = null;
+  private editorStatusEl: HTMLDivElement | null = null;
+  private editorSaveBtn: HTMLButtonElement | null = null;
+  private editorResetBtn: HTMLButtonElement | null = null;
+  private editorFlashTimerId = -1;
+  private editorFlashMessage = '';
+  private editorFlashKind: 'saved' | 'reset' | '' = '';
   private noteEl: HTMLTextAreaElement | null = null;
   private autoSendEl: HTMLInputElement | null = null;
   private segButtons = new Map<HandoffTemplateId, HTMLButtonElement>();
@@ -107,6 +124,16 @@ class HandoffWorkflowController {
   async init(ctx: PluginContext<HandoffWorkflowSettings>): Promise<void> {
     this.ctx = ctx;
     this.settings = await ctx.storage.getSettings();
+    if (
+      this.settings.customTemplate.trim().length > 0 &&
+      !this.settings.templateOverrides?.custom
+    ) {
+      this.settings = await saveTemplateOverride(
+        ctx.storage,
+        'custom',
+        this.settings.customTemplate
+      );
+    }
     this.selectedTemplate = this.settings.defaultTemplate;
     this.rpcCaptureActive = false;
     this.rpcCapturedRawText = '';
@@ -154,15 +181,39 @@ class HandoffWorkflowController {
     }
   }
 
-  onSettingsChange(next: HandoffWorkflowSettings): void {
+  onSettingsChange(next: HandoffWorkflowSettings, prev?: HandoffWorkflowSettings): void {
+    const prevCustom = (prev?.customTemplate ?? this.settings.customTemplate).trim();
+    const nextCustom = next.customTemplate.trim();
+    const nextOverrideCustom = (next.templateOverrides?.custom ?? '').trim();
+
     this.settings = next;
-    if (this.customHintEl && this.selectedTemplate === 'custom') {
+
+    // Keep templateOverrides.custom aligned when edited via the Settings Drawer
+    if (prev && nextCustom !== prevCustom && nextCustom !== nextOverrideCustom && this.ctx) {
+      if (nextCustom.length > 0) {
+        void saveTemplateOverride(this.ctx.storage, 'custom', nextCustom);
+      } else {
+        void resetTemplateOverride(this.ctx.storage, 'custom');
+      }
+      return;
+    }
+
+    if (this.customHintEl) {
       this.syncTemplateHint();
+    }
+    if (this.editorEl && !this.isEditorDirty()) {
+      this.editorEl.value = getBaseTemplate(
+        this.selectedTemplate,
+        this.settings.customTemplate,
+        this.settings.templateOverrides
+      );
+      this.syncEditorState();
     }
   }
 
   dispose(): void {
     this.cancelWorkflow(false);
+    this.clearEditorFlash();
     this.consumeAbort?.abort();
     this.consumeAbort = null;
     this.stopProgressTimer();
@@ -177,6 +228,12 @@ class HandoffWorkflowController {
     this.dialogEl = null;
     this.historyListEl = null;
     this.customHintEl = null;
+    this.editorDetailsEl = null;
+    this.editorBadgeEl = null;
+    this.editorEl = null;
+    this.editorStatusEl = null;
+    this.editorSaveBtn = null;
+    this.editorResetBtn = null;
     this.noteEl = null;
     this.autoSendEl = null;
     this.segButtons.clear();
@@ -200,6 +257,10 @@ class HandoffWorkflowController {
     this.ensureDialog();
     if (!this.dialogEl) return;
 
+    this.clearEditorFlash();
+    if (this.editorDetailsEl) {
+      this.editorDetailsEl.open = false;
+    }
     this.setSelectedTemplate(this.settings.defaultTemplate);
     if (this.noteEl) this.noteEl.value = '';
     if (this.autoSendEl) {
@@ -270,6 +331,79 @@ class HandoffWorkflowController {
 
     this.customHintEl = h('div', { className: 'aispp-handoff-hint' });
 
+    const editorId = 'aispp-handoff-prompt-editor';
+    this.editorBadgeEl = h('span', { className: 'aispp-handoff-editor-badge' }, 'Default');
+    this.editorEl = h('textarea', {
+      id: editorId,
+      className: 'aispp-handoff-prompt-editor',
+      rows: 9,
+      spellcheck: 'false',
+      'aria-label': 'Prompt template preview and editor',
+      placeholder: 'Enter handoff prompt template…',
+    });
+    ctx.timers.addEventListener(this.editorEl, 'input', () => {
+      this.clearEditorFlash();
+      this.syncEditorState();
+    });
+
+    this.editorStatusEl = h('div', { className: 'aispp-handoff-editor-status' });
+    this.editorResetBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-btn aispp-btn-sm',
+        disabled: true,
+        onClick: () => {
+          void this.handleResetOverride();
+        },
+      },
+      'Reset to Default'
+    );
+    this.editorSaveBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-btn aispp-btn-sm aispp-btn-primary',
+        disabled: true,
+        onClick: () => {
+          void this.handleSaveOverride();
+        },
+      },
+      'Save Override'
+    );
+
+    this.editorDetailsEl = h(
+      'details',
+      { className: 'aispp-handoff-editor' },
+      h(
+        'summary',
+        { className: 'aispp-handoff-editor-summary' },
+        h(
+          'span',
+          { className: 'aispp-handoff-editor-title' },
+          h('span', { className: 'aispp-handoff-editor-chevron', 'aria-hidden': 'true' }, '▸'),
+          h('span', {}, 'Prompt Preview / Edit')
+        ),
+        this.editorBadgeEl
+      ),
+      h(
+        'div',
+        { className: 'aispp-handoff-editor-panel' },
+        this.editorEl,
+        h(
+          'div',
+          { className: 'aispp-handoff-editor-bar' },
+          this.editorStatusEl,
+          h(
+            'div',
+            { className: 'aispp-handoff-editor-actions' },
+            this.editorResetBtn,
+            this.editorSaveBtn
+          )
+        )
+      )
+    );
+
     const noteId = 'aispp-handoff-custom-note';
     this.noteEl = h('textarea', {
       id: noteId,
@@ -304,6 +438,7 @@ class HandoffWorkflowController {
         segGroup,
         this.customHintEl
       ),
+      this.editorDetailsEl,
       h(
         'div',
         {},
@@ -374,8 +509,16 @@ class HandoffWorkflowController {
           const templateId = this.selectedTemplate;
           const customNote = this.noteEl?.value ?? '';
           const autoSend = Boolean(this.autoSendEl?.checked);
+          const savedBase = getBaseTemplate(
+            templateId,
+            this.settings.customTemplate,
+            this.settings.templateOverrides
+          ).trim();
+          const editedText = (this.editorEl?.value ?? '').trim();
+          const overrideText =
+            editedText.length > 0 && editedText !== savedBase ? editedText : undefined;
           this.closeDialog();
-          void this.runWorkflow({ templateId, customNote, autoSend });
+          void this.runWorkflow({ templateId, customNote, autoSend, overrideText });
         },
       },
       'Continue in New Chat'
@@ -402,11 +545,11 @@ class HandoffWorkflowController {
         const r = dialog.getBoundingClientRect();
         return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
       };
-      dialog.addEventListener('pointerdown', (e) => {
-        pressedOutside = isOutside(e);
+      ctx.timers.addEventListener(dialog, 'pointerdown', (e) => {
+        pressedOutside = isOutside(e as PointerEvent);
       });
-      dialog.addEventListener('pointerup', (e) => {
-        if (pressedOutside && isOutside(e)) dialog.close();
+      ctx.timers.addEventListener(dialog, 'pointerup', (e) => {
+        if (pressedOutside && isOutside(e as PointerEvent)) dialog.close();
       });
     }
 
@@ -414,29 +557,195 @@ class HandoffWorkflowController {
     ctx.ui.mountDialog(DIALOG_ID, dialog);
   }
 
+  private getTemplateLabel(id: HandoffTemplateId): string {
+    return TEMPLATE_OPTIONS.find((opt) => opt.id === id)?.label ?? id;
+  }
+
+  private isEditorDirty(): boolean {
+    if (!this.editorEl) return false;
+    const saved = getBaseTemplate(
+      this.selectedTemplate,
+      this.settings.customTemplate,
+      this.settings.templateOverrides
+    ).trim();
+    return this.editorEl.value.trim() !== saved;
+  }
+
+  private clearEditorFlash(): void {
+    if (this.ctx && this.editorFlashTimerId !== -1) {
+      this.ctx.timers.clearTimeout(this.editorFlashTimerId);
+      this.editorFlashTimerId = -1;
+    }
+    this.editorFlashMessage = '';
+    this.editorFlashKind = '';
+  }
+
+  private flashEditorStatus(message: string, kind: 'saved' | 'reset'): void {
+    this.clearEditorFlash();
+    this.editorFlashMessage = message;
+    this.editorFlashKind = kind;
+    this.syncEditorState();
+    if (this.ctx) {
+      this.editorFlashTimerId = this.ctx.timers.setTimeout(() => {
+        this.editorFlashTimerId = -1;
+        this.editorFlashMessage = '';
+        this.editorFlashKind = '';
+        this.syncEditorState();
+      }, 2400);
+    }
+  }
+
+  private async handleSaveOverride(): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx || !this.editorEl) return;
+
+    const trimmed = this.editorEl.value.trim();
+    if (!trimmed) {
+      ctx.ui.toast('Template cannot be empty — use Reset to Default to revert.', {
+        level: 'warn',
+        durationMs: 2600,
+      });
+      return;
+    }
+
+    const templateId = this.selectedTemplate;
+    this.settings = await saveTemplateOverride(ctx.storage, templateId, trimmed);
+    if (this.editorEl) {
+      this.editorEl.value = getBaseTemplate(
+        templateId,
+        this.settings.customTemplate,
+        this.settings.templateOverrides
+      );
+    }
+    this.syncTemplateHint();
+    const label = this.getTemplateLabel(templateId);
+    this.flashEditorStatus('Saved!', 'saved');
+    ctx.ui.toast(`Saved ${label} template override`, { level: 'info', durationMs: 2200 });
+  }
+
+  private async handleResetOverride(): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx || !this.editorEl) return;
+
+    const templateId = this.selectedTemplate;
+    const hadOverride = hasTemplateOverride(
+      templateId,
+      this.settings.customTemplate,
+      this.settings.templateOverrides
+    );
+    if (hadOverride) {
+      this.settings = await resetTemplateOverride(ctx.storage, templateId);
+    }
+
+    this.editorEl.value = getFactoryTemplate(templateId);
+    this.syncTemplateHint();
+    const label = this.getTemplateLabel(templateId);
+    this.flashEditorStatus('Reset to default', 'reset');
+    ctx.ui.toast(`Reset ${label} template to factory default`, {
+      level: 'info',
+      durationMs: 2200,
+    });
+  }
+
   private setSelectedTemplate(id: HandoffTemplateId): void {
     this.selectedTemplate = id;
+    this.clearEditorFlash();
     for (const [optId, btn] of this.segButtons.entries()) {
       const active = optId === id;
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-checked', String(active));
     }
+    if (this.editorEl) {
+      this.editorEl.value = getBaseTemplate(
+        id,
+        this.settings.customTemplate,
+        this.settings.templateOverrides
+      );
+    }
     this.syncTemplateHint();
+    this.syncEditorState();
   }
 
   private syncTemplateHint(): void {
     if (!this.customHintEl) return;
+    const hasOverride = hasTemplateOverride(
+      this.selectedTemplate,
+      this.settings.customTemplate,
+      this.settings.templateOverrides
+    );
     if (this.selectedTemplate === 'universal') {
-      this.customHintEl.textContent =
-        'Dense 7-section brief inside a single fenced markdown block.';
+      this.customHintEl.textContent = hasOverride
+        ? 'Full-Chat Memory Transfer (custom override saved).'
+        : 'Full-Chat Memory Transfer — 6-section brief inside a single fenced markdown block.';
     } else if (this.selectedTemplate === 'coding') {
-      this.customHintEl.textContent =
-        'Emphasizes repo paths, architecture invariants, commands, tests, and git status.';
+      this.customHintEl.textContent = hasOverride
+        ? 'Full-Chat Engineering Memory Transfer (custom override saved).'
+        : 'Full-Chat Memory Transfer — repo paths, commits, invariants, tests & IDE habits.';
     } else {
-      const hasCustom = this.settings.customTemplate.trim().length > 0;
-      this.customHintEl.textContent = hasCustom
-        ? 'Uses your Custom Template from Settings.'
-        : 'No custom template set yet — falls back to Universal until edited in Settings.';
+      this.customHintEl.textContent = hasOverride
+        ? 'Uses your saved Custom template override.'
+        : 'No custom template saved yet — defaults to Universal Full-Chat Memory Transfer.';
+    }
+  }
+
+  private syncEditorState(): void {
+    const templateId = this.selectedTemplate;
+    const saved = getBaseTemplate(
+      templateId,
+      this.settings.customTemplate,
+      this.settings.templateOverrides
+    ).trim();
+    const factory = getFactoryTemplate(templateId).trim();
+    const hasOverride = hasTemplateOverride(
+      templateId,
+      this.settings.customTemplate,
+      this.settings.templateOverrides
+    );
+    const editorText = (this.editorEl?.value ?? saved).trim();
+    const isDirty = editorText !== saved;
+    const matchesFactory = !hasOverride && editorText === factory;
+
+    if (this.editorBadgeEl) {
+      this.editorBadgeEl.classList.toggle('is-dirty', isDirty);
+      this.editorBadgeEl.classList.toggle('is-override', !isDirty && hasOverride);
+      this.editorBadgeEl.textContent = isDirty
+        ? 'Unsaved edit'
+        : hasOverride
+          ? 'Override'
+          : 'Default';
+    }
+
+    if (this.editorStatusEl) {
+      this.editorStatusEl.classList.toggle('is-dirty', isDirty);
+      this.editorStatusEl.classList.toggle(
+        'is-saved',
+        !isDirty && this.editorFlashKind === 'saved'
+      );
+      this.editorStatusEl.classList.toggle(
+        'is-override',
+        !isDirty && !this.editorFlashMessage && hasOverride
+      );
+
+      if (this.editorFlashMessage && !isDirty) {
+        this.editorStatusEl.textContent = this.editorFlashMessage;
+      } else if (isDirty && editorText.length === 0) {
+        this.editorStatusEl.textContent = 'Cannot save empty prompt — Reset to Default to revert.';
+      } else if (isDirty) {
+        this.editorStatusEl.textContent = 'Unsaved edit (used for this run)';
+      } else if (hasOverride) {
+        this.editorStatusEl.textContent = 'Override saved';
+      } else if (templateId === 'custom') {
+        this.editorStatusEl.textContent = 'Using Universal default';
+      } else {
+        this.editorStatusEl.textContent = 'Using factory default';
+      }
+    }
+
+    if (this.editorSaveBtn) {
+      this.editorSaveBtn.disabled = !isDirty || editorText.length === 0;
+    }
+    if (this.editorResetBtn) {
+      this.editorResetBtn.disabled = matchesFactory;
     }
   }
 
@@ -622,6 +931,7 @@ class HandoffWorkflowController {
     templateId: HandoffTemplateId;
     customNote: string;
     autoSend: boolean;
+    overrideText?: string;
   }): Promise<void> {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -638,6 +948,8 @@ class HandoffWorkflowController {
     const promptText = buildHandoffPrompt({
       templateId: opts.templateId,
       customTemplate: this.settings.customTemplate,
+      templateOverrides: this.settings.templateOverrides,
+      overrideText: opts.overrideText,
       customNote: opts.customNote,
     });
 
@@ -846,7 +1158,7 @@ export const plugin: PowerpackPlugin<HandoffWorkflowSettings> = {
   id: 'handoff-workflow',
   name: 'Handoff Workflow',
   description:
-    'Generates a dense continuation brief and transfers it into a new chat via the Powerpack quick-actions menu.',
+    'Generates a Full-Chat Memory Transfer brief and transfers it into a new chat via the Powerpack quick-actions menu.',
   icon: '↪',
   order: 45,
   defaultEnabled: true,
@@ -928,5 +1240,5 @@ export const plugin: PowerpackPlugin<HandoffWorkflowSettings> = {
   ],
   init: (ctx) => controller.init(ctx),
   dispose: () => controller.dispose(),
-  onSettingsChange: (next) => controller.onSettingsChange(next),
+  onSettingsChange: (next, prev) => controller.onSettingsChange(next, prev),
 };

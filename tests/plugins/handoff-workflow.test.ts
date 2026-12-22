@@ -21,6 +21,8 @@ import {
   consumePendingHandoff,
   isPendingHandoffValid,
   loadHandoffHistory,
+  resetTemplateOverride,
+  saveTemplateOverride,
   validateHandoffBrief,
   type HandoffWorkflowSettings,
   type PendingHandoff,
@@ -30,6 +32,8 @@ import {
   HANDOFF_CLOSING_LINE,
   UNIVERSAL_HANDOFF_TEMPLATE,
   buildHandoffPrompt,
+  getFactoryTemplate,
+  hasTemplateOverride,
 } from '../../src/plugins/handoff-workflow/templates';
 
 function createMemoryBackend(): StorageBackend {
@@ -78,33 +82,41 @@ function createMemoryBackend(): StorageBackend {
 }
 
 describe('handoff-workflow prompt builder', () => {
-  it('builds Universal template with all required sections and closing line', () => {
+  it('builds Universal Full-Chat Memory Transfer template with anti-recency-bias rule and all 6 sections', () => {
     const prompt = buildHandoffPrompt({ templateId: 'universal' });
     expect(prompt).toBe(UNIVERSAL_HANDOFF_TEMPLATE);
+    expect(prompt).toContain('Full-Chat Memory Transfer');
     expect(prompt).toContain('single fenced `markdown` code block');
-    expect(prompt).toContain('1. Goal');
-    expect(prompt).toContain('2. Current State');
-    expect(prompt).toContain('3. Key Context & Hard Rules');
-    expect(prompt).toContain('4. Dead Ends / Known Issues');
-    expect(prompt).toContain('5. Exact Next Step');
-    expect(prompt).toContain('## 6. Working Style & Collaboration Preferences (CRITICAL)');
-    expect(prompt).toContain('## 7. Relevant Artifacts');
-    expect(prompt).toContain("collaboration/prompting preferences");
-    expect(prompt).toContain('smaller pending ideas/follow-ups');
+    expect(prompt).toContain('Fight recency bias');
+    expect(prompt).toContain('early, middle, and late turns');
+    expect(prompt).toContain('confirmed facts from unverified items');
+    expect(prompt).toContain('## 1. Overall Scope & Topics Covered');
+    expect(prompt).toContain('## 2. Complete Context & Chronological/Topical Memory');
+    expect(prompt).toContain('## 3. Working Style & User Preferences (CRITICAL)');
+    expect(prompt).toContain('Do NOT compress these into a single bullet');
+    expect(prompt).toContain('## 4. Open Threads, Parked Ideas & Known Gotchas');
+    expect(prompt).toContain('## 5. Where We Left Off Right Now');
+    expect(prompt).toContain('## 6. Verbatim Reference Details');
     expect(prompt.endsWith(HANDOFF_CLOSING_LINE)).toBe(true);
+    expect(HANDOFF_CLOSING_LINE).toContain('reflecting the full scope and where we left off');
   });
 
-  it('builds Coding / Repo template emphasizing repo paths, invariants, tests, and git status', () => {
+  it('builds Coding / Repo Full-Chat Memory Transfer emphasizing repo paths, commits, invariants, tests, and IDE habits', () => {
     const prompt = buildHandoffPrompt({ templateId: 'coding' });
     expect(prompt).toBe(CODING_HANDOFF_TEMPLATE);
+    expect(prompt).toContain('Full-Chat Memory Transfer');
+    expect(prompt).toContain('Fight recency bias');
     expect(prompt).toContain('repo file paths');
-    expect(prompt).toContain('Architecture invariants');
-    expect(prompt).toContain('git status');
-    expect(prompt).toContain('verified test outcomes');
-    expect(prompt).toContain('## 6. Working Style & Collaboration Preferences (CRITICAL)');
-    expect(prompt).toContain('## 7. Relevant Artifacts');
-    expect(prompt).toContain("collaboration/prompting preferences");
-    expect(prompt).toContain('smaller pending ideas/follow-ups');
+    expect(prompt).toContain('commits/branches');
+    expect(prompt).toContain('architecture invariants');
+    expect(prompt).toContain('verified test counts');
+    expect(prompt).toContain('IDE workflow habits');
+    expect(prompt).toContain('## 1. Overall Scope & Topics Covered');
+    expect(prompt).toContain('## 2. Complete Context & Chronological/Topical Memory');
+    expect(prompt).toContain('## 3. Working Style & User Preferences (CRITICAL)');
+    expect(prompt).toContain('## 4. Open Threads, Parked Ideas & Known Gotchas');
+    expect(prompt).toContain('## 5. Where We Left Off Right Now');
+    expect(prompt).toContain('## 6. Verbatim Reference Details');
     expect(prompt.endsWith(HANDOFF_CLOSING_LINE)).toBe(true);
   });
 
@@ -131,6 +143,227 @@ describe('handoff-workflow prompt builder', () => {
     expect(withNote).toBe(
       `${CODING_HANDOFF_TEMPLATE}\n\nAdditional Focus / Instructions:\nHighlight the Trusted Types CSP rules.`
     );
+  });
+
+  it('prefers one-off unsaved overrideText and still appends optional customNote', () => {
+    const oneOff = 'Custom one-off prompt just for this run.';
+    expect(
+      buildHandoffPrompt({
+        templateId: 'coding',
+        overrideText: `  ${oneOff}  `,
+        templateOverrides: { coding: 'Saved coding override.' },
+        customNote: 'Preserve exact error codes.',
+      })
+    ).toBe(`${oneOff}\n\nAdditional Focus / Instructions:\nPreserve exact error codes.`);
+  });
+
+  it('persists, resolves, migrates, and resets per-template overrides cleanly', async () => {
+    const manager = new StorageManager(createMemoryBackend());
+    const scoped = manager.createScoped<HandoffWorkflowSettings>(
+      'handoff-workflow',
+      DEFAULT_HANDOFF_SETTINGS
+    );
+
+    // Seed legacy customTemplate to verify smooth migration/coexistence
+    await scoped.setSettings({ customTemplate: 'Legacy custom prompt' });
+    let settings = await scoped.getSettings();
+    expect(hasTemplateOverride('custom', settings.customTemplate, settings.templateOverrides)).toBe(
+      true
+    );
+    expect(
+      buildHandoffPrompt({
+        templateId: 'custom',
+        customTemplate: settings.customTemplate,
+        templateOverrides: settings.templateOverrides,
+      })
+    ).toBe('Legacy custom prompt');
+
+    // Save override for universal & coding
+    settings = await saveTemplateOverride(scoped, 'universal', 'My Universal Memory Prompt');
+    expect(settings.templateOverrides.universal).toBe('My Universal Memory Prompt');
+    expect(settings.templateOverrides.custom).toBe('Legacy custom prompt');
+    expect(
+      hasTemplateOverride('universal', settings.customTemplate, settings.templateOverrides)
+    ).toBe(true);
+    expect(
+      buildHandoffPrompt({
+        templateId: 'universal',
+        customTemplate: settings.customTemplate,
+        templateOverrides: settings.templateOverrides,
+      })
+    ).toBe('My Universal Memory Prompt');
+
+    settings = await saveTemplateOverride(scoped, 'coding', 'My Coding Memory Prompt');
+    expect(settings.templateOverrides.coding).toBe('My Coding Memory Prompt');
+    expect(
+      buildHandoffPrompt({
+        templateId: 'coding',
+        customTemplate: settings.customTemplate,
+        templateOverrides: settings.templateOverrides,
+      })
+    ).toBe('My Coding Memory Prompt');
+
+    // Reset universal back to factory default without affecting coding or custom
+    settings = await resetTemplateOverride(scoped, 'universal');
+    expect(settings.templateOverrides.universal).toBeUndefined();
+    expect(
+      hasTemplateOverride('universal', settings.customTemplate, settings.templateOverrides)
+    ).toBe(false);
+    expect(
+      buildHandoffPrompt({
+        templateId: 'universal',
+        customTemplate: settings.customTemplate,
+        templateOverrides: settings.templateOverrides,
+      })
+    ).toBe(getFactoryTemplate('universal'));
+    expect(settings.templateOverrides.coding).toBe('My Coding Memory Prompt');
+
+    // Reset custom clears both templateOverrides.custom and legacy customTemplate
+    settings = await resetTemplateOverride(scoped, 'custom');
+    expect(settings.templateOverrides.custom).toBeUndefined();
+    expect(settings.customTemplate).toBe('');
+    expect(hasTemplateOverride('custom', settings.customTemplate, settings.templateOverrides)).toBe(
+      false
+    );
+  });
+});
+
+describe('handoff-workflow inline prompt editor modal', () => {
+  it('switches tabs, saves/resets overrides, and sends unsaved one-off edits with custom note', async () => {
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const mountedDialogs = new Map<string, HTMLDialogElement>();
+    const registeredQuickActions: Array<{ id: string; label: string; onClick: () => void | Promise<void> }> = [];
+    const setPromptSpy = vi.fn(async () => true);
+
+    const ui: ShadowUiHost = {
+      toast: vi.fn(),
+      mountFloatingPanel: vi.fn(),
+      unmountFloatingPanel: vi.fn(),
+      registerToolbarButton: vi.fn(),
+      unregisterToolbarButton: vi.fn(),
+      registerQuickAction: vi.fn((def) => registeredQuickActions.push(def)),
+      unregisterQuickAction: vi.fn(),
+      mountDialog: vi.fn((id, el) => {
+        Object.assign(el, {
+          showModal: () => el.setAttribute('open', ''),
+          close: () => el.removeAttribute('open'),
+        });
+        mountedDialogs.set(id, el);
+      }),
+      unmountDialog: vi.fn((id) => mountedDialogs.delete(id)),
+      addStyleSheet: vi.fn(),
+      removeStyleSheet: vi.fn(),
+      openSettingsDrawer: vi.fn(),
+      closeSettingsDrawer: vi.fn(),
+      resetLauncherPosition: vi.fn(async () => {}),
+      isOwnNode: () => false,
+    };
+
+    const manager = new PluginManager({
+      bus,
+      bridge: { setFlag: vi.fn(), setFlags: vi.fn(), requestStats: vi.fn() },
+      storage,
+      ui,
+      adapter: {
+        selectors: {
+          getCurrentChatTitle: () => 'Editor Test Chat',
+          isNewChatPath: () => false,
+          extractMarkdownFromRpcPayload: () => '',
+          hasCodeBlockCopyButton: () => false,
+        } as never,
+        actions: {
+          setPromptText: setPromptSpy,
+          submitPrompt: vi.fn(async () => false),
+          waitForStreamComplete: vi.fn(),
+          getLastResponseMarkdown: vi.fn(() => ''),
+          getModelTurns: vi.fn(() => []),
+          navigateToNewChat: vi.fn(async () => false),
+        } as never,
+      },
+    });
+
+    manager.register(handoffPlugin);
+    await manager.boot();
+
+    try {
+      await registeredQuickActions.find((a) => a.label === 'Continue in New Chat')!.onClick();
+      await new Promise((r) => setTimeout(r, 0));
+      const dialog = Array.from(mountedDialogs.values())[0];
+      expect(dialog).toBeDefined();
+
+      const editor = dialog.querySelector('textarea.aispp-handoff-prompt-editor') as HTMLTextAreaElement;
+      const noteEl = dialog.querySelector('textarea.aispp-handoff-note') as HTMLTextAreaElement;
+      const statusEl = dialog.querySelector('.aispp-handoff-editor-status') as HTMLDivElement;
+      const buttons = Array.from(dialog.querySelectorAll('button'));
+      const saveBtn = buttons.find((b) => b.textContent === 'Save Override') as HTMLButtonElement;
+      const resetBtn = buttons.find((b) => b.textContent === 'Reset to Default') as HTMLButtonElement;
+      const codingTab = buttons.find((b) => b.textContent === 'Coding / Repo') as HTMLButtonElement;
+      const universalTab = buttons.find((b) => b.textContent === 'Universal') as HTMLButtonElement;
+      const submitBtn = buttons.find((b) => b.textContent === 'Continue in New Chat') as HTMLButtonElement;
+
+      // Initial state: Universal factory default, Reset & Save disabled
+      expect(editor.value).toBe(UNIVERSAL_HANDOFF_TEMPLATE);
+      expect(saveBtn.disabled).toBe(true);
+      expect(resetBtn.disabled).toBe(true);
+
+      // Switch tab to Coding / Repo updates editor
+      codingTab.click();
+      expect(editor.value).toBe(CODING_HANDOFF_TEMPLATE);
+
+      // Edit without saving -> unsaved hint + Save/Reset enabled
+      editor.value = 'Edited Coding Prompt Override';
+      editor.dispatchEvent(new Event('input'));
+      expect(statusEl.textContent).toBe('Unsaved edit (used for this run)');
+      expect(saveBtn.disabled).toBe(false);
+      expect(resetBtn.disabled).toBe(false);
+
+      // Save Override persists coding override
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+      const scoped = storage.createScoped<HandoffWorkflowSettings>(
+        'handoff-workflow',
+        DEFAULT_HANDOFF_SETTINGS
+      );
+      expect((await scoped.getSettings()).templateOverrides.coding).toBe(
+        'Edited Coding Prompt Override'
+      );
+      expect(saveBtn.disabled).toBe(true);
+      expect(resetBtn.disabled).toBe(false);
+
+      // Switch to Universal and back to Coding -> persisted override is loaded
+      universalTab.click();
+      expect(editor.value).toBe(UNIVERSAL_HANDOFF_TEMPLATE);
+      codingTab.click();
+      expect(editor.value).toBe('Edited Coding Prompt Override');
+
+      // Make a one-off unsaved edit + Custom Note, then submit
+      editor.value = 'One-off Coding Run Prompt';
+      editor.dispatchEvent(new Event('input'));
+      noteEl.value = 'Keep exact test counts.';
+      submitBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(setPromptSpy).toHaveBeenCalledWith(
+        'One-off Coding Run Prompt\n\nAdditional Focus / Instructions:\nKeep exact test counts.'
+      );
+      // Persisted override must remain untouched by the unsaved run edit
+      expect((await scoped.getSettings()).templateOverrides.coding).toBe(
+        'Edited Coding Prompt Override'
+      );
+
+      // Reset to Default clears coding override and disables Reset button
+      await registeredQuickActions.find((a) => a.label === 'Continue in New Chat')!.onClick();
+      await new Promise((r) => setTimeout(r, 0));
+      codingTab.click();
+      resetBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect((await scoped.getSettings()).templateOverrides.coding).toBeUndefined();
+      expect(editor.value).toBe(CODING_HANDOFF_TEMPLATE);
+      expect(resetBtn.disabled).toBe(true);
+    } finally {
+      await manager.disposeAll();
+    }
   });
 });
 
