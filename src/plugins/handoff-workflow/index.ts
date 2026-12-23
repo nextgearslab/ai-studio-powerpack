@@ -1,3 +1,4 @@
+import { normalizeModelId } from '../../adapters/aistudio/selectors';
 import type {
   PluginContext,
   PowerpackPlugin,
@@ -61,13 +62,7 @@ interface ActiveHandoffRun {
 }
 
 function normalizeModelSlug(modelId: string | null | undefined): string {
-  if (!modelId || typeof modelId !== 'string') return 'unknown';
-  const cleaned = modelId
-    .trim()
-    .toLowerCase()
-    .replace(/^models\//, '')
-    .replace(/^publishers\/google\/models\//, '');
-  return cleaned || 'unknown';
+  return normalizeModelId(modelId);
 }
 
 function normalizeAlertSignature(text: string): string {

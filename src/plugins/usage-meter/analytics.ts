@@ -116,6 +116,94 @@ export function recomputeLearnedCapsFromLockouts(state: UsageMeterState): void {
   state.learnedCaps = nextLearned;
 }
 
+/**
+ * Safe, idempotent cleanup that normalizes alias model IDs (e.g. "gemini-neon" -> "gemini-4-neon")
+ * across turns, lockouts, customCaps, and learnedCaps:
+ * - Removes bogus 0-turn / 0-token lockouts recorded under a non-canonical alias (such as
+ *   "gemini-neon" or "Gemini Neon") while preserving genuine 0-token canonical lockouts.
+ * - Rewrites any real turns or real (>0 turn or >0 token) lockouts to their canonical model ID
+ *   without losing turns, lockouts, custom caps, or learned caps.
+ */
+export function canonicalizeMeterStateAliases(state: UsageMeterState): boolean {
+  let changed = false;
+  let positiveLockoutRenamed = false;
+
+  for (const t of state.turns) {
+    const canonical = normalizeModel(t.model);
+    if (canonical !== 'unknown' && t.model !== canonical) {
+      t.model = canonical;
+      changed = true;
+    }
+  }
+
+  const nextLockouts: LockoutRecord[] = [];
+  for (const lo of state.lockouts) {
+    const rawStripped =
+      typeof lo.model === 'string'
+        ? lo.model
+            .trim()
+            .toLowerCase()
+            .replace(/^models\//, '')
+            .replace(/^publishers\/google\/models\//, '')
+        : '';
+    const canonical = normalizeModel(lo.model);
+    const isAlias = Boolean(canonical !== 'unknown' && rawStripped && rawStripped !== canonical);
+
+    if (isAlias && (lo.turns || 0) === 0 && (lo.rawTok || 0) === 0) {
+      changed = true;
+      continue;
+    }
+
+    if (canonical !== 'unknown' && lo.model !== canonical) {
+      lo.model = canonical;
+      changed = true;
+      if ((lo.rawTok || 0) > 0 && !lo.ignored) {
+        positiveLockoutRenamed = true;
+      }
+    }
+    nextLockouts.push(lo);
+  }
+  if (nextLockouts.length !== state.lockouts.length) {
+    state.lockouts = nextLockouts;
+  }
+
+  for (const key of Object.keys(state.customCaps)) {
+    const parts = key.split('::');
+    if (parts.length !== 2) continue;
+    const [plan, rawModel] = parts;
+    const canonical = normalizeModel(rawModel);
+    const canonicalKey = `${plan}::${canonical}`;
+    if (canonical !== 'unknown' && canonicalKey !== key) {
+      if (!state.customCaps[canonicalKey]) {
+        state.customCaps[canonicalKey] = state.customCaps[key];
+      }
+      delete state.customCaps[key];
+      changed = true;
+    }
+  }
+
+  for (const key of Object.keys(state.learnedCaps)) {
+    const parts = key.split('::');
+    if (parts.length !== 3) continue;
+    const [plan, rawModel, dayType] = parts;
+    const canonical = normalizeModel(rawModel);
+    const canonicalKey = `${plan}::${canonical}::${dayType}`;
+    if (canonical !== 'unknown' && canonicalKey !== key) {
+      if (!state.learnedCaps[canonicalKey]) {
+        state.learnedCaps[canonicalKey] = state.learnedCaps[key];
+      }
+      delete state.learnedCaps[key];
+      changed = true;
+    }
+  }
+
+  if (positiveLockoutRenamed) {
+    recomputeLearnedCapsFromLockouts(state);
+  }
+
+  return changed;
+}
+
 function addTurnToBucket(b: UsageBucket, t: TurnRecord, countsForQuota: boolean): void {
   if (t.chatId) b.chats.add(t.chatId);
   if (t.status === 'safety_block') b.safetyBlocks += 1;

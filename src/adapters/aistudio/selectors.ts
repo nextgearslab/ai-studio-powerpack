@@ -41,14 +41,25 @@ function isElementVisible(el: Element): boolean {
   return rect.width > 0 && rect.height > 0;
 }
 
+const CANONICAL_MODEL_ALIASES: Record<string, string> = {
+  'gemini-neon': 'gemini-4-neon',
+  'gemini-hydrogen': 'gemini-4-hydrogen',
+  'gemini-carbon': 'gemini-4-carbon',
+  'gemini-argon': 'gemini-4-argon',
+};
+
 export function normalizeModelId(modelId: string | null | undefined): string {
   if (!modelId || typeof modelId !== 'string') return 'unknown';
-  const cleaned = modelId
+  let cleaned = modelId
     .trim()
     .toLowerCase()
     .replace(/^models\//, '')
     .replace(/^publishers\/google\/models\//, '');
-  return cleaned || 'unknown';
+  if (!cleaned) return 'unknown';
+  if (/\s/.test(cleaned)) {
+    cleaned = cleaned.replace(/\s+/g, '-');
+  }
+  return CANONICAL_MODEL_ALIASES[cleaned] ?? cleaned;
 }
 
 export function isNewChatPath(pathname: string = location.pathname): boolean {
@@ -823,12 +834,72 @@ export function detectPlanFromDom(): 'FREE' | 'PRO' | 'ULTRA' | null {
   return null;
 }
 
+const CANONICAL_MODEL_SLUG_EXACT_RE =
+  /^(?:gemini|gemma|learnlm|imagen|veo)-(?:[0-9][0-9a-z._-]*|(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|live|carbon|neon|argon|hydrogen|helium)[0-9a-z._-]*)$/i;
+
+const CANONICAL_MODEL_SLUG_INLINE_RE =
+  /\b((?:gemini|gemma|learnlm|imagen|veo)-(?:[0-9][0-9a-z._-]*|(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|live|carbon|neon|argon|hydrogen|helium)[0-9a-z._-]*))\b/i;
+
+function collectElementTextChunks(root: Element): string[] {
+  const chunks: string[] = [];
+  const walk = (node: Node): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const t = (node.textContent || '').trim();
+      if (t) chunks.push(t);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node as Element;
+    if (el.tagName === 'STYLE' || el.tagName === 'SCRIPT' || el.tagName === 'SVG') return;
+    if (isOwnUiNode(el)) return;
+    for (const child of el.childNodes) {
+      walk(child);
+    }
+  };
+  walk(root);
+  return chunks;
+}
+
+export function extractCanonicalSlugFromElement(el: Element | null): string | null {
+  if (!el || isOwnUiNode(el)) return null;
+  const chunks = collectElementTextChunks(el);
+  if (chunks.length === 0) return null;
+
+  // Pass 1: Prefer an exact standalone model ID subtitle (e.g. "gemini-4-neon", "gemini-helium").
+  // If multiple exact slugs appear, prefer a versioned slug (contains a digit) over an unversioned one.
+  let firstExactSlug: string | null = null;
+  for (const chunk of chunks) {
+    if (CANONICAL_MODEL_SLUG_EXACT_RE.test(chunk)) {
+      const normalized = normalizeModelId(chunk);
+      if (/\d/.test(normalized)) return normalized;
+      if (!firstExactSlug) firstExactSlug = normalized;
+    }
+  }
+  if (firstExactSlug) return firstExactSlug;
+
+  // Pass 2: Look for a hyphenated slug within space-separated chunks (avoids textContent concatenation bugs
+  // like "Gemini Neongemini-4-neonFaster..." breaking \b word boundaries).
+  const joined = chunks.join(' ');
+  const slugMatch = joined.match(CANONICAL_MODEL_SLUG_INLINE_RE);
+  if (slugMatch) {
+    return normalizeModelId(slugMatch[1]);
+  }
+  return null;
+}
+
+export function extractModelIdFromElement(el: Element | null): string | null {
+  if (!el || isOwnUiNode(el)) return null;
+  const slug = extractCanonicalSlugFromElement(el);
+  if (slug) return slug;
+  const chunks = collectElementTextChunks(el);
+  if (chunks.length === 0) return null;
+  return extractModelIdFromText(chunks.join(' '));
+}
+
 export function extractModelIdFromText(txt: string): string | null {
   if (!txt || typeof txt !== 'string') return null;
 
-  const slugMatch = txt.match(
-    /\b((?:gemini|gemma|learnlm|imagen|veo)-(?:[0-9][0-9a-z._-]*|(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|live|carbon|neon|argon|hydrogen|helium)[0-9a-z._-]*))\b/i
-  );
+  const slugMatch = txt.match(CANONICAL_MODEL_SLUG_INLINE_RE);
   if (slugMatch) {
     return normalizeModelId(slugMatch[1]);
   }
@@ -928,18 +999,15 @@ export function readModelForMeter(fallback = 'unknown'): string {
 
   for (const sel of MODEL_SELECTOR_CANDIDATES) {
     const node = document.querySelector(sel);
-    if (!node || isOwnUiNode(node) || !node.textContent) continue;
-    const txt = node.textContent;
+    if (!node || isOwnUiNode(node)) continue;
 
-    const slugMatch = txt.match(
-      /\b((?:gemini|gemma|learnlm|imagen|veo)-(?:[0-9][0-9a-z._-]*|(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|live|carbon|neon|argon|hydrogen|helium)[0-9a-z._-]*))\b/i
-    );
-    if (slugMatch) {
-      return normalizeModelId(slugMatch[1]);
+    const canonicalSlug = extractCanonicalSlugFromElement(node);
+    if (canonicalSlug && canonicalSlug !== 'unknown') {
+      return canonicalSlug;
     }
 
     if (!displayFallback) {
-      const parsed = extractModelIdFromText(txt);
+      const parsed = extractModelIdFromElement(node);
       if (parsed && parsed !== 'unknown') {
         displayFallback = parsed;
       }

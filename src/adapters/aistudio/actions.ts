@@ -6,6 +6,7 @@ import {
 } from './extraction';
 import {
   extractCleanResponse,
+  extractModelIdFromElement,
   extractModelIdFromText,
   findLeftSidebar,
   findLockoutAlertSignals,
@@ -495,10 +496,9 @@ function readOptionModelInfo(el: HTMLElement): AvailableModelOption | null {
     el.getAttribute('data-value') ||
     el.getAttribute('value') ||
     '';
-  const rawText = (el.textContent || '').replace(/\s+/g, ' ').trim();
   const id =
     (rawAttr ? extractModelIdFromText(rawAttr) || normalizeModelId(rawAttr) : null) ||
-    extractModelIdFromText(rawText);
+    extractModelIdFromElement(el);
   if (!id || id === 'unknown') return null;
 
   // Build a clean human-readable label (first line or concise prefix)

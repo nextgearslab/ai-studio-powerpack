@@ -1,3 +1,4 @@
+import { normalizeModelId } from '../../adapters/aistudio/selectors';
 import type { PlanCapConfig, PlanTier, UsageMeterSettings, UsageMeterState } from './types';
 
 export const DEFAULT_PLAN_CAPS: Record<PlanTier, PlanCapConfig> = {
@@ -145,13 +146,7 @@ export function normalizeMeterState(raw: unknown): UsageMeterState {
 }
 
 export function normalizeModel(modelId: string | null | undefined): string {
-  if (!modelId || typeof modelId !== 'string') return 'unknown';
-  const cleaned = modelId
-    .trim()
-    .toLowerCase()
-    .replace(/^models\//, '')
-    .replace(/^publishers\/google\/models\//, '');
-  return cleaned || 'unknown';
+  return normalizeModelId(modelId);
 }
 
 export function getModelRates(modelId: string): [number, number, number] {

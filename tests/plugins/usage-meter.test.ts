@@ -14,6 +14,7 @@ import {
 } from '../../src/core/types';
 import { plugin as usageMeterPlugin } from '../../src/plugins/usage-meter';
 import {
+  canonicalizeMeterStateAliases,
   computeAnalytics,
   recomputeLearnedCapsFromLockouts,
   resolveCapForModel,
@@ -2146,5 +2147,198 @@ describe('Usage Meter state safety, 0-token lockouts & corruption recovery', () 
     expect(backupKey).toBeDefined();
     expect(allStored[backupKey!]).toBe(corruptedPayload);
     expect(errSpy).toHaveBeenCalled();
+  });
+
+  it('attributes DOM lockout to canonical gemini-4-neon instead of spawning a duplicate gemini-neon card', async () => {
+    const storage = new StorageManager(createMemoryBackend());
+    const meterKey = STORAGE_KEYS.dataKey('usage-meter', 'state');
+    const now = Date.now();
+    const todayParts = getPacificParts(now, 'pacific');
+
+    const seed = createEmptyMeterState();
+    seed.settings.plan = 'PRO';
+    seed.turns.push({
+      id: 'neon-real-turn',
+      ts: now - 30_000,
+      pstDay: todayParts.dayStr,
+      isWeekend: todayParts.isWeekend,
+      model: 'gemini-4-neon',
+      chatId: 'session:/',
+      chatTitle: 'Neon Chat',
+      inTok: 3_600_000,
+      outTok: 290_000,
+      thinkTok: 0,
+      status: 'ok',
+      source: 'update_prompt',
+      note: '',
+    });
+    await storage.set(meterKey, seed);
+
+    // Mount realistic sidebar card: title "Gemini Neon" + subtitle "gemini-4-neon" (no whitespace separator)
+    const sel = document.createElement('ms-model-selector');
+    const titleEl = document.createElement('div');
+    titleEl.textContent = 'Gemini Neon';
+    const subEl = document.createElement('div');
+    subEl.textContent = 'gemini-4-neon';
+    const descEl = document.createElement('div');
+    descEl.textContent = 'Faster, more intelligent';
+    sel.append(titleEl, subEl, descEl);
+    document.body.appendChild(sel);
+    const runBtn = mountRunButton();
+
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager.register(usageMeterPlugin);
+    await manager.boot();
+    await flushMutationsAndTimers(100);
+
+    // Trigger generation attempt + daily lockout banner
+    runBtn.click();
+    mountLockoutBanner();
+    await flushMutationsAndTimers(450);
+
+    const persisted = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
+    expect(persisted.lockouts).toHaveLength(1);
+    expect(persisted.lockouts[0]).toMatchObject({
+      model: 'gemini-4-neon',
+      rawTok: 3_890_000,
+      turns: 1,
+    });
+    expect(persisted.lockouts.some((l) => l.model === 'gemini-neon')).toBe(false);
+
+    // Open dashboard: must show ONLY ONE card (gemini-4-neon, LOCKED TODAY, 3.89M) — no bogus gemini-neon card
+    const dialog = ui.mountedDialogs.get('usage-meter:dashboard');
+    patchDialogForJsdom(dialog);
+    const hudBody = ui.mountedPanels
+      .get('usage-meter:hud')
+      ?.querySelector('.asum-hud-body') as HTMLElement | null;
+    hudBody?.click();
+
+    const cards = Array.from(dialog?.querySelectorAll('.asum-meter-item') ?? []);
+    expect(cards).toHaveLength(1);
+    expect(cards[0].textContent).toContain('gemini-4-neon');
+    expect(cards[0].textContent).toContain('LOCKED TODAY');
+    expect(cards[0].textContent).toContain('3.89M');
+    expect(dialog?.textContent).not.toContain('gemini-neon');
+  });
+
+  it('safely and idempotently cleans up bogus 0-turn gemini-neon lockouts on load while preserving real gemini-4-neon turns & learned caps', async () => {
+    const storage = new StorageManager(createMemoryBackend());
+    const meterKey = STORAGE_KEYS.dataKey('usage-meter', 'state');
+    const now = Date.now();
+    const todayParts = getPacificParts(now, 'pacific');
+    const dayKey = todayParts.isWeekend ? 'wkend' : 'wkday';
+
+    const seed = createEmptyMeterState();
+    seed.settings.plan = 'PRO';
+    seed.turns.push(
+      {
+        id: 't-canon-1',
+        ts: now - 60_000,
+        pstDay: todayParts.dayStr,
+        isWeekend: todayParts.isWeekend,
+        model: 'gemini-4-neon',
+        chatId: 'chat-1',
+        chatTitle: 'Chat 1',
+        inTok: 3_600_000,
+        outTok: 290_000,
+        thinkTok: 0,
+        status: 'ok',
+        source: 'update_prompt',
+        note: '',
+      },
+      {
+        id: 't-alias-2',
+        ts: now - 30_000,
+        pstDay: todayParts.dayStr,
+        isWeekend: todayParts.isWeekend,
+        model: 'gemini-neon',
+        chatId: 'chat-1',
+        chatTitle: 'Chat 1',
+        inTok: 100_000,
+        outTok: 10_000,
+        thinkTok: 0,
+        status: 'ok',
+        source: 'dom_fallback',
+        note: '',
+      }
+    );
+    seed.lockouts.push(
+      {
+        id: 'lo-real-1',
+        ts: now - 86400_000 * 2,
+        pstDay: '2026-12-21',
+        dayOfWeek: 'Mon',
+        isWeekend: todayParts.isWeekend,
+        plan: 'PRO',
+        model: 'gemini-4-neon',
+        chats: 2,
+        turns: 60,
+        safetyBlocks: 0,
+        crashes: 0,
+        inTok: 3_900_000,
+        outTok: 350_000,
+        thinkTok: 0,
+        rawTok: 4_250_000,
+        w5Tok: 5_650_000,
+        attemptedInTok: 0,
+        triggerSource: 'rpc_daily_limit',
+        reasonText: '',
+        ignored: false,
+      },
+      {
+        id: 'lo-bogus-zero-alias',
+        ts: now - 5_000,
+        pstDay: todayParts.dayStr,
+        dayOfWeek: 'Wed',
+        isWeekend: todayParts.isWeekend,
+        plan: 'PRO',
+        model: 'gemini-neon',
+        chats: 0,
+        turns: 0,
+        safetyBlocks: 0,
+        crashes: 0,
+        inTok: 0,
+        outTok: 0,
+        thinkTok: 0,
+        rawTok: 0,
+        w5Tok: 0,
+        attemptedInTok: 0,
+        triggerSource: 'dom_lockout_modal',
+        reasonText: 'Daily limit',
+        ignored: false,
+      }
+    );
+    recomputeLearnedCapsFromLockouts(seed);
+    await storage.set(meterKey, seed);
+
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager.register(usageMeterPlugin);
+    await manager.boot();
+    await flushMutationsAndTimers(100);
+
+    const cleaned = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
+    // Bogus 0-turn gemini-neon lockout dropped; real gemini-4-neon lockout preserved
+    expect(cleaned.lockouts.map((l) => l.id)).toEqual(['lo-real-1']);
+    // Both real turns preserved and normalized to canonical gemini-4-neon
+    expect(cleaned.turns).toHaveLength(2);
+    expect(cleaned.turns.every((t) => t.model === 'gemini-4-neon')).toBe(true);
+    // Learned cap preserved cleanly at 4.25M
+    expect(cleaned.learnedCaps[`PRO::gemini-4-neon::${dayKey}`]).toMatchObject({
+      raw: 4_250_000,
+      samples: 1,
+    });
+
+    // Strictly idempotent on subsequent runs
+    expect(canonicalizeMeterStateAliases(cleaned)).toBe(false);
   });
 });

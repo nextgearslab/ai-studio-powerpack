@@ -8,6 +8,7 @@ import type {
   QuotaLimitKind,
 } from '../../core/types';
 import {
+  canonicalizeMeterStateAliases,
   computeAnalytics,
   newBucket,
   recomputeLearnedCapsFromLockouts,
@@ -220,6 +221,7 @@ class UsageMeterController {
     this.corruptedBackupSaved = false;
     this.invalidatedNoticeShown = false;
 
+    let needsAliasCleanupPersist = false;
     const loadTask = (async () => {
       this.pluginSettings = await ctx.storage.getSettings();
       const read = await ctx.storage.getDataWithStatus<unknown>(STATE_DATA_KEY);
@@ -247,6 +249,7 @@ class UsageMeterController {
         await this.backupCorruptedRaw(read.value, parsed.reason);
         return;
       }
+      needsAliasCleanupPersist = canonicalizeMeterStateAliases(parsed.state);
       this.appState = parsed.state;
       this.stateHydrated = true;
     })();
@@ -255,6 +258,12 @@ class UsageMeterController {
     await loadTask;
     if (this.initLoadPromise === loadTask) {
       this.initLoadPromise = null;
+    }
+
+    if (needsAliasCleanupPersist && this.stateHydrated) {
+      await this.mutateState((st) => {
+        canonicalizeMeterStateAliases(st);
+      });
     }
 
     this.locationChatIdAtLastRouteEvent = ctx.adapter.selectors.getCurrentChatId();

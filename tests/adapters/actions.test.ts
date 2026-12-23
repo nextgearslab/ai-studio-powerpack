@@ -12,6 +12,7 @@ import {
   extractResetCountdownText,
   findLockoutAlertSignals,
   inspectTurnError,
+  normalizeModelId,
   readModelForMeter,
 } from '../../src/adapters/aistudio/selectors';
 
@@ -155,5 +156,55 @@ describe('AI Studio Adapter Actions', () => {
 
     expect(await rerunLastTurn({ turnEl: turn })).toBe(true);
     expect(rerunSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('extracts canonical subtitle model ID from sidebar DOM and normalizes Gemini 4 aliases', () => {
+    document.body.textContent = '';
+
+    // Exact AI Studio right-sidebar card structure where adjacent elements concatenate in .textContent:
+    // "Gemini Neongemini-4-neonFaster, more intelligent with top-tier reasoning..."
+    const selector = document.createElement('ms-model-selector');
+    const cardBtn = document.createElement('button');
+    cardBtn.className = 'model-selector-card';
+    const title = document.createElement('div');
+    title.className = 'title';
+    title.textContent = 'Gemini Neon';
+    const subtitle = document.createElement('div');
+    subtitle.className = 'subtitle';
+    subtitle.textContent = 'gemini-4-neon';
+    const desc = document.createElement('div');
+    desc.className = 'description';
+    desc.textContent = 'Faster, more intelligent with top-tier reasoning';
+    cardBtn.append(title, subtitle, desc);
+    selector.appendChild(cardBtn);
+    document.body.appendChild(selector);
+
+    expect(cardBtn.textContent).toBe(
+      'Gemini Neongemini-4-neonFaster, more intelligent with top-tier reasoning'
+    );
+    expect(readModelForMeter('unknown')).toBe('gemini-4-neon');
+
+    // Also check Gemini Hydrogen & Gemini Helium cards
+    title.textContent = 'Gemini Hydrogen';
+    subtitle.textContent = 'gemini-4-hydrogen';
+    expect(readModelForMeter('unknown')).toBe('gemini-4-hydrogen');
+
+    title.textContent = 'Gemini Helium';
+    subtitle.textContent = 'gemini-helium';
+    expect(readModelForMeter('unknown')).toBe('gemini-helium');
+
+    // Canonical alias normalization
+    expect(normalizeModelId('Gemini Neon')).toBe('gemini-4-neon');
+    expect(normalizeModelId('gemini-neon')).toBe('gemini-4-neon');
+    expect(normalizeModelId('models/gemini-neon')).toBe('gemini-4-neon');
+    expect(normalizeModelId('Gemini 4 Neon')).toBe('gemini-4-neon');
+    expect(normalizeModelId('Gemini Hydrogen')).toBe('gemini-4-hydrogen');
+    expect(normalizeModelId('gemini-hydrogen')).toBe('gemini-4-hydrogen');
+    expect(normalizeModelId('Gemini Carbon')).toBe('gemini-4-carbon');
+    expect(normalizeModelId('gemini-carbon')).toBe('gemini-4-carbon');
+    expect(normalizeModelId('Gemini Argon')).toBe('gemini-4-argon');
+    expect(normalizeModelId('gemini-argon')).toBe('gemini-4-argon');
+    expect(normalizeModelId('Gemini Helium')).toBe('gemini-helium');
+    expect(normalizeModelId('gemini-3-neon')).toBe('gemini-3-neon');
   });
 });
