@@ -4,6 +4,8 @@ import {
   DEFAULT_HANDOFF_SETTINGS,
   DRAFT_GUARD_SETTLE_MS,
   PENDING_HANDOFF_KEY,
+  SAVE_SETTLE_MS,
+  SAVE_WAIT_TIMEOUT_MS,
   appendHandoffHistory,
   consumePendingHandoff,
   isPendingHandoffValid,
@@ -29,12 +31,15 @@ const PROGRESS_PANEL_ID = 'progress';
 const STYLE_ID = 'styles';
 const QUICK_ACTION_ID = 'continue-new-chat';
 
+const TOTAL_STEPS = 6;
+
 const STEP_LABELS: Record<number, string> = {
   1: 'Sending handoff prompt…',
   2: 'Waiting for AI Studio response…',
   3: 'Extracting & saving brief…',
-  4: 'Navigating to new chat…',
-  5: 'Injecting handoff into new chat…',
+  4: 'Waiting for chat to save…',
+  5: 'Navigating to new chat…',
+  6: 'Injecting handoff into new chat…',
 };
 
 const TEMPLATE_OPTIONS: Array<{ id: HandoffTemplateId; label: string }> = [
@@ -102,6 +107,7 @@ class HandoffWorkflowController {
   private editorFlashKind: 'saved' | 'reset' | '' = '';
   private noteEl: HTMLTextAreaElement | null = null;
   private autoSendEl: HTMLInputElement | null = null;
+  private autoSendHintEl: HTMLDivElement | null = null;
   private segButtons = new Map<HandoffTemplateId, HTMLButtonElement>();
   private selectedTemplate: HandoffTemplateId = 'universal';
 
@@ -113,12 +119,18 @@ class HandoffWorkflowController {
   private progressStepEl: HTMLDivElement | null = null;
   private progressElapsedEl: HTMLSpanElement | null = null;
   private progressCopyBtn: HTMLButtonElement | null = null;
+  private progressNavNowBtn: HTMLButtonElement | null = null;
   private progressCancelBtn: HTMLButtonElement | null = null;
   private progressBars: HTMLDivElement[] = [];
   private lastExtractedBrief = '';
 
   private rpcCaptureActive = false;
   private rpcCapturedRawText = '';
+  private saveWaitActive = false;
+  private sawSaveAfterGenerate = false;
+  private waitingForSave = false;
+  private saveWaitResolve: ((reason: 'saved' | 'skip' | 'timeout' | 'aborted') => void) | null =
+    null;
   private isConsumingPending = false;
 
   async init(ctx: PluginContext<HandoffWorkflowSettings>): Promise<void> {
@@ -137,6 +149,10 @@ class HandoffWorkflowController {
     this.selectedTemplate = this.settings.defaultTemplate;
     this.rpcCaptureActive = false;
     this.rpcCapturedRawText = '';
+    this.saveWaitActive = false;
+    this.sawSaveAfterGenerate = false;
+    this.waitingForSave = false;
+    this.saveWaitResolve = null;
     this.isConsumingPending = false;
     this.consumeAbort = ctx.timers.createAbortController();
 
@@ -150,14 +166,25 @@ class HandoffWorkflowController {
       },
     });
 
-    // Capture raw response payload whenever the network hook emits a completed generation
+    // Capture raw response payload and Drive autosave completion from network hooks
     ctx.bus.on('net:rpc-complete', (ev) => {
-      if (!this.rpcCaptureActive || ev.kind !== 'generate') return;
-      if (ev.resText && ev.resText.length > 0) {
-        const extracted = ctx.adapter.selectors.extractMarkdownFromRpcPayload(ev.resText);
-        if (extracted) {
-          this.rpcCapturedRawText = extracted;
+      if (ev.kind === 'generate') {
+        if (this.saveWaitActive && !this.waitingForSave) {
+          // Ignore any earlier UpdatePrompt triggered for the outgoing user message
+          this.sawSaveAfterGenerate = false;
         }
+        if (this.rpcCaptureActive && ev.resText && ev.resText.length > 0) {
+          const extracted = ctx.adapter.selectors.extractMarkdownFromRpcPayload(ev.resText);
+          if (extracted) {
+            this.rpcCapturedRawText = extracted;
+          }
+        }
+        return;
+      }
+
+      if (ev.kind === 'update_prompt' && this.saveWaitActive && ev.status >= 200 && ev.status < 400) {
+        this.sawSaveAfterGenerate = true;
+        this.saveWaitResolve?.('saved');
       }
     });
 
@@ -198,6 +225,12 @@ class HandoffWorkflowController {
       return;
     }
 
+    if (this.autoSendEl) {
+      const autoSend = Boolean(next.autoSend);
+      this.autoSendEl.checked = autoSend;
+      this.autoSendEl.setAttribute('aria-checked', String(autoSend));
+    }
+    this.syncAutoSendHint(Boolean(next.autoSend));
     if (this.customHintEl) {
       this.syncTemplateHint();
     }
@@ -236,15 +269,21 @@ class HandoffWorkflowController {
     this.editorResetBtn = null;
     this.noteEl = null;
     this.autoSendEl = null;
+    this.autoSendHintEl = null;
     this.segButtons.clear();
     this.progressTitleEl = null;
     this.progressStepEl = null;
     this.progressElapsedEl = null;
     this.progressCopyBtn = null;
+    this.progressNavNowBtn = null;
     this.progressCancelBtn = null;
     this.progressBars = [];
     this.rpcCaptureActive = false;
     this.rpcCapturedRawText = '';
+    this.saveWaitActive = false;
+    this.sawSaveAfterGenerate = false;
+    this.waitingForSave = false;
+    this.saveWaitResolve = null;
     this.isConsumingPending = false;
     this.ctx = null;
   }
@@ -264,9 +303,11 @@ class HandoffWorkflowController {
     this.setSelectedTemplate(this.settings.defaultTemplate);
     if (this.noteEl) this.noteEl.value = '';
     if (this.autoSendEl) {
-      this.autoSendEl.checked = Boolean(this.settings.autoSend);
-      this.autoSendEl.setAttribute('aria-checked', String(Boolean(this.settings.autoSend)));
+      const autoSend = Boolean(this.settings.autoSend);
+      this.autoSendEl.checked = autoSend;
+      this.autoSendEl.setAttribute('aria-checked', String(autoSend));
     }
+    this.syncAutoSendHint(Boolean(this.settings.autoSend));
     await this.renderHistoryList();
 
     if (!this.dialogEl.open) {
@@ -320,7 +361,15 @@ class HandoffWorkflowController {
             role: 'radio',
             className: 'aispp-handoff-seg-btn',
             'aria-checked': String(opt.id === this.selectedTemplate),
-            onClick: () => this.setSelectedTemplate(opt.id),
+            onClick: () => {
+              this.setSelectedTemplate(opt.id);
+              if (this.settings.defaultTemplate !== opt.id) {
+                this.settings = { ...this.settings, defaultTemplate: opt.id };
+                void ctx.storage.setSettings({ defaultTemplate: opt.id }).then((saved) => {
+                  if (this.ctx === ctx) this.settings = saved;
+                });
+              }
+            },
           },
           opt.label
         );
@@ -413,6 +462,7 @@ class HandoffWorkflowController {
     });
 
     const autoSendId = 'aispp-handoff-auto-send';
+    this.autoSendHintEl = h('div', { className: 'aispp-handoff-hint' });
     this.autoSendEl = h('input', {
       id: autoSendId,
       type: 'checkbox',
@@ -423,8 +473,14 @@ class HandoffWorkflowController {
       onChange: (e: Event) => {
         const checked = (e.target as HTMLInputElement).checked;
         this.autoSendEl?.setAttribute('aria-checked', String(checked));
+        this.syncAutoSendHint(checked);
+        this.settings = { ...this.settings, autoSend: checked };
+        void ctx.storage.setSettings({ autoSend: checked }).then((saved) => {
+          if (this.ctx === ctx) this.settings = saved;
+        });
       },
     });
+    this.syncAutoSendHint(Boolean(this.settings.autoSend));
 
     this.historyListEl = h('div', { className: 'aispp-handoff-history-list' });
 
@@ -457,11 +513,7 @@ class HandoffWorkflowController {
           'div',
           { className: 'aispp-handoff-toggle-copy' },
           h('label', { className: 'aispp-handoff-toggle-title', for: autoSendId }, 'Auto-send in new chat'),
-          h(
-            'div',
-            { className: 'aispp-handoff-hint' },
-            'Off by default (paste only so you can review before sending).'
-          )
+          this.autoSendHintEl
         ),
         this.autoSendEl
       ),
@@ -666,6 +718,13 @@ class HandoffWorkflowController {
     this.syncEditorState();
   }
 
+  private syncAutoSendHint(enabled: boolean): void {
+    if (!this.autoSendHintEl) return;
+    this.autoSendHintEl.textContent = enabled
+      ? 'On — will automatically submit in the new chat.'
+      : 'Off — paste only so you can review before sending.';
+  }
+
   private syncTemplateHint(): void {
     if (!this.customHintEl) return;
     const hasOverride = hasTemplateOverride(
@@ -676,7 +735,7 @@ class HandoffWorkflowController {
     if (this.selectedTemplate === 'universal') {
       this.customHintEl.textContent = hasOverride
         ? 'Full-Chat Memory Transfer (custom override saved).'
-        : 'Full-Chat Memory Transfer — 6-section brief inside a single fenced markdown block.';
+        : 'Full-Chat Memory Transfer — 6-section brief inside a 4-backtick fenced markdown block.';
     } else if (this.selectedTemplate === 'coding') {
       this.customHintEl.textContent = hasOverride
         ? 'Full-Chat Engineering Memory Transfer (custom override saved).'
@@ -803,7 +862,7 @@ class HandoffWorkflowController {
       this.progressStartMs = Date.now();
       this.progressTitleEl = h('span', {}, '↪ Handoff in progress');
       this.progressElapsedEl = h('span', { className: 'aispp-handoff-progress-elapsed' }, '0s');
-      this.progressBars = [1, 2, 3, 4, 5].map(() =>
+      this.progressBars = Array.from({ length: TOTAL_STEPS }, () =>
         h('div', { className: 'aispp-handoff-step-bar' })
       );
       this.progressStepEl = h('div', { className: 'aispp-handoff-progress-msg' });
@@ -822,6 +881,19 @@ class HandoffWorkflowController {
           },
         },
         'Copy Brief'
+      );
+
+      this.progressNavNowBtn = h(
+        'button',
+        {
+          type: 'button',
+          className: 'aispp-btn aispp-btn-sm',
+          hidden: true,
+          onClick: () => {
+            this.saveWaitResolve?.('skip');
+          },
+        },
+        'Navigate Now'
       );
 
       this.progressCancelBtn = h(
@@ -849,6 +921,7 @@ class HandoffWorkflowController {
           'div',
           { className: 'aispp-handoff-progress-actions' },
           this.progressCopyBtn,
+          this.progressNavNowBtn,
           this.progressCancelBtn
         )
       );
@@ -876,10 +949,13 @@ class HandoffWorkflowController {
       bar.classList.toggle('is-active', n === step);
     });
     if (this.progressStepEl) {
-      this.progressStepEl.textContent = `${step}/5 • ${message ?? STEP_LABELS[step] ?? ''}`;
+      this.progressStepEl.textContent = `${step}/${TOTAL_STEPS} • ${message ?? STEP_LABELS[step] ?? ''}`;
     }
     if (this.progressCopyBtn) {
       this.progressCopyBtn.hidden = !this.lastExtractedBrief;
+    }
+    if (this.progressNavNowBtn) {
+      this.progressNavNowBtn.hidden = !(step === 4 && this.waitingForSave);
     }
   }
 
@@ -891,6 +967,9 @@ class HandoffWorkflowController {
     }
     if (this.progressStepEl) {
       this.progressStepEl.textContent = message;
+    }
+    if (this.progressNavNowBtn) {
+      this.progressNavNowBtn.hidden = true;
     }
     if (this.progressCancelBtn) {
       this.progressCancelBtn.textContent = 'Dismiss';
@@ -905,6 +984,7 @@ class HandoffWorkflowController {
     this.progressStepEl = null;
     this.progressElapsedEl = null;
     this.progressCopyBtn = null;
+    this.progressNavNowBtn = null;
     this.progressCancelBtn = null;
     this.progressBars = [];
   }
@@ -921,9 +1001,78 @@ class HandoffWorkflowController {
     this.activeAbort?.abort();
     this.activeAbort = null;
     this.rpcCaptureActive = false;
+    this.saveWaitActive = false;
+    this.waitingForSave = false;
+    this.saveWaitResolve?.('aborted');
+    this.saveWaitResolve = null;
     this.hideProgressPanel();
     if (showToast && hadActive && this.ctx) {
       this.ctx.ui.toast('Handoff cancelled', { level: 'info', durationMs: 2400 });
+    }
+  }
+
+  private async waitForChatSave(
+    ctx: PluginContext<HandoffWorkflowSettings>,
+    signal: AbortSignal
+  ): Promise<boolean> {
+    if (signal.aborted) return false;
+    this.waitingForSave = true;
+    this.showProgressPanel(4);
+
+    let settledReason: 'saved' | 'skip' | 'timeout' | 'aborted';
+    try {
+      if (this.sawSaveAfterGenerate) {
+        settledReason = 'saved';
+      } else {
+        settledReason = await new Promise<'saved' | 'skip' | 'timeout' | 'aborted'>((resolve) => {
+          let finished = false;
+          const done = (reason: 'saved' | 'skip' | 'timeout' | 'aborted') => {
+            if (finished) return;
+            finished = true;
+            ctx.timers.clearTimeout(timeoutId);
+            signal.removeEventListener('abort', onAbort);
+            if (this.saveWaitResolve === done) {
+              this.saveWaitResolve = null;
+            }
+            resolve(reason);
+          };
+          const onAbort = () => done('aborted');
+          const timeoutId = ctx.timers.setTimeout(() => done('timeout'), SAVE_WAIT_TIMEOUT_MS);
+          this.saveWaitResolve = done;
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+
+      if (settledReason === 'aborted' || signal.aborted) return false;
+
+      if (settledReason === 'saved') {
+        const settleOk = await new Promise<boolean>((resolve) => {
+          let finished = false;
+          const done = (reason: 'saved' | 'skip' | 'timeout' | 'aborted') => {
+            if (finished) return;
+            finished = true;
+            ctx.timers.clearTimeout(timerId);
+            signal.removeEventListener('abort', onAbort);
+            if (this.saveWaitResolve === done) {
+              this.saveWaitResolve = null;
+            }
+            resolve(reason !== 'aborted' && !signal.aborted);
+          };
+          const onAbort = () => done('aborted');
+          const timerId = ctx.timers.setTimeout(() => done('timeout'), SAVE_SETTLE_MS);
+          this.saveWaitResolve = done;
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+        return settleOk;
+      }
+
+      return !signal.aborted;
+    } finally {
+      this.waitingForSave = false;
+      this.saveWaitResolve = null;
+      if (this.progressNavNowBtn) {
+        this.progressNavNowBtn.hidden = true;
+      }
     }
   }
 
@@ -958,6 +1107,9 @@ class HandoffWorkflowController {
       this.showProgressPanel(1);
       this.rpcCapturedRawText = '';
       this.rpcCaptureActive = true;
+      this.saveWaitActive = true;
+      this.sawSaveAfterGenerate = false;
+      this.waitingForSave = false;
 
       const wrote = await ctx.adapter.actions.setPromptText(promptText);
       if (signal.aborted) return;
@@ -1038,14 +1190,18 @@ class HandoffWorkflowController {
       await appendHandoffHistory(ctx.storage, historyEntry);
       if (signal.aborted) return;
 
+      // Step 4: Wait for AI Studio Drive autosave (UpdatePrompt) before navigating away
+      const saveOk = await this.waitForChatSave(ctx, signal);
+      if (!saveOk || signal.aborted) return;
+
       this.showProgressPanel(
-        4,
+        5,
         copied
           ? 'Brief copied & saved — opening new chat…'
           : 'Brief saved — opening new chat…'
       );
 
-      // Step 4: Persist pendingHandoff with 2-minute TTL, then navigate to new chat
+      // Step 5: Persist pendingHandoff with 2-minute TTL, then navigate to new chat
       const pending: PendingHandoff = {
         text: brief,
         autoSend: opts.autoSend,
@@ -1065,8 +1221,8 @@ class HandoffWorkflowController {
         return;
       }
 
-      // Step 5: If navigation stayed in SPA, inject directly (consume-once prevents races)
-      this.showProgressPanel(5);
+      // Step 6: If navigation stayed in SPA, inject directly (consume-once prevents races)
+      this.showProgressPanel(6);
       await this.tryConsumePendingHandoff();
     } catch (err) {
       if (!signal.aborted) {
@@ -1078,6 +1234,9 @@ class HandoffWorkflowController {
       }
     } finally {
       this.rpcCaptureActive = false;
+      this.saveWaitActive = false;
+      this.waitingForSave = false;
+      this.saveWaitResolve = null;
       if (this.activeAbort === ac) {
         this.activeAbort = null;
         if (!keepErrorPanelVisible) {
@@ -1179,7 +1338,7 @@ export const plugin: PowerpackPlugin<HandoffWorkflowSettings> = {
       type: 'boolean',
       key: 'autoSend',
       label: 'Auto-send in new chat',
-      description: 'Default state of Auto-send toggle (off = paste only).',
+      description: 'Automatically submit the pasted handoff brief in the new chat (off = paste only).',
     },
     {
       type: 'number',

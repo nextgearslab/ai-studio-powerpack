@@ -43,9 +43,23 @@ export const PENDING_HANDOFF_TTL_MS = 2 * 60 * 1000;
 export const MIN_HANDOFF_LENGTH = 80;
 /** Wait past draft-guard's initial restore (350ms) + re-verify (650ms) window. */
 export const DRAFT_GUARD_SETTLE_MS = 1050;
+/** Max time to wait for AI Studio's Drive autosave (UpdatePrompt) before navigating anyway. */
+export const SAVE_WAIT_TIMEOUT_MS = 5000;
+/** Brief settle window after UpdatePrompt completes so Drive state flushes cleanly. */
+export const SAVE_SETTLE_MS = 300;
 
-const TIMESTAMP_ONLY_RE = /^\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?(?:[\s·•\-–—|]*[\d.]*\s*(?:s|sec|secs|seconds|m|min|mins|minute|minutes)?)?$/i;
-const DURATION_OR_LABEL_ONLY_RE = /^(?:(?:thought for\s+)?\d+(?:\.\d+)?\s*(?:s|sec|secs|seconds)|(?:<>\s*)?(?:markdown|md|text|txt|copy|content_copy|download|model|thought|thoughts))$/i;
+const DURATION_UNIT_PART =
+  '\\d+(?:\\.\\d+)?\\s*(?:h|hr|hrs|hour|hours|m|min|mins|minute|minutes|s|sec|secs|seconds)';
+const COMPOUND_DURATION_PART = `${DURATION_UNIT_PART}(?:\\s+${DURATION_UNIT_PART})*`;
+
+const TIMESTAMP_ONLY_RE = new RegExp(
+  `^\\d{1,2}:\\d{2}(?::\\d{2})?\\s*(?:am|pm)?(?:[\\s·•\\-–—|]+${COMPOUND_DURATION_PART})?$`,
+  'i'
+);
+const DURATION_OR_LABEL_ONLY_RE = new RegExp(
+  `^(?:(?:thought for\\s+)?${COMPOUND_DURATION_PART}|(?:<>\\s*)?(?:markdown|md|text|txt|copy|content_copy|download|model|thought|thoughts))$`,
+  'i'
+);
 
 export type HandoffValidationResult =
   | { ok: true }

@@ -53,15 +53,21 @@ const OUTER_WRAPPER_LANGS = new Set([
   'plaintext',
 ]);
 
-const TIMESTAMP_DURATION_RE =
-  /^\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?(?:[\s·•\-–—|]+\d+(?:\.\d+)?\s*(?:s|sec|secs|seconds|m|min|mins|minute|minutes))?$/i;
+const DURATION_UNIT_PATTERN =
+  '\\d+(?:\\.\\d+)?\\s*(?:h|hr|hrs|hour|hours|m|min|mins|minute|minutes|s|sec|secs|seconds)';
+const COMPOUND_DURATION_PATTERN = `${DURATION_UNIT_PATTERN}(?:\\s+${DURATION_UNIT_PATTERN})*`;
+
+const TIMESTAMP_DURATION_RE = new RegExp(
+  `^\\d{1,2}:\\d{2}(?::\\d{2})?\\s*(?:am|pm)?(?:[\\s·•\\-–—|]+${COMPOUND_DURATION_PATTERN})?$`,
+  'i'
+);
 
 const CHROME_LINE_PATTERNS: RegExp[] = [
   /^(?:model|assistant|thought|thoughts|thinking)$/i,
   /^(?:<>\s*)?(?:markdown|md|text|txt|plain|code)$/i,
   /^(?:copy|content_copy|download|thumb_up|thumb_down|more_vert|more_horiz|expand_less|expand_more|check|edit|refresh|delete|close_fullscreen|open_in_full|code_blocks?)$/i,
-  /^(?:thought for\s+[\d.]+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes))$/i,
-  /^\d+(?:\.\d+)?\s*(?:s|sec|secs|seconds)$/i,
+  new RegExp(`^(?:thought for\\s+${COMPOUND_DURATION_PATTERN})$`, 'i'),
+  new RegExp(`^${COMPOUND_DURATION_PATTERN}$`, 'i'),
   TIMESTAMP_DURATION_RE,
 ];
 
@@ -247,30 +253,21 @@ export function unwrapSingleFencedBlock(raw: string): string {
     const len = fenceLineMatch[1].length;
     const trailing = fenceLineMatch[2].trim();
 
+    // A fence shorter than the opening fence (e.g. ``` inside ````) can never close it
+    if (len < openLen) continue;
+    // Inline backtick code spans (e.g. ```foo```) are not fence delimiters
+    if (fenceChar === '`' && trailing.includes('`')) continue;
+
     if (trailing.length > 0) {
-      // Nested opening fence (e.g. ```ts inside an outer ```markdown block)
+      // Nested opening fence of length >= openLen
       depth++;
       continue;
     }
 
-    if (depth > 1 && len < openLen) {
-      // Closes a nested shorter fence
-      depth--;
-      continue;
-    }
-
-    if (depth > 1 && len >= openLen) {
-      // Closes a nested same-length fence
-      depth--;
-      continue;
-    }
-
-    if (len >= openLen) {
-      depth--;
-      if (depth === 0) {
-        closeIdx = i;
-        break;
-      }
+    depth--;
+    if (depth === 0) {
+      closeIdx = i;
+      break;
     }
   }
 
@@ -315,9 +312,9 @@ function detectCodeBlockLang(container: Element): string {
   return '';
 }
 
-function formatCodeBlock(container: Element): string {
+function formatCodeBlock(container: Element, langHints?: Map<Element, string>): string {
   const body = readCodeElementText(container);
-  const lang = detectCodeBlockLang(container);
+  const lang = langHints?.get(container) || detectCodeBlockLang(container);
   const fenceLen = Math.max(3, longestFenceRun(body, '`') + 1);
   const fence = '`'.repeat(fenceLen);
   return `\n\n${fence}${lang}\n${body}\n${fence}\n\n`;
@@ -358,7 +355,12 @@ function serializeInline(node: Node): string {
   return inner;
 }
 
-function serializeList(listEl: Element, ordered: boolean, depth: number): string {
+function serializeList(
+  listEl: Element,
+  ordered: boolean,
+  depth: number,
+  langHints?: Map<Element, string>
+): string {
   const indent = '  '.repeat(depth);
   let out = '';
   let idx = 1;
@@ -374,15 +376,15 @@ function serializeList(listEl: Element, ordered: boolean, depth: number): string
       if (liChild.nodeType === Node.ELEMENT_NODE) {
         const tag = (liChild as Element).tagName;
         if (tag === 'UL') {
-          nestedLists.push(serializeList(liChild as Element, false, depth + 1));
+          nestedLists.push(serializeList(liChild as Element, false, depth + 1, langHints));
           continue;
         }
         if (tag === 'OL') {
-          nestedLists.push(serializeList(liChild as Element, true, depth + 1));
+          nestedLists.push(serializeList(liChild as Element, true, depth + 1, langHints));
           continue;
         }
         if (tag === 'MS-CODE-BLOCK' || tag === 'PRE') {
-          nestedLists.push(formatCodeBlock(liChild as Element));
+          nestedLists.push(formatCodeBlock(liChild as Element, langHints));
           continue;
         }
       }
@@ -415,7 +417,7 @@ function serializeTable(tableEl: Element): string {
   return `\n\n${lines.join('\n')}\n\n`;
 }
 
-function serializeBlock(node: Node): string {
+function serializeBlock(node: Node, langHints?: Map<Element, string>): string {
   if (node.nodeType === Node.TEXT_NODE) {
     return (node.textContent || '').replace(/\r\n/g, '\n');
   }
@@ -426,22 +428,27 @@ function serializeBlock(node: Node): string {
 
   if (tag === 'MS-CODE-BLOCK') {
     const pre = el.querySelector('pre');
-    if (pre) return formatCodeBlock(el);
-    return Array.from(el.childNodes).map(serializeBlock).join('');
+    if (pre) return formatCodeBlock(el, langHints);
+    return Array.from(el.childNodes)
+      .map((child) => serializeBlock(child, langHints))
+      .join('');
   }
   if (tag === 'PRE') {
-    return formatCodeBlock(el);
+    return formatCodeBlock(el, langHints);
   }
   if (/^H[1-6]$/.test(tag)) {
     const level = Number(tag[1]);
     const text = serializeInline(el).trim();
     return text ? `\n\n${'#'.repeat(level)} ${text}\n\n` : '';
   }
-  if (tag === 'UL') return serializeList(el, false, 0);
-  if (tag === 'OL') return serializeList(el, true, 0);
+  if (tag === 'UL') return serializeList(el, false, 0, langHints);
+  if (tag === 'OL') return serializeList(el, true, 0, langHints);
   if (tag === 'TABLE') return serializeTable(el);
   if (tag === 'BLOCKQUOTE') {
-    const inner = Array.from(el.childNodes).map(serializeBlock).join('').trim();
+    const inner = Array.from(el.childNodes)
+      .map((child) => serializeBlock(child, langHints))
+      .join('')
+      .trim();
     if (!inner) return '';
     return `\n\n${inner
       .split('\n')
@@ -463,7 +470,9 @@ function serializeBlock(node: Node): string {
     /^(DIV|P|PRE|MS-CODE-BLOCK|UL|OL|TABLE|BLOCKQUOTE|H[1-6]|SECTION|ARTICLE|HR)$/.test(c.tagName)
   );
   if (hasBlockChild) {
-    return `${Array.from(el.childNodes).map(serializeBlock).join('')}\n`;
+    return `${Array.from(el.childNodes)
+      .map((child) => serializeBlock(child, langHints))
+      .join('')}\n`;
   }
   const text = serializeInline(el).trim();
   return text ? `${text}\n` : '';
@@ -615,37 +624,33 @@ export function extractResponseMarkdown(turnEl: Element | null): string {
   // while preserving collapsible code-block cards (mat-expansion-panel wrapping pre/code).
   stripResponseJunk(clone);
 
-  // Fast path: single prominent fenced code block (e.g. AI Studio's `<> Markdown` card)
+  // Fast path: single prominent fenced code block with NO non-chrome content outside it
   const codeBlocks = collectOutermostCodeBlocks(clone);
   if (codeBlocks.length === 1) {
     const blockEl = codeBlocks[0];
     const blockText = readCodeElementText(blockEl).trim();
-    const blockLang = preHints.get(blockEl) || detectCodeBlockLang(blockEl);
     if (blockText.length > 0) {
       const outsideClone = clone.cloneNode(true) as Element;
       const outsideBlocks = collectOutermostCodeBlocks(outsideClone);
       for (const ob of outsideBlocks) ob.remove();
       const outsideRaw = Array.from(outsideClone.childNodes)
-        .map(serializeBlock)
+        .map((child) => serializeBlock(child))
         .join('')
         .replace(/\r\n/g, '\n')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
       const outsideClean = stripLeadingTrailingChromeLines(outsideRaw);
-      const isWrapperLang = OUTER_WRAPPER_LANGS.has(blockLang);
-      const outsideIsNegligible =
-        outsideClean.length === 0 ||
-        isTimestampOrChromeOnly(outsideClean) ||
-        outsideClean.length < Math.min(120, Math.round(blockText.length * 0.25));
 
-      if (isWrapperLang || outsideIsNegligible) {
+      if (outsideClean.length === 0 || isTimestampOrChromeOnly(outsideClean)) {
         return unwrapSingleFencedBlock(blockText);
       }
     }
   }
 
-  // Fallback: serialize full cleaned response body
-  const serialized = Array.from(clone.childNodes).map(serializeBlock).join('');
+  // Fallback: serialize full cleaned response body in order (preserves sibling prose/blocks)
+  const serialized = Array.from(clone.childNodes)
+    .map((child) => serializeBlock(child, preHints))
+    .join('');
   const collapsed = serialized.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   const scrubbed = stripLeadingTrailingChromeLines(collapsed);
   if (!scrubbed || isTimestampOrChromeOnly(scrubbed)) return '';

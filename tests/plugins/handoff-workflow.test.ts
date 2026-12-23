@@ -17,6 +17,8 @@ import {
   MIN_HANDOFF_LENGTH,
   PENDING_HANDOFF_KEY,
   PENDING_HANDOFF_TTL_MS,
+  SAVE_SETTLE_MS,
+  SAVE_WAIT_TIMEOUT_MS,
   appendHandoffHistory,
   consumePendingHandoff,
   isPendingHandoffValid,
@@ -86,7 +88,9 @@ describe('handoff-workflow prompt builder', () => {
     const prompt = buildHandoffPrompt({ templateId: 'universal' });
     expect(prompt).toBe(UNIVERSAL_HANDOFF_TEMPLATE);
     expect(prompt).toContain('Full-Chat Memory Transfer');
-    expect(prompt).toContain('single fenced `markdown` code block');
+    expect(prompt).toContain('FOUR backticks');
+    expect(prompt).toContain('````markdown ... ````');
+    expect(prompt).toContain('MUST use 3 backticks');
     expect(prompt).toContain('Fight recency bias');
     expect(prompt).toContain('early, middle, and late turns');
     expect(prompt).toContain('confirmed facts from unverified items');
@@ -105,6 +109,9 @@ describe('handoff-workflow prompt builder', () => {
     const prompt = buildHandoffPrompt({ templateId: 'coding' });
     expect(prompt).toBe(CODING_HANDOFF_TEMPLATE);
     expect(prompt).toContain('Full-Chat Memory Transfer');
+    expect(prompt).toContain('FOUR backticks');
+    expect(prompt).toContain('````markdown ... ````');
+    expect(prompt).toContain('MUST use 3 backticks');
     expect(prompt).toContain('Fight recency bias');
     expect(prompt).toContain('repo file paths');
     expect(prompt).toContain('commits/branches');
@@ -365,6 +372,139 @@ describe('handoff-workflow inline prompt editor modal', () => {
       await manager.disposeAll();
     }
   });
+
+  it('persists autoSend toggle with dynamic subtitle and last-selected template tab across reloads', async () => {
+    const backend = createMemoryBackend();
+    const createHarness = () => {
+      const storage = new StorageManager(backend);
+      const bus = new EventBus();
+      const mountedDialogs = new Map<string, HTMLDialogElement>();
+      const registeredQuickActions: Array<{
+        id: string;
+        label: string;
+        onClick: () => void | Promise<void>;
+      }> = [];
+
+      const ui: ShadowUiHost = {
+        toast: vi.fn(),
+        mountFloatingPanel: vi.fn(),
+        unmountFloatingPanel: vi.fn(),
+        registerToolbarButton: vi.fn(),
+        unregisterToolbarButton: vi.fn(),
+        registerQuickAction: vi.fn((def) => registeredQuickActions.push(def)),
+        unregisterQuickAction: vi.fn(),
+        mountDialog: vi.fn((id, el) => {
+          Object.assign(el, {
+            showModal: () => el.setAttribute('open', ''),
+            close: () => el.removeAttribute('open'),
+          });
+          mountedDialogs.set(id, el);
+        }),
+        unmountDialog: vi.fn((id) => mountedDialogs.delete(id)),
+        addStyleSheet: vi.fn(),
+        removeStyleSheet: vi.fn(),
+        openSettingsDrawer: vi.fn(),
+        closeSettingsDrawer: vi.fn(),
+        resetLauncherPosition: vi.fn(async () => {}),
+        isOwnNode: () => false,
+      };
+
+      const manager = new PluginManager({
+        bus,
+        bridge: { setFlag: vi.fn(), setFlags: vi.fn(), requestStats: vi.fn() },
+        storage,
+        ui,
+        adapter: {
+          selectors: {
+            getCurrentChatTitle: () => 'Persist Test Chat',
+            isNewChatPath: () => false,
+            extractMarkdownFromRpcPayload: () => '',
+            hasCodeBlockCopyButton: () => false,
+          } as never,
+          actions: {
+            setPromptText: vi.fn(async () => true),
+            submitPrompt: vi.fn(async () => false),
+            waitForStreamComplete: vi.fn(),
+            getLastResponseMarkdown: vi.fn(() => ''),
+            getModelTurns: vi.fn(() => []),
+            navigateToNewChat: vi.fn(async () => false),
+          } as never,
+        },
+      });
+      manager.register(handoffPlugin);
+      return { storage, manager, mountedDialogs, registeredQuickActions };
+    };
+
+    // Session 1: toggle autoSend ON and switch template tab to Coding / Repo
+    const s1 = createHarness();
+    await s1.manager.boot();
+    try {
+      await s1.registeredQuickActions.find((a) => a.label === 'Continue in New Chat')!.onClick();
+      await new Promise((r) => setTimeout(r, 0));
+      const dialog = Array.from(s1.mountedDialogs.values())[0];
+      const toggle = dialog.querySelector('input.aispp-switch') as HTMLInputElement;
+      const toggleHint = dialog.querySelector(
+        '.aispp-handoff-toggle-copy .aispp-handoff-hint'
+      ) as HTMLDivElement;
+      const codingTab = Array.from(dialog.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Coding / Repo'
+      ) as HTMLButtonElement;
+
+      expect(toggle.checked).toBe(false);
+      expect(toggleHint.textContent).toBe('Off — paste only so you can review before sending.');
+
+      toggle.checked = true;
+      toggle.dispatchEvent(new Event('change'));
+      expect(toggleHint.textContent).toBe('On — will automatically submit in the new chat.');
+
+      codingTab.click();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const scoped = s1.storage.createScoped<HandoffWorkflowSettings>(
+        'handoff-workflow',
+        DEFAULT_HANDOFF_SETTINGS
+      );
+      const saved = await scoped.getSettings();
+      expect(saved.autoSend).toBe(true);
+      expect(saved.defaultTemplate).toBe('coding');
+    } finally {
+      await s1.manager.disposeAll();
+    }
+
+    // Session 2: fresh boot reloads persisted autoSend + defaultTemplate into the modal
+    const s2 = createHarness();
+    await s2.manager.boot();
+    try {
+      await s2.registeredQuickActions.find((a) => a.label === 'Continue in New Chat')!.onClick();
+      await new Promise((r) => setTimeout(r, 0));
+      const dialog = Array.from(s2.mountedDialogs.values())[0];
+      const toggle = dialog.querySelector('input.aispp-switch') as HTMLInputElement;
+      const toggleHint = dialog.querySelector(
+        '.aispp-handoff-toggle-copy .aispp-handoff-hint'
+      ) as HTMLDivElement;
+      const codingTab = Array.from(dialog.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Coding / Repo'
+      ) as HTMLButtonElement;
+
+      expect(toggle.checked).toBe(true);
+      expect(toggleHint.textContent).toBe('On — will automatically submit in the new chat.');
+      expect(codingTab.getAttribute('aria-checked')).toBe('true');
+
+      // Toggle back OFF and verify persistence
+      toggle.checked = false;
+      toggle.dispatchEvent(new Event('change'));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(toggleHint.textContent).toBe('Off — paste only so you can review before sending.');
+
+      const scoped = s2.storage.createScoped<HandoffWorkflowSettings>(
+        'handoff-workflow',
+        DEFAULT_HANDOFF_SETTINGS
+      );
+      expect((await scoped.getSettings()).autoSend).toBe(false);
+    } finally {
+      await s2.manager.disposeAll();
+    }
+  });
 });
 
 describe('handoff-workflow clean response extraction', () => {
@@ -474,6 +614,129 @@ describe('handoff-workflow clean response extraction', () => {
 
     const codeOnly = '```typescript\nconst a = 1;\n```';
     expect(unwrapSingleFencedBlock(codeOnly)).toBe(codeOnly);
+  });
+
+  it('unwraps 4-backtick outer fence containing nested 3-backtick bash code blocks without losing content', () => {
+    const innerContent = [
+      '## 1. Overall Scope & Topics Covered',
+      'Full chat memory transfer brief.',
+      '',
+      '## 6. Verbatim Reference Details',
+      '```bash',
+      'npm run typecheck && npm run test && npm run build',
+      '```',
+      '',
+      'More details after nested block:',
+      '```',
+      'plain nested block',
+      '```',
+      '',
+      HANDOFF_CLOSING_LINE,
+    ].join('\n');
+
+    const fourTickWrapped = `\`\`\`\`markdown\n${innerContent}\n\`\`\`\``;
+    expect(unwrapSingleFencedBlock(fourTickWrapped)).toBe(innerContent);
+  });
+
+  it('preserves full raw markdown when a broken 3-backtick fence closes early and text spills below', () => {
+    const brokenEarlyClose = [
+      '```markdown',
+      '## 1. Overall Scope',
+      'Initial section.',
+      '```',
+      '## 5. Where We Left Off Right Now',
+      'This spilled prose MUST NOT be truncated!',
+      '```bash',
+      'git status',
+      '```',
+      HANDOFF_CLOSING_LINE,
+    ].join('\n');
+
+    expect(unwrapSingleFencedBlock(brokenEarlyClose)).toBe(brokenEarlyClose);
+
+    const restPayload = JSON.stringify({
+      candidates: [
+        {
+          content: {
+            parts: [
+              { text: 'hidden thought', thought: true },
+              { text: brokenEarlyClose },
+            ],
+          },
+        },
+      ],
+    });
+    expect(extractMarkdownFromRpcPayload(restPayload)).toBe(brokenEarlyClose);
+
+    const brokenWithNested = [
+      '```markdown',
+      '## 1. Scope',
+      '```bash',
+      'npm run test',
+      '```',
+      '```',
+      '## 6. Spilled Reference Details',
+      'Still intact below early closing fence.',
+    ].join('\n');
+    expect(unwrapSingleFencedBlock(brokenWithNested)).toBe(brokenWithNested);
+  });
+
+  it('extracts full DOM turn when ms-code-block is followed by sibling prose and extra code blocks', () => {
+    const turn = document.createElement('ms-chat-turn');
+    turn.setAttribute('data-turn-role', 'Model');
+
+    const thought = document.createElement('ms-thought-chunk');
+    thought.textContent = 'Thought reasoning to exclude';
+
+    const firstBlock = document.createElement('ms-code-block');
+    const firstHeader = document.createElement('div');
+    firstHeader.className = 'code-block-header';
+    const firstLang = document.createElement('span');
+    firstLang.textContent = 'Markdown';
+    const copyBtn = document.createElement('button');
+    copyBtn.textContent = 'content_copy';
+    firstHeader.append(firstLang, copyBtn);
+    const firstPre = document.createElement('pre');
+    const firstCode = document.createElement('code');
+    firstCode.textContent = '## 1. Overall Scope\nFirst part inside broken card.';
+    firstPre.appendChild(firstCode);
+    firstBlock.append(firstHeader, firstPre);
+
+    const spilledPara = document.createElement('p');
+    spilledPara.textContent = '## 5. Where We Left Off\nSpilled prose below the first code block.';
+
+    const secondBlock = document.createElement('ms-code-block');
+    const secondPre = document.createElement('pre');
+    const secondCode = document.createElement('code');
+    secondCode.className = 'language-bash';
+    secondCode.textContent = 'npm run typecheck';
+    secondPre.appendChild(secondCode);
+    secondBlock.appendChild(secondPre);
+
+    const footer = document.createElement('div');
+    footer.className = 'model-turn-footer';
+    footer.textContent = '9:54 AM · 1m 12s';
+
+    turn.append(thought, firstBlock, spilledPara, secondBlock, footer);
+
+    const extracted = extractResponseMarkdown(turn);
+    expect(extracted).toContain('## 1. Overall Scope');
+    expect(extracted).toContain('First part inside broken card.');
+    expect(extracted).toContain('Spilled prose below the first code block.');
+    expect(extracted).toContain('```bash\nnpm run typecheck\n```');
+    expect(extracted).not.toContain('Thought reasoning to exclude');
+    expect(extracted).not.toContain('content_copy');
+    expect(extracted).not.toContain('9:54 AM');
+    expect(extracted).not.toContain('1m 12s');
+  });
+
+  it('ignores compound duration timestamp footers like 9:54 AM · 1m 12s', () => {
+    const turn = document.createElement('ms-chat-turn');
+    turn.setAttribute('data-turn-role', 'Model');
+    const footer = document.createElement('div');
+    footer.textContent = '9:54 AM · 1m 12s';
+    turn.appendChild(footer);
+    expect(extractResponseMarkdown(turn)).toBe('');
   });
 
   it('extracts raw markdown from REST and protobuf-array RPC payloads while skipping thoughts', () => {
@@ -606,6 +869,7 @@ describe('handoff-workflow sanity guard', () => {
     expect(validateHandoffBrief('')).toEqual({ ok: false, reason: 'empty' });
     expect(validateHandoffBrief('4:19 PM-42.2s')).toEqual({ ok: false, reason: 'timestamp' });
     expect(validateHandoffBrief('4:19 PM · 42.2s')).toEqual({ ok: false, reason: 'timestamp' });
+    expect(validateHandoffBrief('9:54 AM · 1m 12s')).toEqual({ ok: false, reason: 'timestamp' });
     expect(validateHandoffBrief('Markdown')).toEqual({ ok: false, reason: 'timestamp' });
     expect(validateHandoffBrief('Too short to be a handoff brief.')).toEqual({
       ok: false,
@@ -732,6 +996,214 @@ describe('handoff-workflow sanity guard', () => {
     expect(mountedPanels.has('handoff-workflow:progress')).toBe(false);
 
     await manager.disposeAll();
+  });
+});
+
+describe('handoff-workflow wait-for-save step', () => {
+  function createSaveHarness(briefText: string) {
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const mountedPanels = new Map<string, HTMLElement>();
+    const mountedDialogs = new Map<string, HTMLDialogElement>();
+    const registeredQuickActions: Array<{
+      id: string;
+      label: string;
+      onClick: () => void | Promise<void>;
+    }> = [];
+    const navigateSpy = vi.fn(async () => true);
+
+    const ui: ShadowUiHost = {
+      toast: vi.fn(),
+      mountFloatingPanel: vi.fn((id, el) => {
+        mountedPanels.set(id, el);
+      }),
+      unmountFloatingPanel: vi.fn((id) => {
+        mountedPanels.delete(id);
+      }),
+      registerToolbarButton: vi.fn(),
+      unregisterToolbarButton: vi.fn(),
+      registerQuickAction: vi.fn((def) => {
+        registeredQuickActions.push(def);
+      }),
+      unregisterQuickAction: vi.fn(),
+      mountDialog: vi.fn((id, el) => {
+        Object.assign(el, {
+          showModal: () => el.setAttribute('open', ''),
+          close: () => el.removeAttribute('open'),
+        });
+        mountedDialogs.set(id, el);
+      }),
+      unmountDialog: vi.fn((id) => {
+        mountedDialogs.delete(id);
+      }),
+      addStyleSheet: vi.fn(),
+      removeStyleSheet: vi.fn(),
+      openSettingsDrawer: vi.fn(),
+      closeSettingsDrawer: vi.fn(),
+      resetLauncherPosition: vi.fn(async () => {}),
+      isOwnNode: () => false,
+    };
+
+    const manager = new PluginManager({
+      bus,
+      bridge: { setFlag: vi.fn(), setFlags: vi.fn(), requestStats: vi.fn() },
+      storage,
+      ui,
+      adapter: {
+        selectors: {
+          getCurrentChatTitle: () => 'Save Wait Chat',
+          isNewChatPath: () => false,
+          extractMarkdownFromRpcPayload: () => briefText,
+          hasCodeBlockCopyButton: () => true,
+        } as never,
+        actions: {
+          setPromptText: vi.fn(async () => true),
+          submitPrompt: vi.fn(async () => true),
+          waitForStreamComplete: vi.fn(async () => {
+            bus.emit('net:rpc-complete', {
+              kind: 'generate',
+              url: 'https://clients6.google.com/v1/GenerateContent',
+              reqBodyText: '',
+              status: 200,
+              resText: 'mock',
+              preDomTokens: null,
+              preModel: null,
+              chatId: 'chat-1',
+              chatTitle: 'Save Wait Chat',
+              transport: 'fetch',
+            });
+            return { completed: true, turnEl: null, text: '' };
+          }),
+          getLastResponseMarkdown: vi.fn(() => briefText),
+          getModelTurns: vi.fn(() => []),
+          navigateToNewChat: navigateSpy,
+        } as never,
+      },
+    });
+
+    manager.register(handoffPlugin);
+
+    const startHandoff = async () => {
+      await registeredQuickActions.find((a) => a.label === 'Continue in New Chat')!.onClick();
+      await vi.advanceTimersByTimeAsync(0);
+      const dialog = Array.from(mountedDialogs.values())[0];
+      const submitBtn = Array.from(dialog.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Continue in New Chat'
+      );
+      submitBtn!.click();
+      await vi.advanceTimersByTimeAsync(10);
+    };
+
+    return { storage, bus, manager, mountedPanels, navigateSpy, startHandoff };
+  }
+
+  it('waits for UpdatePrompt save event, settles briefly, then navigates', async () => {
+    vi.useFakeTimers();
+    const brief = 'B'.repeat(MIN_HANDOFF_LENGTH + 40);
+    const h = createSaveHarness(brief);
+    await h.manager.boot();
+
+    try {
+      await h.startHandoff();
+
+      const panel = h.mountedPanels.get('handoff-workflow:progress');
+      expect(panel).toBeDefined();
+      expect(panel!.textContent).toContain('Waiting for chat to save…');
+      const navNowBtn = Array.from(panel!.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Navigate Now'
+      ) as HTMLButtonElement;
+      expect(navNowBtn.hidden).toBe(false);
+      expect(h.navigateSpy).not.toHaveBeenCalled();
+
+      // Fire Drive autosave completion event
+      h.bus.emit('net:rpc-complete', {
+        kind: 'update_prompt',
+        url: 'https://clients6.google.com/v1/UpdatePrompt',
+        reqBodyText: '',
+        status: 200,
+        resText: '{}',
+        preDomTokens: null,
+        preModel: null,
+        chatId: 'chat-1',
+        chatTitle: 'Save Wait Chat',
+        transport: 'fetch',
+      });
+
+      // Should wait the brief settle window before navigating
+      await vi.advanceTimersByTimeAsync(SAVE_SETTLE_MS - 50);
+      expect(h.navigateSpy).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(100);
+      expect(h.navigateSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await h.manager.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+
+  it('falls back to navigating after timeout if UpdatePrompt never fires', async () => {
+    vi.useFakeTimers();
+    const brief = 'C'.repeat(MIN_HANDOFF_LENGTH + 40);
+    const h = createSaveHarness(brief);
+    await h.manager.boot();
+
+    try {
+      await h.startHandoff();
+      expect(h.navigateSpy).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(SAVE_WAIT_TIMEOUT_MS - 100);
+      expect(h.navigateSpy).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(150);
+      expect(h.navigateSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await h.manager.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+
+  it('skips waiting when clicking Navigate Now and aborts cleanly on Cancel', async () => {
+    vi.useFakeTimers();
+    const brief = 'D'.repeat(MIN_HANDOFF_LENGTH + 40);
+
+    // Sub-case 1: Navigate Now skips wait immediately
+    const h1 = createSaveHarness(brief);
+    await h1.manager.boot();
+    try {
+      await h1.startHandoff();
+      const panel = h1.mountedPanels.get('handoff-workflow:progress')!;
+      const navNowBtn = Array.from(panel.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Navigate Now'
+      ) as HTMLButtonElement;
+      navNowBtn.click();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(h1.navigateSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await h1.manager.disposeAll();
+    }
+
+    // Sub-case 2: Cancel aborts save wait without navigating or persisting pendingHandoff
+    const h2 = createSaveHarness(brief);
+    await h2.manager.boot();
+    try {
+      await h2.startHandoff();
+      const panel = h2.mountedPanels.get('handoff-workflow:progress')!;
+      const cancelBtn = Array.from(panel.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Cancel'
+      ) as HTMLButtonElement;
+      cancelBtn.click();
+      await vi.advanceTimersByTimeAsync(SAVE_WAIT_TIMEOUT_MS + 500);
+      expect(h2.navigateSpy).not.toHaveBeenCalled();
+
+      const scoped = h2.storage.createScoped<HandoffWorkflowSettings>(
+        'handoff-workflow',
+        DEFAULT_HANDOFF_SETTINGS
+      );
+      expect(await scoped.getData(PENDING_HANDOFF_KEY, null)).toBeNull();
+    } finally {
+      await h2.manager.disposeAll();
+      vi.useRealTimers();
+    }
   });
 });
 

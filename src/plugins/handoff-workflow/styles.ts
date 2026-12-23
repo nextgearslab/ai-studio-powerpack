@@ -351,13 +351,13 @@ dialog.aispp-handoff-dialog[open] {
   padding: 4px 2px;
 }
 
-/* Live 5-step Floating Progress Panel */
+/* Live 6-step Floating Progress Panel */
 .aispp-handoff-progress {
   position: fixed;
   bottom: 66px;
   right: 336px;
   z-index: 2147483632;
-  width: min(320px, 90vw);
+  width: min(340px, 92vw);
   padding: 12px 13px;
   border-radius: 12px;
   background: rgba(24, 25, 28, 0.96);
@@ -415,6 +415,7 @@ dialog.aispp-handoff-dialog[open] {
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 6px;
 }
 `;

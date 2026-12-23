@@ -12,7 +12,8 @@ export const HANDOFF_CLOSING_LINE =
 export const UNIVERSAL_HANDOFF_TEMPLATE = `Create a Full-Chat Memory Transfer brief so a brand-new chat can embody this ENTIRE conversation from start to finish with zero context loss — NOT a narrow last-task ticket handoff.
 
 Output requirements:
-- Output ONLY a single fenced \`markdown\` code block — no preamble, no commentary before or after.
+- Output ONLY a single fenced markdown code block wrapped in FOUR backticks (\`\`\`\`markdown ... \`\`\`\`) — no preamble, no commentary before or after.
+- Any nested code blocks inside the brief (especially in Section 6) MUST use 3 backticks (\`\`\`) so they never prematurely close the outer 4-backtick fence.
 - Fight recency bias: cover early, middle, and late turns with high fidelity — do NOT over-compress earlier topics or tunnel-vision on only the last message.
 - Preserve exact names, paths, versions, numbers, decisions, parked/future ideas, and constraints. No fluff or filler.
 - Clearly distinguish confirmed facts from unverified items, assumptions, and open questions — never fabricate or guess.
@@ -42,7 +43,8 @@ ${HANDOFF_CLOSING_LINE}`;
 export const CODING_HANDOFF_TEMPLATE = `Create a Full-Chat Memory Transfer brief for this engineering conversation so a brand-new chat can embody the ENTIRE session from start to finish with zero context loss — NOT a narrow last-task ticket handoff.
 
 Output requirements:
-- Output ONLY a single fenced \`markdown\` code block — no preamble, no commentary before or after.
+- Output ONLY a single fenced markdown code block wrapped in FOUR backticks (\`\`\`\`markdown ... \`\`\`\`) — no preamble, no commentary before or after.
+- Any nested code blocks inside the brief (especially in Section 6) MUST use 3 backticks (\`\`\`) so they never prematurely close the outer 4-backtick fence.
 - Fight recency bias: cover early, middle, and late turns with high fidelity — do NOT over-compress earlier architecture/design decisions or tunnel-vision on only the last edit.
 - Preserve exact repo file paths, symbol names, CLI commands, commits/branches, versions, error messages, test counts, decisions, parked/future ideas, and constraints. No fluff or filler.
 - Clearly distinguish confirmed facts and verified test counts/outcomes from unverified items, assumptions, and open questions — never fabricate diffs, test results, or file contents.
