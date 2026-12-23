@@ -44,6 +44,7 @@ class ReadAloudController {
   private uiCtrl: ReadAloudUi | null = null;
   private turnButtonsHandle: TurnActionMountHandle | null = null;
   private activeTurnEl: Element | null = null;
+  private progressTickId: number | null = null;
 
   async init(ctx: PluginContext<ReadAloudSettings>): Promise<void> {
     this.ctx = ctx;
@@ -68,6 +69,7 @@ class ReadAloudController {
         onPrev: () => this.engine?.prevChunk(),
         onNext: () => this.engine?.nextChunk(),
         onStop: () => this.stopReading(),
+        onSeek: (ratio) => this.engine?.seekToProgress(ratio),
         onRateChange: (rate) => {
           const clamped = clampRate(rate);
           this.settings = { ...this.settings, rate: clamped };
@@ -105,13 +107,15 @@ class ReadAloudController {
           void this.persistPartial({ [key]: value } as Partial<ReadAloudSettings>);
           this.syncAllUi();
         },
-      }
+      },
+      ctx.timers
     );
 
     const unsubState = this.engine.onStateChange((state) => {
       if (state.status === 'idle') {
         this.activeTurnEl = null;
       }
+      this.syncProgressTicker(state.status === 'playing');
       this.syncAllUi();
     });
     const unsubVoices = this.engine.onVoicesChange(() => {
@@ -204,6 +208,7 @@ class ReadAloudController {
 
   dispose(): void {
     this.activeTurnEl = null;
+    this.syncProgressTicker(false);
 
     if (this.turnButtonsHandle) {
       this.turnButtonsHandle.dispose();
@@ -361,6 +366,28 @@ class ReadAloudController {
   private async persistPartial(partial: Partial<ReadAloudSettings>): Promise<void> {
     if (!this.ctx) return;
     this.settings = await this.ctx.storage.setSettings(partial);
+  }
+
+  private syncProgressTicker(running: boolean): void {
+    if (running) {
+      if (this.progressTickId !== null || !this.ctx) return;
+      this.progressTickId = this.ctx.timers.setInterval(() => {
+        if (!this.engine || !this.uiCtrl) return;
+        const st = this.engine.getState();
+        if (st.status !== 'playing') {
+          this.syncProgressTicker(false);
+          return;
+        }
+        this.uiCtrl.updateProgress(st);
+      }, 250);
+    } else if (this.progressTickId !== null) {
+      if (this.ctx) {
+        this.ctx.timers.clearInterval(this.progressTickId);
+      } else {
+        window.clearInterval(this.progressTickId);
+      }
+      this.progressTickId = null;
+    }
   }
 
   private syncAllUi(): void {

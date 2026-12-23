@@ -1,14 +1,14 @@
 export const READ_ALOUD_CSS = `
 .aispp-ra-dock {
   position: fixed;
-  bottom: 66px;
-  right: 20px;
+  bottom: 138px;
+  right: 16px;
   z-index: 2147483632;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: 8px;
-  max-width: calc(100vw - 24px);
+  max-width: calc(100vw - 32px);
   font-family: var(--aispp-font);
   color: var(--aispp-text);
   pointer-events: none;
@@ -18,23 +18,90 @@ export const READ_ALOUD_CSS = `
   pointer-events: auto;
 }
 
-/* Compact floating mini-player bar */
+/* Compact floating mini-player card (controls + duration-weighted scrub bar) */
 .aispp-ra-bar {
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 6px;
-  padding: 6px 10px;
-  border-radius: 999px;
+  padding: 7px 11px 8px;
+  border-radius: 16px;
   background: rgba(26, 27, 32, 0.96);
   backdrop-filter: blur(12px);
   border: 1px solid var(--aispp-border);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.52);
-  max-width: calc(100vw - 24px);
-  flex-wrap: wrap;
+  width: min(416px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
 }
 
 .aispp-ra-bar[hidden] {
   display: none;
+}
+
+.aispp-ra-controls-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.aispp-ra-scrub-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.aispp-ra-time {
+  font-family: var(--aispp-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--aispp-muted);
+  min-width: 32px;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.aispp-ra-time:last-child {
+  text-align: right;
+}
+
+.aispp-ra-scrub-slider {
+  flex: 1;
+  min-width: 80px;
+  height: 4px;
+  margin: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--aispp-accent) 0%,
+    var(--aispp-accent) var(--aispp-ra-progress, 0%),
+    rgba(255, 255, 255, 0.16) var(--aispp-ra-progress, 0%),
+    rgba(255, 255, 255, 0.16) 100%
+  );
+  cursor: pointer;
+}
+
+.aispp-ra-scrub-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--aispp-accent);
+  border: 2px solid #1a1b20;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  transition: transform 0.12s ease;
+}
+
+.aispp-ra-scrub-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.16);
+}
+
+.aispp-ra-scrub-slider:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .aispp-ra-btn {
@@ -68,7 +135,9 @@ export const READ_ALOUD_CSS = `
 .aispp-ra-chip:focus-visible,
 .aispp-ra-search:focus-visible,
 .aispp-ra-select:focus-visible,
-.aispp-ra-slider:focus-visible {
+.aispp-ra-slider:focus-visible,
+.aispp-ra-speed-mini:focus-visible,
+.aispp-ra-scrub-slider:focus-visible {
   outline: 2px solid var(--aispp-accent);
   outline-offset: 2px;
 }
@@ -135,7 +204,8 @@ export const READ_ALOUD_CSS = `
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  max-width: 158px;
+  max-width: 126px;
+  margin-left: auto;
   transition: background 0.14s ease, border-color 0.14s ease;
 }
 
@@ -149,6 +219,7 @@ export const READ_ALOUD_CSS = `
   font-family: var(--aispp-mono);
   min-width: 44px;
   justify-content: center;
+  margin-left: 0;
 }
 
 .aispp-ra-chip-text {
@@ -159,7 +230,8 @@ export const READ_ALOUD_CSS = `
 
 /* Voice & Audio Settings Popover */
 .aispp-ra-popover {
-  width: min(350px, calc(100vw - 24px));
+  width: min(350px, calc(100vw - 32px));
+  max-height: calc(100dvh - 224px);
   background: rgba(26, 27, 32, 0.98);
   backdrop-filter: blur(14px);
   border: 1px solid var(--aispp-border);
@@ -197,6 +269,7 @@ export const READ_ALOUD_CSS = `
   display: flex;
   flex-direction: column;
   gap: 10px;
+  overflow-y: auto;
 }
 
 .aispp-ra-section {

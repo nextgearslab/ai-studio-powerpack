@@ -1,10 +1,13 @@
-import type { ShadowUiHost } from '../../core/types';
+import type { DisposableTracker, ShadowUiHost } from '../../core/types';
 import { clearChildren, h } from '../../core/ui/dom';
 import {
   MAX_PITCH,
   MAX_RATE,
   MIN_PITCH,
   MIN_RATE,
+  clampPitch,
+  clampRate,
+  formatDuration,
   formatSpeedLabel,
   type RankedVoice,
   type ReadAloudSettings,
@@ -13,12 +16,15 @@ import {
 
 const PANEL_ID = 'player-dock';
 const SPEED_PRESETS = [0.85, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0] as const;
+const SLIDER_DEBOUNCE_MS = 120;
+const SCRUB_MAX = 1000;
 
 export interface ReadAloudUiCallbacks {
   onTogglePlayPause(): void;
   onPrev(): void;
   onNext(): void;
   onStop(): void;
+  onSeek(ratio: number): void;
   onRateChange(rate: number): void;
   onPitchChange(pitch: number): void;
   onVoiceChange(voiceURI: string): void;
@@ -33,6 +39,7 @@ function formatPitchLabel(pitch: number): string {
 export class ReadAloudUi {
   private readonly ui: ShadowUiHost;
   private readonly callbacks: ReadAloudUiCallbacks;
+  private readonly timers?: DisposableTracker;
 
   private mounted = false;
   private popoverOpen = false;
@@ -41,6 +48,15 @@ export class ReadAloudUi {
   private state: SpeechPlaybackState;
   private voices: RankedVoice[] = [];
   private voiceChipName = 'Auto Voice';
+  private lastVoiceSelectKey = '';
+
+  // Live slider preview & debounce state (cleaned up on unmount/dispose)
+  private pendingRate: number | null = null;
+  private rateDebounceTimer: number | null = null;
+  private pendingPitch: number | null = null;
+  private pitchDebounceTimer: number | null = null;
+  private isScrubbing = false;
+  private scrubPreviewRatio: number | null = null;
 
   // DOM refs (pure h() inside Shadow DOM)
   private dockEl: HTMLDivElement | null = null;
@@ -49,6 +65,9 @@ export class ReadAloudUi {
   private prevBtn: HTMLButtonElement | null = null;
   private nextBtn: HTMLButtonElement | null = null;
   private progressEl: HTMLSpanElement | null = null;
+  private elapsedTimeEl: HTMLSpanElement | null = null;
+  private totalTimeEl: HTMLSpanElement | null = null;
+  private scrubSlider: HTMLInputElement | null = null;
   private speedChipBtn: HTMLButtonElement | null = null;
   private miniSpeedSlider: HTMLInputElement | null = null;
   private voiceChipBtn: HTMLButtonElement | null = null;
@@ -71,12 +90,14 @@ export class ReadAloudUi {
     ui: ShadowUiHost,
     initialSettings: ReadAloudSettings,
     initialState: SpeechPlaybackState,
-    callbacks: ReadAloudUiCallbacks
+    callbacks: ReadAloudUiCallbacks,
+    timers?: DisposableTracker
   ) {
     this.ui = ui;
     this.settings = { ...initialSettings };
     this.state = { ...initialState };
     this.callbacks = callbacks;
+    this.timers = timers;
   }
 
   isPopoverOpen(): boolean {
@@ -113,9 +134,128 @@ export class ReadAloudUi {
     this.syncVisibilityAndRender();
   }
 
+  updateProgress(state: SpeechPlaybackState): void {
+    this.state = { ...state };
+    if (!this.mounted) return;
+    this.renderProgressIntoDom();
+  }
+
   dispose(): void {
     this.popoverOpen = false;
+    this.clearPendingTimers();
     this.unmountDock();
+  }
+
+  private clearPendingTimers(): void {
+    if (this.rateDebounceTimer !== null) {
+      if (this.timers) this.timers.clearTimeout(this.rateDebounceTimer);
+      else window.clearTimeout(this.rateDebounceTimer);
+      this.rateDebounceTimer = null;
+    }
+    if (this.pitchDebounceTimer !== null) {
+      if (this.timers) this.timers.clearTimeout(this.pitchDebounceTimer);
+      else window.clearTimeout(this.pitchDebounceTimer);
+      this.pitchDebounceTimer = null;
+    }
+    this.pendingRate = null;
+    this.pendingPitch = null;
+    this.isScrubbing = false;
+    this.scrubPreviewRatio = null;
+  }
+
+  private scheduleTimeout(fn: () => void, ms: number): number {
+    return this.timers ? this.timers.setTimeout(fn, ms) : window.setTimeout(fn, ms);
+  }
+
+  private cancelTimeout(id: number): void {
+    if (this.timers) this.timers.clearTimeout(id);
+    else window.clearTimeout(id);
+  }
+
+  private handleRateSliderInput(rawVal: number): void {
+    if (!Number.isFinite(rawVal)) return;
+    const clamped = clampRate(rawVal);
+    this.pendingRate = clamped;
+    this.renderSpeedReadouts(clamped);
+    this.renderProgressIntoDom();
+
+    if (this.rateDebounceTimer !== null) {
+      this.cancelTimeout(this.rateDebounceTimer);
+    }
+    this.rateDebounceTimer = this.scheduleTimeout(() => {
+      this.rateDebounceTimer = null;
+      const toCommit = this.pendingRate;
+      this.pendingRate = null;
+      if (toCommit !== null && toCommit !== this.settings.rate) {
+        this.callbacks.onRateChange(toCommit);
+      }
+    }, SLIDER_DEBOUNCE_MS);
+  }
+
+  private handleRateSliderCommit(rawVal: number): void {
+    if (!Number.isFinite(rawVal)) return;
+    const clamped = clampRate(rawVal);
+    if (this.rateDebounceTimer !== null) {
+      this.cancelTimeout(this.rateDebounceTimer);
+      this.rateDebounceTimer = null;
+    }
+    this.pendingRate = null;
+    this.renderSpeedReadouts(clamped);
+    if (clamped !== this.settings.rate) {
+      this.callbacks.onRateChange(clamped);
+    }
+  }
+
+  private handlePitchSliderInput(rawVal: number): void {
+    if (!Number.isFinite(rawVal)) return;
+    const clamped = clampPitch(rawVal);
+    this.pendingPitch = clamped;
+    this.renderPitchReadouts(clamped);
+
+    if (this.pitchDebounceTimer !== null) {
+      this.cancelTimeout(this.pitchDebounceTimer);
+    }
+    this.pitchDebounceTimer = this.scheduleTimeout(() => {
+      this.pitchDebounceTimer = null;
+      const toCommit = this.pendingPitch;
+      this.pendingPitch = null;
+      if (toCommit !== null && toCommit !== this.settings.pitch) {
+        this.callbacks.onPitchChange(toCommit);
+      }
+    }, SLIDER_DEBOUNCE_MS);
+  }
+
+  private handlePitchSliderCommit(rawVal: number): void {
+    if (!Number.isFinite(rawVal)) return;
+    const clamped = clampPitch(rawVal);
+    if (this.pitchDebounceTimer !== null) {
+      this.cancelTimeout(this.pitchDebounceTimer);
+      this.pitchDebounceTimer = null;
+    }
+    this.pendingPitch = null;
+    this.renderPitchReadouts(clamped);
+    if (clamped !== this.settings.pitch) {
+      this.callbacks.onPitchChange(clamped);
+    }
+  }
+
+  private renderSpeedReadouts(rate: number): void {
+    const speedText = formatSpeedLabel(rate);
+    if (this.speedChipBtn) this.speedChipBtn.textContent = speedText;
+    if (this.rateReadout) this.rateReadout.textContent = speedText;
+    if (this.miniSpeedSlider && document.activeElement !== this.miniSpeedSlider) {
+      this.miniSpeedSlider.value = String(rate);
+    }
+    if (this.rateSlider && document.activeElement !== this.rateSlider) {
+      this.rateSlider.value = String(rate);
+    }
+  }
+
+  private renderPitchReadouts(pitch: number): void {
+    if (this.pitchReadout) this.pitchReadout.textContent = formatPitchLabel(pitch);
+    if (this.pitchSlider && document.activeElement !== this.pitchSlider) {
+      this.pitchSlider.value = String(pitch);
+    }
   }
 
   private shouldBeMounted(): boolean {
@@ -196,10 +336,10 @@ export class ReadAloudUi {
       value: String(this.settings.rate),
       'aria-label': 'Reading speed',
       onInput: (e: Event) => {
-        const val = parseFloat((e.target as HTMLInputElement).value);
-        if (Number.isFinite(val)) {
-          this.callbacks.onRateChange(val);
-        }
+        this.handleRateSliderInput(parseFloat((e.target as HTMLInputElement).value));
+      },
+      onChange: (e: Event) => {
+        this.handleRateSliderCommit(parseFloat((e.target as HTMLInputElement).value));
       },
     });
 
@@ -213,10 +353,10 @@ export class ReadAloudUi {
       value: String(this.settings.pitch),
       'aria-label': 'Voice pitch',
       onInput: (e: Event) => {
-        const val = parseFloat((e.target as HTMLInputElement).value);
-        if (Number.isFinite(val)) {
-          this.callbacks.onPitchChange(val);
-        }
+        this.handlePitchSliderInput(parseFloat((e.target as HTMLInputElement).value));
+      },
+      onChange: (e: Event) => {
+        this.handlePitchSliderCommit(parseFloat((e.target as HTMLInputElement).value));
       },
     });
 
@@ -362,10 +502,10 @@ export class ReadAloudUi {
         title: 'Click to cycle speed presets',
         'aria-label': 'Cycle reading speed',
         onClick: () => {
-          const cur = this.settings.rate;
+          const cur = this.pendingRate ?? this.settings.rate;
           const next =
             SPEED_PRESETS.find((preset) => preset > cur + 0.02) ?? SPEED_PRESETS[0];
-          this.callbacks.onRateChange(next);
+          this.handleRateSliderCommit(next);
         },
       },
       formatSpeedLabel(this.settings.rate)
@@ -381,10 +521,10 @@ export class ReadAloudUi {
       title: 'Adjust reading speed',
       'aria-label': 'Adjust reading speed',
       onInput: (e: Event) => {
-        const val = parseFloat((e.target as HTMLInputElement).value);
-        if (Number.isFinite(val)) {
-          this.callbacks.onRateChange(val);
-        }
+        this.handleRateSliderInput(parseFloat((e.target as HTMLInputElement).value));
+      },
+      onChange: (e: Event) => {
+        this.handleRateSliderCommit(parseFloat((e.target as HTMLInputElement).value));
       },
     });
 
@@ -403,14 +543,57 @@ export class ReadAloudUi {
       this.voiceChipText
     );
 
-    this.barEl = h(
-      'div',
-      {
-        className: 'aispp-ra-bar',
-        role: 'region',
-        'aria-label': 'Read Aloud player',
-        hidden: this.state.status === 'idle',
+    this.elapsedTimeEl = h('span', { className: 'aispp-ra-time', 'aria-live': 'off' }, '0:00');
+    this.totalTimeEl = h('span', { className: 'aispp-ra-time', 'aria-live': 'off' }, '0:00');
+    this.scrubSlider = h('input', {
+      type: 'range',
+      className: 'aispp-ra-scrub-slider',
+      min: '0',
+      max: String(SCRUB_MAX),
+      step: '1',
+      value: '0',
+      title: 'Seek playback position',
+      'aria-label': 'Playback position',
+      onPointerdown: () => {
+        this.isScrubbing = true;
       },
+      onMousedown: () => {
+        this.isScrubbing = true;
+      },
+      onTouchstart: () => {
+        this.isScrubbing = true;
+      },
+      onInput: (e: Event) => {
+        const raw = parseFloat((e.target as HTMLInputElement).value);
+        if (!Number.isFinite(raw)) return;
+        this.isScrubbing = true;
+        this.scrubPreviewRatio = Math.max(0, Math.min(1, raw / SCRUB_MAX));
+        this.renderProgressIntoDom();
+      },
+      onChange: (e: Event) => {
+        const raw = parseFloat((e.target as HTMLInputElement).value);
+        this.isScrubbing = false;
+        this.scrubPreviewRatio = null;
+        if (Number.isFinite(raw)) {
+          const ratio = Math.max(0, Math.min(1, raw / SCRUB_MAX));
+          this.callbacks.onSeek(ratio);
+        }
+      },
+      onPointerup: () => {
+        this.isScrubbing = false;
+      },
+      onBlur: () => {
+        if (this.isScrubbing) {
+          this.isScrubbing = false;
+          this.scrubPreviewRatio = null;
+          this.renderProgressIntoDom();
+        }
+      },
+    });
+
+    const controlsRow = h(
+      'div',
+      { className: 'aispp-ra-controls-row' },
       this.playPauseBtn,
       this.prevBtn,
       this.nextBtn,
@@ -421,21 +604,46 @@ export class ReadAloudUi {
       this.voiceChipBtn
     );
 
+    const scrubRow = h(
+      'div',
+      { className: 'aispp-ra-scrub-row' },
+      this.elapsedTimeEl,
+      this.scrubSlider,
+      this.totalTimeEl
+    );
+
+    this.barEl = h(
+      'div',
+      {
+        className: 'aispp-ra-bar',
+        role: 'region',
+        'aria-label': 'Read Aloud player',
+        hidden: this.state.status === 'idle',
+      },
+      controlsRow,
+      scrubRow
+    );
+
     this.dockEl = h('div', { className: 'aispp-ra-dock' }, this.popoverEl, this.barEl);
     this.ui.mountFloatingPanel(PANEL_ID, this.dockEl);
     this.mounted = true;
   }
 
   private unmountDock(): void {
+    this.clearPendingTimers();
     if (!this.mounted) return;
     this.ui.unmountFloatingPanel(PANEL_ID);
     this.mounted = false;
+    this.lastVoiceSelectKey = '';
     this.dockEl = null;
     this.barEl = null;
     this.playPauseBtn = null;
     this.prevBtn = null;
     this.nextBtn = null;
     this.progressEl = null;
+    this.elapsedTimeEl = null;
+    this.totalTimeEl = null;
+    this.scrubSlider = null;
     this.speedChipBtn = null;
     this.miniSpeedSlider = null;
     this.voiceChipBtn = null;
@@ -452,6 +660,60 @@ export class ReadAloudUi {
     this.skipCodeSwitch = null;
     this.announceCodeSwitch = null;
     this.escStopSwitch = null;
+  }
+
+  private renderProgressIntoDom(): void {
+    if (!this.mounted) return;
+    const isActive = this.state.status !== 'idle';
+
+    if (this.prevBtn) {
+      this.prevBtn.disabled = !isActive || this.state.chunkIndex <= 0;
+    }
+    if (this.nextBtn) {
+      this.nextBtn.disabled =
+        !isActive || this.state.chunkIndex >= Math.max(0, this.state.totalChunks - 1);
+    }
+    if (this.progressEl) {
+      const total = Math.max(1, this.state.totalChunks);
+      const current = Math.min(total, this.state.chunkIndex + 1);
+      this.progressEl.textContent = `${current} / ${total}`;
+    }
+
+    // Scale displayed duration live while dragging the speed slider before commit
+    const activeRate = clampRate(this.state.rate || this.settings.rate);
+    const displayRate = this.pendingRate ?? activeRate;
+    const rateScale = displayRate > 0 ? activeRate / displayRate : 1;
+    const totalSec = Math.max(0, this.state.totalDurationSec * rateScale);
+    const ratio =
+      this.isScrubbing && this.scrubPreviewRatio !== null
+        ? this.scrubPreviewRatio
+        : Math.max(0, Math.min(1, this.state.progress));
+    const elapsedSec =
+      this.isScrubbing && this.scrubPreviewRatio !== null
+        ? ratio * totalSec
+        : Math.min(totalSec, Math.max(0, this.state.elapsedSec * rateScale));
+
+    const totalRounded = Math.max(0, Math.round(totalSec));
+    const elapsedRounded = Math.min(totalRounded, Math.max(0, Math.round(elapsedSec)));
+
+    if (this.elapsedTimeEl) {
+      this.elapsedTimeEl.textContent = formatDuration(elapsedRounded);
+    }
+    if (this.totalTimeEl) {
+      this.totalTimeEl.textContent = formatDuration(totalRounded);
+    }
+    if (this.scrubSlider) {
+      this.scrubSlider.disabled = !isActive || this.state.totalChunks === 0;
+      const pct = `${(ratio * 100).toFixed(2)}%`;
+      this.scrubSlider.style.setProperty('--aispp-ra-progress', pct);
+      this.scrubSlider.setAttribute(
+        'aria-valuetext',
+        `${formatDuration(elapsedRounded)} of ${formatDuration(totalRounded)}`
+      );
+      if (!this.isScrubbing) {
+        this.scrubSlider.value = String(Math.round(ratio * SCRUB_MAX));
+      }
+    }
   }
 
   private renderIntoDom(): void {
@@ -472,26 +734,25 @@ export class ReadAloudUi {
       this.playPauseBtn.title = isPlaying ? 'Pause' : 'Resume';
       this.playPauseBtn.setAttribute('aria-label', isPlaying ? 'Pause reading' : 'Resume reading');
     }
-    if (this.prevBtn) {
-      this.prevBtn.disabled = !isActive || this.state.chunkIndex <= 0;
-    }
-    if (this.nextBtn) {
-      this.nextBtn.disabled = !isActive || this.state.chunkIndex >= Math.max(0, this.state.totalChunks - 1);
-    }
-    if (this.progressEl) {
-      const total = Math.max(1, this.state.totalChunks);
-      const current = Math.min(total, this.state.chunkIndex + 1);
-      this.progressEl.textContent = `${current} / ${total}`;
-    }
 
-    const speedText = formatSpeedLabel(this.settings.rate);
+    this.renderProgressIntoDom();
+
+    const displayRate = this.pendingRate ?? this.settings.rate;
+    const speedText = formatSpeedLabel(displayRate);
     if (this.speedChipBtn) this.speedChipBtn.textContent = speedText;
-    if (this.miniSpeedSlider) this.miniSpeedSlider.value = String(this.settings.rate);
-    if (this.rateSlider) this.rateSlider.value = String(this.settings.rate);
     if (this.rateReadout) this.rateReadout.textContent = speedText;
+    if (this.miniSpeedSlider && this.pendingRate === null) {
+      this.miniSpeedSlider.value = String(displayRate);
+    }
+    if (this.rateSlider && this.pendingRate === null) {
+      this.rateSlider.value = String(displayRate);
+    }
 
-    if (this.pitchSlider) this.pitchSlider.value = String(this.settings.pitch);
-    if (this.pitchReadout) this.pitchReadout.textContent = formatPitchLabel(this.settings.pitch);
+    const displayPitch = this.pendingPitch ?? this.settings.pitch;
+    if (this.pitchReadout) this.pitchReadout.textContent = formatPitchLabel(displayPitch);
+    if (this.pitchSlider && this.pendingPitch === null) {
+      this.pitchSlider.value = String(displayPitch);
+    }
 
     if (this.voiceChipText) this.voiceChipText.textContent = this.voiceChipName;
     if (this.voiceChipBtn) {
@@ -530,6 +791,14 @@ export class ReadAloudUi {
 
     const query = this.searchQuery.trim().toLowerCase();
     const curVal = this.settings.voiceURI || '';
+    const selectKey = `${query}\0${curVal}\0${this.voices.map((v) => v.voice.voiceURI).join('|')}`;
+    if (selectKey === this.lastVoiceSelectKey) {
+      if (this.emptyVoicesEl) {
+        this.emptyVoicesEl.hidden = this.voices.length > 0;
+      }
+      return;
+    }
+    this.lastVoiceSelectKey = selectKey;
     const filtered = query
       ? this.voices.filter(
           (v) =>

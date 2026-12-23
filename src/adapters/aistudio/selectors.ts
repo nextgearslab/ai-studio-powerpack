@@ -653,16 +653,20 @@ export function findModelTurns(): Element[] {
   ).filter((t) => !isOwnUiNode(t));
 }
 
-const TURN_ACTION_BAR_SELECTORS = [
-  'ms-chat-turn-options',
+const BOTTOM_ACTION_BAR_SELECTORS = [
+  'ms-turn-footer',
   '[class*="model-turn-footer"]',
   '[class*="turn-footer"]',
-  '[class*="turn-actions"]',
-  '[class*="turn-options"]',
-  '[class*="actions-container"]',
   '.chat-turn-footer',
   '.turn-footer',
+  '[class*="footer-actions"]',
+  '[class*="bottom-actions"]',
+  '[class*="turn-actions"]',
+  '[class*="actions-container"]',
 ] as const;
+
+const FLOATING_SIDE_BAR_SELECTOR =
+  'ms-chat-turn-options, [class*="turn-options"], [class*="hover-actions"], [class*="floating-actions"], [class*="side-actions"]';
 
 function isInsideCodeOrThought(el: Element, turnRoot: Element): boolean {
   let cur: Element | null = el;
@@ -687,11 +691,91 @@ function isInsideCodeOrThought(el: Element, turnRoot: Element): boolean {
   return false;
 }
 
+function getButtonActionMeta(btn: HTMLButtonElement): string {
+  return [
+    btn.getAttribute('aria-label'),
+    btn.getAttribute('title'),
+    btn.getAttribute('mattooltip'),
+    btn.getAttribute('data-tooltip'),
+    btn.textContent,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function hasFeedbackButtons(container: Element): boolean {
+  return Array.from(container.querySelectorAll<HTMLButtonElement>('button')).some((btn) =>
+    /\b(good response|bad response|thumb_up|thumb_down)\b/.test(getButtonActionMeta(btn))
+  );
+}
+
+function isFloatingSideOptionsBar(el: Element, turnRoot: Element): boolean {
+  let cur: Element | null = el;
+  while (cur && cur !== turnRoot) {
+    if (cur.matches(FLOATING_SIDE_BAR_SELECTOR) && !hasFeedbackButtons(cur)) {
+      return true;
+    }
+    if (cur instanceof HTMLElement && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const pos = window.getComputedStyle(cur).position;
+      if ((pos === 'absolute' || pos === 'fixed') && !hasFeedbackButtons(cur)) {
+        return true;
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function resolveBottomActionRow(btn: HTMLButtonElement, root: Element): HTMLElement | null {
+  const explicitFooter = btn.closest<HTMLElement>(BOTTOM_ACTION_BAR_SELECTORS.join(', '));
+  let cur: HTMLElement | null = btn.parentElement;
+
+  // Walk out of single-button wrappers (e.g. <ms-icon-button> or tooltip <span>) to the shared action row
+  for (let depth = 0; depth < 3 && cur && cur !== root && root.contains(cur); depth++) {
+    if (cur === explicitFooter) return cur;
+    const siblingNativeBtns = Array.from(cur.querySelectorAll<HTMLButtonElement>('button')).filter(
+      (b) => !isOwnUiNode(b) && !b.hasAttribute('data-aispp-turn-action')
+    );
+    const hasTimestamp = Boolean(cur.querySelector('time, [class*="timestamp"]'));
+    if (siblingNativeBtns.length >= 2 || hasTimestamp) {
+      if (!isFloatingSideOptionsBar(cur, root)) return cur;
+      break;
+    }
+    if (cur.parentElement && root.contains(cur.parentElement) && cur.parentElement !== root) {
+      cur = cur.parentElement;
+    } else {
+      break;
+    }
+  }
+
+  if (
+    explicitFooter &&
+    root.contains(explicitFooter) &&
+    !isInsideCodeOrThought(explicitFooter, root) &&
+    !isFloatingSideOptionsBar(explicitFooter, root)
+  ) {
+    return explicitFooter;
+  }
+
+  if (
+    btn.parentElement &&
+    root.contains(btn.parentElement) &&
+    btn.parentElement !== root &&
+    !isFloatingSideOptionsBar(btn.parentElement, root)
+  ) {
+    return btn.parentElement;
+  }
+
+  return null;
+}
+
 export function findModelTurnActionBar(turnEl: Element | null): HTMLElement | null {
   if (!turnEl || isOwnUiNode(turnEl)) return null;
   const root = turnEl.closest('ms-chat-turn') || turnEl;
 
-  // 1. Prefer the exact container holding native turn footer controls (Copy / Thumbs / More / Rerun)
   const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('button')).filter((btn) => {
     if (isOwnUiNode(btn)) return false;
     if (btn.hasAttribute('data-aispp-turn-action')) return false;
@@ -699,53 +783,41 @@ export function findModelTurnActionBar(turnEl: Element | null): HTMLElement | nu
     return true;
   });
 
-  const footerBtn = buttons.find((btn) => {
-    const meta = [
-      btn.getAttribute('aria-label'),
-      btn.getAttribute('title'),
-      btn.getAttribute('mattooltip'),
-      btn.getAttribute('data-tooltip'),
-      btn.textContent,
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .toLowerCase();
-    return (
-      /\b(good response|bad response|thumb_up|thumb_down|more options|more_vert|more_horiz|copy|content_copy|rerun|re-run|regenerate)\b/.test(
-        meta
-      ) ||
-      meta === '⋮'
-    );
-  });
-
-  if (footerBtn) {
-    const explicitParent = footerBtn.closest<HTMLElement>(TURN_ACTION_BAR_SELECTORS.join(', '));
-    if (explicitParent && root.contains(explicitParent) && !isInsideCodeOrThought(explicitParent, root)) {
-      // If the button sits inside a direct button-row child of the footer, mount alongside it
-      if (
-        footerBtn.parentElement &&
-        explicitParent.contains(footerBtn.parentElement) &&
-        !footerBtn.parentElement.matches('ms-chat-turn')
-      ) {
-        return footerBtn.parentElement;
-      }
-      return explicitParent;
-    }
-    if (footerBtn.parentElement && root.contains(footerBtn.parentElement)) {
-      return footerBtn.parentElement;
+  // 1. Highest priority: bottom feedback controls (Good/Bad response, thumb_up/thumb_down)
+  // Scanning backwards ensures we target the turn's bottom action bar, never a side hover menu.
+  for (let i = buttons.length - 1; i >= 0; i--) {
+    const meta = getButtonActionMeta(buttons[i]);
+    if (/\b(good response|bad response|thumb_up|thumb_down)\b/.test(meta)) {
+      const row = resolveBottomActionRow(buttons[i], root);
+      if (row) return row;
     }
   }
 
-  // 2. Fall back to explicit AI Studio footer / actions containers
-  for (const sel of TURN_ACTION_BAR_SELECTORS) {
+  // 2. Explicit bottom footer containers (skipping floating right-margin ms-chat-turn-options)
+  for (const sel of BOTTOM_ACTION_BAR_SELECTORS) {
     const candidates = Array.from(root.querySelectorAll<HTMLElement>(sel));
     for (let i = candidates.length - 1; i >= 0; i--) {
       const el = candidates[i];
       if (isOwnUiNode(el) || el.hasAttribute('data-aispp-turn-fallback-bar')) continue;
       if (isInsideCodeOrThought(el, root)) continue;
+      if (isFloatingSideOptionsBar(el, root)) continue;
       return el;
+    }
+  }
+
+  // 3. Bottom-most non-floating Copy / More / Rerun button (excluding side hover option bars)
+  for (let i = buttons.length - 1; i >= 0; i--) {
+    const btn = buttons[i];
+    if (isFloatingSideOptionsBar(btn, root)) continue;
+    const meta = getButtonActionMeta(btn);
+    if (
+      /\b(more options|more_vert|more_horiz|copy|content_copy|rerun|re-run|regenerate)\b/.test(
+        meta
+      ) ||
+      meta === '⋮'
+    ) {
+      const row = resolveBottomActionRow(btn, root);
+      if (row) return row;
     }
   }
 
@@ -784,11 +856,12 @@ export function extractCleanResponse(
   }
 
   text = text
-    .replace(/\[\d+\]/g, '')
+    .replace(/(?:[ \t]*\[\d+(?:\s*[,–—-]\s*\d+)*\])+/g, '')
     .replace(/https?:\/\/\S+/g, 'a link')
     .replace(/[*_~`#]+/g, '')
     .replace(/\n{2,}/g, '\n')
     .replace(/[ \t]+/g, ' ')
+    .replace(/[ \t]+([.,;:!?])/g, '$1')
     .trim();
 
   return text;

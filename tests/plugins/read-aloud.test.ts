@@ -6,10 +6,16 @@ import { StorageManager, type StorageBackend } from '../../src/core/storage';
 import type { MainBridgeClient, QuickActionDef, ShadowUiHost } from '../../src/core/types';
 import { plugin as readAloudPlugin } from '../../src/plugins/read-aloud';
 import {
+  BASE_CHARS_PER_SEC,
   SpeechEngine,
+  alignToWordStart,
+  buildSpeechTimeline,
   chunkTextForReadAloud,
+  estimateDurationSec,
+  formatDuration,
   normalizeMarkdownForSpeech,
   rankVoices,
+  resolveSeekTarget,
 } from '../../src/plugins/read-aloud/speech';
 
 function createFakeVoice(partial: Partial<SpeechSynthesisVoice> & { name: string; lang: string }): SpeechSynthesisVoice {
@@ -30,6 +36,7 @@ class MockUtterance {
   volume = 1;
   onend: ((ev: Event) => void) | null = null;
   onerror: ((ev: Event) => void) | null = null;
+  onboundary: ((ev: SpeechSynthesisEvent) => void) | null = null;
 
   constructor(text: string) {
     this.text = text;
@@ -44,6 +51,7 @@ interface MockSynthHarness {
   resumeSpy: ReturnType<typeof vi.fn>;
   setVoices(next: SpeechSynthesisVoice[]): void;
   finishLatest(): void;
+  emitBoundary(charIndex: number, name?: string): void;
   emitVoicesChanged(): void;
 }
 
@@ -114,6 +122,10 @@ function createMockSynth(initialVoices: SpeechSynthesisVoice[] = []): MockSynthH
       speaking = false;
       paused = false;
       last?.onend?.(new Event('end'));
+    },
+    emitBoundary(charIndex: number, name = 'word') {
+      const last = spoken[spoken.length - 1];
+      last?.onboundary?.({ charIndex, name } as unknown as SpeechSynthesisEvent);
     },
     emitVoicesChanged() {
       for (const cb of listeners.get('voiceschanged') ?? []) cb();
@@ -369,6 +381,115 @@ describe('Read Aloud markdown normalization & turn extraction', () => {
     turn1.remove();
     turn2.remove();
   });
+
+  it('extracts all non-code paragraphs, bullets, and inline <code> chips when a turn also contains a Powershell ms-code-block and grounding classes', () => {
+    const turn = document.createElement('ms-chat-turn');
+    const container = document.createElement('div');
+    container.className = 'chat-turn-container model has-grounding has-code-block';
+    container.setAttribute('data-turn-role', 'Model');
+
+    const promptChunk = document.createElement('ms-prompt-chunk');
+    const textChunk = document.createElement('ms-text-chunk');
+    const cmark = document.createElement('ms-cmark-node');
+    cmark.className = 'markdown-body grounding-enabled with-citations';
+
+    const p1 = document.createElement('p');
+    const groundedSpan = document.createElement('span');
+    groundedSpan.className = 'grounding-segment';
+    groundedSpan.textContent = 'Run ';
+    const inlineCode = document.createElement('code');
+    inlineCode.textContent = 'Get-Process';
+    p1.append(groundedSpan, inlineCode, document.createTextNode(' to inspect active services [11][13].'));
+
+    const ul = document.createElement('ul');
+    const li1 = document.createElement('li');
+    li1.textContent = 'Check memory usage carefully [5].';
+    const li2 = document.createElement('li');
+    const inlineFlag = document.createElement('code');
+    inlineFlag.textContent = '-Force';
+    li2.append(document.createTextNode('Use '), inlineFlag, document.createTextNode(' only when needed.'));
+    ul.append(li1, li2);
+
+    // Collapsible Powershell code block wrapped in mat-expansion-panel
+    const codePanel = document.createElement('mat-expansion-panel');
+    const codePanelHeader = document.createElement('mat-expansion-panel-header');
+    codePanelHeader.textContent = 'Powershell';
+    const codeBlock = document.createElement('ms-code-block');
+    const pre = document.createElement('pre');
+    const codeEl = document.createElement('code');
+    codeEl.className = 'language-powershell';
+    codeEl.textContent = 'Get-Process | Sort-Object CPU -Descending';
+    pre.appendChild(codeEl);
+    codeBlock.appendChild(pre);
+    codePanel.append(codePanelHeader, codeBlock);
+
+    const p2 = document.createElement('p');
+    p2.textContent = 'That summarizes the diagnostics cleanly.';
+
+    cmark.append(p1, ul, codePanel, p2);
+    textChunk.appendChild(cmark);
+    promptChunk.appendChild(textChunk);
+
+    // Grounding source-chip bar & Google Search suggestions below the turn
+    const groundingSources = document.createElement('ms-grounding-sources');
+    const src1 = document.createElement('a');
+    src1.href = 'https://socialblade.com/youtube';
+    src1.textContent = 'socialblade.com';
+    const src2 = document.createElement('a');
+    src2.href = 'https://youtube.com/watch?v=123';
+    src2.textContent = 'youtube.com';
+    groundingSources.append(src1, src2);
+
+    const searchEntry = document.createElement('ms-search-entry-point');
+    const pill = document.createElement('a');
+    pill.href = 'https://www.google.com/search?q=powershell+get-process';
+    pill.textContent = 'powershell get-process cpu';
+    searchEntry.appendChild(pill);
+
+    container.append(promptChunk, groundingSources, searchEntry);
+    turn.appendChild(container);
+    document.body.appendChild(turn);
+
+    // Even if passed an inner element, extractor scopes to the full ms-chat-turn
+    const extracted = extractReadableTurnText(promptChunk, {
+      skipCodeBlocks: true,
+      announceSkippedCode: false,
+    });
+    expect(extracted.hasCodeBlocks).toBe(true);
+    expect(extracted.skippedCodeBlockCount).toBe(1);
+    expect(extracted.text.length).toBeGreaterThan(20);
+    expect(extracted.text).toContain('Get-Process');
+    expect(extracted.text).toContain('Check memory usage carefully');
+    expect(extracted.text).toContain('-Force');
+    expect(extracted.text).toContain('That summarizes the diagnostics cleanly.');
+    expect(extracted.text).not.toContain('Sort-Object CPU');
+    expect(extracted.text).not.toContain('Powershell');
+    expect(extracted.text).not.toContain('socialblade.com');
+    expect(extracted.text).not.toContain('youtube.com');
+    expect(extracted.text).not.toContain('powershell get-process cpu');
+
+    const spoken = normalizeMarkdownForSpeech(extracted.text, {
+      skipCodeBlocks: true,
+      announceSkippedCode: false,
+    });
+    expect(spoken).toContain('Run Get-Process to inspect active services.');
+    expect(spoken).toContain('Check memory usage carefully.');
+    expect(spoken).toContain('Use -Force only when needed.');
+    expect(spoken).toContain('That summarizes the diagnostics cleanly.');
+    expect(spoken).not.toMatch(/\[\d+\]/);
+    expect(spoken).not.toContain(' .');
+
+    turn.remove();
+  });
+
+  it('strips stacked inline footnote citations like [11][13] and [5]. cleanly without stray spaces', () => {
+    const raw =
+      'Channel revenue rose sharply [11][13]. Subscribers crossed 2M [5]. According to reports [11, 13], growth held steady [1-3]!';
+    const cleaned = normalizeMarkdownForSpeech(raw);
+    expect(cleaned).toBe(
+      'Channel revenue rose sharply. Subscribers crossed 2M. According to reports, growth held steady!'
+    );
+  });
 });
 
 describe('Read Aloud sentence chunker & voice ranking', () => {
@@ -505,6 +626,175 @@ describe('SpeechEngine playback controls & voice preview', () => {
     engine.dispose();
     expect(harness.cancelSpy).toHaveBeenCalled();
   });
+
+  it('preserves active chunk and word-aligned boundary on mid-playback rate/pitch/voice changes and stays paused when changed while paused', () => {
+    const voiceA = createFakeVoice({
+      name: 'Voice A',
+      voiceURI: 'voice-a',
+      lang: 'en-US',
+      localService: true,
+    });
+    const voiceB = createFakeVoice({
+      name: 'Voice B',
+      voiceURI: 'voice-b',
+      lang: 'en-US',
+      localService: true,
+    });
+    const harness = createMockSynth([voiceA, voiceB]);
+    const engine = new SpeechEngine({
+      synth: harness.synth,
+      UtteranceCtor: MockUtterance as unknown as typeof SpeechSynthesisUtterance,
+      getUserLocale: () => 'en-US',
+    });
+
+    const chunk0 = 'Opening sentence one.';
+    const chunk1 = 'The quick brown fox jumps gracefully over the lazy sleeping dog.';
+    const chunk2 = 'Closing conclusion paragraph.';
+
+    engine.setVoice(voiceA.voiceURI);
+    engine.play([chunk0, chunk1, chunk2], 0);
+    harness.finishLatest(); // advance to chunk 1
+    expect(engine.getState().chunkIndex).toBe(1);
+
+    // Emit boundary mid-word inside "jumps" (index 22 -> word "jumps" starts at 20)
+    const jumpsStart = chunk1.indexOf('jumps');
+    harness.emitBoundary(jumpsStart + 2, 'word');
+    expect(engine.getState().chunkCharOffset).toBe(jumpsStart);
+
+    // Changing rate while playing resumes from chunk 1 at "jumps..." (NEVER chunk 0 and NEVER slicing a word)
+    engine.setRate(1.5);
+    expect(engine.getState().status).toBe('playing');
+    expect(engine.getState().chunkIndex).toBe(1);
+    const rateUtter = harness.spoken[harness.spoken.length - 1];
+    expect(rateUtter.rate).toBe(1.5);
+    expect(rateUtter.text).toBe('jumps gracefully over the lazy sleeping dog.');
+
+    // Subsequent boundary inside the sliced utterance accumulates relative to baseOffset ("over" starts at offset 17 in slice)
+    const overInSlice = rateUtter.text.indexOf('over');
+    harness.emitBoundary(overInSlice + 1, 'word');
+    expect(engine.getState().chunkCharOffset).toBe(chunk1.indexOf('over'));
+
+    // Changing pitch & voice mid-playback continues from "over..." (still chunk 1)
+    engine.setPitch(1.2);
+    expect(engine.getState().chunkIndex).toBe(1);
+    expect(harness.spoken[harness.spoken.length - 1].text).toBe('over the lazy sleeping dog.');
+    expect(harness.spoken[harness.spoken.length - 1].pitch).toBe(1.2);
+
+    engine.setVoice(voiceB.voiceURI);
+    expect(engine.getState().chunkIndex).toBe(1);
+    expect(harness.spoken[harness.spoken.length - 1].voice).toBe(voiceB);
+    expect(harness.spoken[harness.spoken.length - 1].text).toBe('over the lazy sleeping dog.');
+
+    // Pause and change rate/pitch/voice -> stays paused at the EXACT same chunk & word offset without speaking
+    engine.pause();
+    const spokenCountBeforePausedChange = harness.spoken.length;
+    engine.setRate(1.75);
+    engine.setPitch(0.95);
+    engine.setVoice(voiceA.voiceURI);
+
+    expect(engine.getState().status).toBe('paused');
+    expect(engine.getState().chunkIndex).toBe(1);
+    expect(engine.getState().chunkCharOffset).toBe(chunk1.indexOf('over'));
+    expect(harness.spoken.length).toBe(spokenCountBeforePausedChange);
+
+    // Resuming picks up from exact saved position with the updated rate/pitch/voice
+    engine.resume();
+    expect(engine.getState().status).toBe('playing');
+    const resumedUtter = harness.spoken[harness.spoken.length - 1];
+    expect(resumedUtter.rate).toBe(1.75);
+    expect(resumedUtter.pitch).toBe(0.95);
+    expect(resumedUtter.voice).toBe(voiceA);
+    expect(resumedUtter.text).toBe('over the lazy sleeping dog.');
+
+    // Graceful fallback when browser/voice emits no boundary events -> stays on active chunk 2, offset 0
+    harness.finishLatest(); // advance to chunk 2
+    expect(engine.getState().chunkIndex).toBe(2);
+    expect(engine.getState().chunkCharOffset).toBe(0);
+    engine.setRate(1.25);
+    expect(engine.getState().chunkIndex).toBe(2);
+    expect(harness.spoken[harness.spoken.length - 1].text).toBe(chunk2);
+
+    engine.dispose();
+  });
+
+  it('weights timeline offsets by chunk length, scales duration with rate, and seeks accurately while playing or paused', () => {
+    const shortHeading = 'Summary'; // 7 chars
+    const longBodyA =
+      'This long analytical paragraph provides substantial detail about architecture, layout invariants, and performance tradeoffs across every subsystem.'; // 145 chars
+    const longBodyB =
+      'Finally we verify cleanup lifecycles, zero innerHTML compliance, and deterministic timeline seeking under variable playback speeds.'; // 131 chars
+    const chunks = [shortHeading, longBodyA, longBodyB];
+
+    const timeline = buildSpeechTimeline(chunks);
+    expect(timeline.totalChars).toBe(shortHeading.length + longBodyA.length + longBodyB.length);
+    expect(timeline.segments[0].startChar).toBe(0);
+    expect(timeline.segments[0].endChar).toBe(shortHeading.length);
+    expect(timeline.segments[1].startChar).toBe(shortHeading.length);
+    expect(timeline.segments[2].startChar).toBe(shortHeading.length + longBodyA.length);
+
+    // At 10% progress, a weighted timeline is ALREADY inside chunk 1 (not stuck in short heading!)
+    const target10 = resolveSeekTarget(timeline, chunks, 0.1);
+    expect(target10.chunkIndex).toBe(1);
+    expect(target10.charOffset).toBeGreaterThan(0);
+    // Word alignment never slices a word in half
+    expect(alignToWordStart('hello world again', 8)).toBe(6);
+
+    // Duration scales inversely with rate
+    const dur1x = estimateDurationSec(timeline.totalChars, 1.0);
+    const dur2x = estimateDurationSec(timeline.totalChars, 2.0);
+    expect(dur1x).toBeCloseTo(timeline.totalChars / BASE_CHARS_PER_SEC, 5);
+    expect(dur2x).toBeCloseTo(dur1x / 2, 5);
+    expect(formatDuration(165)).toBe('2:45');
+    expect(formatDuration(18)).toBe('0:18');
+
+    const harness = createMockSynth([
+      createFakeVoice({ name: 'Local', voiceURI: 'local', lang: 'en-US', localService: true }),
+    ]);
+    let nowMs = 1000;
+    const engine = new SpeechEngine({
+      synth: harness.synth,
+      UtteranceCtor: MockUtterance as unknown as typeof SpeechSynthesisUtterance,
+      now: () => nowMs,
+    });
+
+    engine.setRate(1.0);
+    engine.play(chunks, 0);
+    const totalAt1x = engine.getState().totalDurationSec;
+    expect(totalAt1x).toBeCloseTo(dur1x, 5);
+
+    // Seeking to 65% while playing jumps directly into chunk 2 at a word start
+    engine.seekToProgress(0.65);
+    expect(engine.getState().status).toBe('playing');
+    expect(engine.getState().chunkIndex).toBe(2);
+    const seekUtter = harness.spoken[harness.spoken.length - 1];
+    expect(longBodyB.endsWith(seekUtter.text)).toBe(true);
+    expect(longBodyB.startsWith(seekUtter.text) || longBodyB[longBodyB.indexOf(seekUtter.text) - 1] === ' ').toBe(true);
+
+    // Rate change scales total & elapsed duration immediately while keeping chunkIndex
+    const elapsedAt1x = engine.getState().elapsedSec;
+    engine.setRate(2.0);
+    expect(engine.getState().totalDurationSec).toBeCloseTo(totalAt1x / 2, 5);
+    expect(engine.getState().elapsedSec).toBeCloseTo(elapsedAt1x / 2, 2);
+
+    // Pausing and scrubbing moves position cleanly and stays paused until Play
+    engine.pause();
+    const spokenBeforeScrub = harness.spoken.length;
+    engine.seekToProgress(0.25);
+    expect(engine.getState().status).toBe('paused');
+    expect(engine.getState().chunkIndex).toBe(1);
+    expect(harness.spoken.length).toBe(spokenBeforeScrub);
+
+    engine.resume();
+    expect(engine.getState().status).toBe('playing');
+    expect(engine.getState().chunkIndex).toBe(1);
+    expect(harness.spoken.length).toBe(spokenBeforeScrub + 1);
+
+    // Without boundary events, elapsed time advances smoothly over wall-clock ticks
+    nowMs += 2000;
+    expect(engine.getState().elapsedSec).toBeGreaterThan(0);
+
+    engine.dispose();
+  });
 });
 
 describe('read-aloud plugin lifecycle & DOM integration', () => {
@@ -608,5 +898,126 @@ describe('read-aloud plugin lifecycle & DOM integration', () => {
     expect(synthHarness.cancelSpy).toHaveBeenCalled();
 
     await manager.disposeAll();
+  });
+
+  it('attaches speaker button to the bottom action bar (not floating side options), avoids duplicates on re-renders, debounces speed slider, and scrubs via mini-player', async () => {
+    vi.useFakeTimers();
+    try {
+      const turn = document.createElement('ms-chat-turn');
+      const inner = document.createElement('div');
+      inner.setAttribute('data-turn-role', 'Model');
+
+      // Floating side hover options bar BEFORE reply body (must NOT receive speaker button)
+      const sideOptions = document.createElement('ms-chat-turn-options');
+      sideOptions.className = 'turn-options';
+      const sideMoreBtn = document.createElement('button');
+      sideMoreBtn.setAttribute('aria-label', 'More options');
+      sideMoreBtn.textContent = 'more_vert';
+      sideOptions.appendChild(sideMoreBtn);
+
+      const p1 = document.createElement('p');
+      p1.textContent = 'First detailed paragraph explaining the system architecture in full depth.';
+      const p2 = document.createElement('p');
+      p2.textContent = 'Second detailed paragraph explaining how the scrub timeline works cleanly.';
+
+      // Bottom action bar: Copy, More, Thumbs Up, Thumbs Down, 1:55 PM
+      const bottomBar = document.createElement('div');
+      bottomBar.className = 'turn-footer actions-container';
+      const copyBtn = document.createElement('button');
+      copyBtn.setAttribute('aria-label', 'Copy');
+      copyBtn.textContent = 'content_copy';
+      const thumbsUp = document.createElement('button');
+      thumbsUp.setAttribute('aria-label', 'Good response');
+      thumbsUp.textContent = 'thumb_up';
+      const thumbsDown = document.createElement('button');
+      thumbsDown.setAttribute('aria-label', 'Bad response');
+      thumbsDown.textContent = 'thumb_down';
+      const timeEl = document.createElement('span');
+      timeEl.className = 'turn-timestamp';
+      timeEl.textContent = '1:55 PM';
+      bottomBar.append(copyBtn, thumbsUp, thumbsDown, timeEl);
+
+      inner.append(sideOptions, p1, p2, bottomBar);
+      turn.appendChild(inner);
+      document.body.appendChild(turn);
+
+      const storage = new StorageManager(createMemoryBackend());
+      const bus = new EventBus();
+      const uiHarness = createMockUiHarness();
+      const bridge: MainBridgeClient = {
+        setFlag: vi.fn(),
+        setFlags: vi.fn(),
+        requestStats: vi.fn(),
+      };
+
+      const manager = new PluginManager({
+        bus,
+        bridge,
+        storage,
+        ui: uiHarness.ui,
+        adapter: aistudioAdapter,
+      });
+
+      manager.register(readAloudPlugin);
+      await manager.boot();
+
+      // Speaker button is mounted inside the bottom action bar (before timestamp), NOT inside ms-chat-turn-options
+      const speakerBtn = turn.querySelector<HTMLButtonElement>('button[data-aispp-turn-action="read-aloud"]');
+      expect(speakerBtn).not.toBeNull();
+      expect(bottomBar.contains(speakerBtn!)).toBe(true);
+      expect(sideOptions.contains(speakerBtn!)).toBe(false);
+      expect(speakerBtn!.nextElementSibling).toBe(timeEl);
+
+      // Simulated Angular DOM mutation/re-render never duplicates the speaker button
+      const extraNode = document.createElement('span');
+      extraNode.textContent = 'updated';
+      inner.appendChild(extraNode);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(turn.querySelectorAll('button[data-aispp-turn-action="read-aloud"]').length).toBe(1);
+
+      // Start playback via speaker button -> mini-player mounts with scrub slider + time readouts
+      speakerBtn!.click();
+      expect(uiHarness.toasts.length).toBe(0);
+      const dock = uiHarness.panels.get('read-aloud:player-dock');
+      expect(dock).toBeDefined();
+
+      const scrubSlider = dock!.querySelector<HTMLInputElement>('.aispp-ra-scrub-slider');
+      const speedSlider = dock!.querySelector<HTMLInputElement>('.aispp-ra-speed-mini');
+      const speedChip = dock!.querySelector<HTMLButtonElement>('.aispp-ra-chip-mono');
+      const times = dock!.querySelectorAll<HTMLSpanElement>('.aispp-ra-time');
+      expect(scrubSlider).not.toBeNull();
+      expect(speedSlider).not.toBeNull();
+      expect(times.length).toBe(2);
+      expect(times[1].textContent).not.toBe('0:00');
+
+      // Dragging speed slider updates readout immediately WITHOUT spamming speechSynthesis.cancel()
+      const cancelCallsBeforeDrag = synthHarness.cancelSpy.mock.calls.length;
+      speedSlider!.value = '1.35';
+      speedSlider!.dispatchEvent(new Event('input', { bubbles: true }));
+      speedSlider!.value = '1.45';
+      speedSlider!.dispatchEvent(new Event('input', { bubbles: true }));
+      expect(speedChip!.textContent).toBe('1.45x');
+      expect(synthHarness.cancelSpy.mock.calls.length).toBe(cancelCallsBeforeDrag);
+
+      // After 120ms idle, debounced rate commits once
+      await vi.advanceTimersByTimeAsync(130);
+      expect(synthHarness.cancelSpy.mock.calls.length).toBe(cancelCallsBeforeDrag + 1);
+      expect(synthHarness.spoken[synthHarness.spoken.length - 1].rate).toBe(1.45);
+
+      // Scrubbing via scrub slider seeks playback cleanly
+      scrubSlider!.value = '600';
+      scrubSlider!.dispatchEvent(new Event('input', { bubbles: true }));
+      scrubSlider!.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(synthHarness.spoken.length).toBeGreaterThanOrEqual(2);
+
+      // Disposing removes speaker button, style, and mini-player cleanly
+      await manager.setEnabled('read-aloud', false);
+      expect(turn.querySelectorAll('button[data-aispp-turn-action="read-aloud"]').length).toBe(0);
+      expect(uiHarness.panels.size).toBe(0);
+
+      await manager.disposeAll();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

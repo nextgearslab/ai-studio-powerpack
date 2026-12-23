@@ -1,10 +1,11 @@
 import type { ReadableTurnTextOptions, ReadableTurnTextResult } from './types';
 
-export const RESPONSE_JUNK_SELECTORS = [
+const EXPLICIT_JUNK_SELECTORS = [
   '[data-aispp-turn-action]',
   '[data-aispp-turn-fallback-bar]',
   '#aispp-shadow-host',
   '[data-aispp-root="1"]',
+  'ms-chat-turn-options',
   'ms-thought-chunk',
   '[class*="thought-chunk"]',
   '[class*="thought-container"]',
@@ -12,28 +13,32 @@ export const RESPONSE_JUNK_SELECTORS = [
   '[data-test-id*="thought" i]',
   'ms-grounding-sources',
   'ms-search-entry-point',
-  '[class*="grounding"]',
-  '[class*="citation"]',
+  'ms-search-suggestions',
+  'ms-grounding-attributions',
+  'ms-web-search-results',
+  'ms-source-chips',
+  'ms-grounding-chunk',
+  '[class*="grounding-source"]',
+  '[class*="grounding-attribution"]',
+  '[class*="grounding-chip"]',
+  '[class*="grounding-carousel"]',
+  '[class*="grounding-card"]',
+  '[class*="search-entry-point"]',
+  '[class*="search-suggestion"]',
+  '[class*="search-chip"]',
   '[class*="source-chip"]',
-  '[class*="turn-footer"]',
-  '[class*="model-turn-footer"]',
-  '[class*="actions-container"]',
-  '[class*="turn-options"]',
-  '[class*="turn-actions"]',
-  '[class*="role-label"]',
+  '[class*="sources-container"]',
+  '[class*="sources-list"]',
+  '[class*="web-search-queries"]',
+  '[class*="citation-chip"]',
+  '[class*="citation-pill"]',
+  '[class*="citation-badge"]',
+  '[class*="citation-number"]',
+  '[class*="citation-link"]',
+  '[class*="citation-list"]',
+  '[class*="citation-source"]',
   '.author-label',
-  '[class*="turn-header"]',
-  '[class*="turn-metadata"]',
-  '[class*="turn-badge"]',
-  '[class*="model-badge"]',
-  '[class*="status-badge"]',
-  '[class*="turn-timestamp"]',
-  '[class*="timestamp"]',
   'time',
-  '[class*="model-response-time"]',
-  '[class*="elapsed"]',
-  '[class*="code-block-header"]',
-  '[class*="code-header"]',
   '.code-block-decoration',
   'ms-code-block header',
   'ms-code-block mat-expansion-panel-header',
@@ -50,6 +55,31 @@ export const RESPONSE_JUNK_SELECTORS = [
   'svg',
   'style',
   'script',
+] as const;
+
+const AMBIENT_CHROME_SELECTORS = [
+  '[class*="turn-footer"]',
+  '[class*="model-turn-footer"]',
+  '[class*="actions-container"]',
+  '[class*="turn-options"]',
+  '[class*="turn-actions"]',
+  '[class*="role-label"]',
+  '[class*="turn-header"]',
+  '[class*="turn-metadata"]',
+  '[class*="turn-badge"]',
+  '[class*="model-badge"]',
+  '[class*="status-badge"]',
+  '[class*="turn-timestamp"]',
+  '[class*="timestamp"]',
+  '[class*="model-response-time"]',
+  '[class*="elapsed"]',
+  '[class*="code-block-header"]',
+  '[class*="code-header"]',
+] as const;
+
+export const RESPONSE_JUNK_SELECTORS = [
+  ...EXPLICIT_JUNK_SELECTORS,
+  ...AMBIENT_CHROME_SELECTORS,
 ] as const;
 
 const OUTER_WRAPPER_LANGS = new Set([
@@ -75,6 +105,7 @@ const CHROME_LINE_PATTERNS: RegExp[] = [
   /^(?:model|assistant|thought|thoughts|thinking)$/i,
   /^(?:<>\s*)?(?:markdown|md|text|txt|plain|code)$/i,
   /^(?:copy|content_copy|download|thumb_up|thumb_down|more_vert|more_horiz|expand_less|expand_more|check|edit|refresh|delete|close_fullscreen|open_in_full|code_blocks?)$/i,
+  /^(?:sources|google search suggestions|search suggestions|learn more)$/i,
   new RegExp(`^(?:thought for\\s+${COMPOUND_DURATION_PATTERN})$`, 'i'),
   new RegExp(`^${COMPOUND_DURATION_PATTERN}$`, 'i'),
   TIMESTAMP_DURATION_RE,
@@ -118,39 +149,113 @@ function isThoughtExpansionPanel(panel: Element): boolean {
   return /\bthought/i.test(cls) && !panel.querySelector('ms-code-block');
 }
 
+const PROSE_OR_CODE_DESCENDANT_SELECTOR =
+  'p, ul, ol, h1, h2, h3, h4, h5, h6, table, blockquote, ms-text-chunk, ms-cmark-node, ms-prompt-chunk, ms-code-block, pre';
+
+const PROSE_ONLY_DESCENDANT_SELECTOR =
+  'p, ul, ol, h1, h2, h3, h4, h5, h6, table, blockquote, ms-text-chunk, ms-cmark-node, ms-prompt-chunk';
+
+function containsSubstantiveProseOrCode(el: Element): boolean {
+  return Boolean(el.querySelector(PROSE_OR_CODE_DESCENDANT_SELECTOR));
+}
+
+function hasNonCodeProse(el: Element): boolean {
+  const proseNodes = Array.from(el.querySelectorAll(PROSE_ONLY_DESCENDANT_SELECTOR));
+  return proseNodes.some((node) => !node.closest('pre, ms-code-block'));
+}
+
+function isDomainOrCitationChipText(text: string): boolean {
+  const trimmed = text.replace(/\s+/g, ' ').trim();
+  if (!trimmed) return true;
+  if (/^(?:\[\d+(?:\s*[,–—-]\s*\d+)*\]|\d+)+$/.test(trimmed)) return true;
+  if (/^(?:[a-z0-9-]+\.)+[a-z]{2,12}$/i.test(trimmed)) return true;
+  if (/^(?:sources?|google search suggestions?|search suggestions?|learn more|web results?)$/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function isGroundingOrCitationChromeNode(el: Element): boolean {
+  if (containsSubstantiveProseOrCode(el)) return false;
+
+  const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+  if (isDomainOrCitationChipText(text)) return true;
+
+  // Container whose non-empty leaf elements are exclusively links/source chips/domain badges
+  const links = Array.from(el.querySelectorAll('a'));
+  if (links.length > 0) {
+    const clone = el.cloneNode(true) as Element;
+    clone.querySelectorAll('a, button, mat-icon, svg, img').forEach((n) => n.remove());
+    const leftover = (clone.textContent || '').replace(/[\s·•|,/:;-]+/g, ' ').trim();
+    if (!leftover || /^(?:sources?|google search suggestions?|search suggestions?|learn more)$/i.test(leftover)) {
+      const allLinksLookLikeSources = links.every((a) => {
+        const href = (a.getAttribute('href') || '').toLowerCase();
+        const label = (a.textContent || '').trim();
+        return (
+          href.includes('google.com/search') ||
+          href.includes('vertexaisearch.cloud.google.com') ||
+          isDomainOrCitationChipText(label) ||
+          a.matches('[class*="chip"], [class*="pill"], [class*="source"], [class*="grounding"], [class*="citation"]')
+        );
+      });
+      if (allLinksLookLikeSources) return true;
+    }
+  }
+
+  return false;
+}
+
 function isCodeBlockContainer(el: Element): boolean {
+  if (el.tagName === 'MS-CODE-BLOCK' || el.tagName === 'PRE') return true;
   return (
-    el.tagName === 'MS-CODE-BLOCK' ||
-    el.tagName === 'PRE' ||
-    (typeof el.className === 'string' && /\bcode-block\b/i.test(el.className))
+    el.classList.contains('code-block') &&
+    Boolean(el.querySelector('pre')) &&
+    !hasNonCodeProse(el)
   );
 }
 
 /**
- * Removes thought panels and UI chrome WITHOUT deleting collapsible code-block cards
- * (AI Studio wraps `ms-code-block` inside `mat-expansion-panel`).
+ * Removes thought panels, grounding/source bars, and UI chrome WITHOUT deleting
+ * reply prose or collapsible code-block cards (AI Studio wraps `ms-code-block`
+ * inside `mat-expansion-panel`).
  */
 export function stripResponseJunk(root: Element): void {
-  // 1. Remove thought expansion panels explicitly BEFORE generic class pruning
+  // 1. Remove thought expansion panels explicitly, and strip headers on collapsible code-block panels
   Array.from(root.querySelectorAll('mat-expansion-panel')).forEach((panel) => {
     if (isThoughtExpansionPanel(panel)) {
       panel.remove();
+      return;
+    }
+    if (panel.querySelector('ms-code-block, pre') && !hasNonCodeProse(panel)) {
+      panel.querySelectorAll('mat-expansion-panel-header').forEach((hdr) => {
+        if (!hdr.querySelector('pre, code, ms-code-block')) {
+          hdr.remove();
+        }
+      });
     }
   });
 
-  // 2. Remove code-block header/chrome bars safely (never remove a node holding <pre>/<code>)
+  // 2. Remove code-block header/chrome bars safely (never remove a node holding <pre>/<code> or prose)
   Array.from(
     root.querySelectorAll(
-      'ms-code-block [class*="header"], [class*="code-block"] mat-expansion-panel-header, [class*="code-block"] [class*="toolbar"], [class*="code-block"] [class*="actions"], [class*="code-block"] header'
+      'ms-code-block [class*="header"], .code-block mat-expansion-panel-header, .code-block [class*="toolbar"], .code-block [class*="actions"], .code-block header'
     )
   ).forEach((el) => {
-    if (!el.querySelector('pre, code, ms-code-block')) {
+    if (!el.querySelector('pre, code, ms-code-block') && !hasNonCodeProse(el)) {
       el.remove();
     }
   });
 
-  // 3. Remove generic thought elements only if they do not wrap code blocks
+  // 3. Remove dedicated grounding/search-suggestion bars & explicit non-content junk
+  root.querySelectorAll(EXPLICIT_JUNK_SELECTORS.join(',')).forEach((el) => {
+    if (!root.contains(el)) return;
+    if (isCodeBlockContainer(el)) return;
+    el.remove();
+  });
+
+  // 4. Remove generic thought elements ONLY if they do not wrap prose or code blocks
   Array.from(root.querySelectorAll('[class*="thought"]')).forEach((el) => {
+    if (!root.contains(el)) return;
     if (
       el.tagName === 'MS-THOUGHT-CHUNK' ||
       el.matches('[class*="thought-chunk"], [class*="thought-container"], [class*="thought-panel"], [data-test-id*="thought" i]')
@@ -158,19 +263,45 @@ export function stripResponseJunk(root: Element): void {
       el.remove();
       return;
     }
-    if (!el.querySelector('ms-code-block, pre')) {
+    if (!containsSubstantiveProseOrCode(el)) {
       el.remove();
     }
   });
 
-  // 4. Remove remaining non-content junk selectors (protecting anything containing <pre>/ms-code-block)
-  root.querySelectorAll(RESPONSE_JUNK_SELECTORS.join(',')).forEach((el) => {
+  // 5. Remove generic grounding/citation badges and source-chip rows WITHOUT ever nuking grounded prose
+  Array.from(root.querySelectorAll('[class*="grounding"], [class*="citation"]')).forEach((el) => {
     if (!root.contains(el)) return;
+    if (isCodeBlockContainer(el)) return;
+    if (isGroundingOrCitationChromeNode(el)) {
+      el.remove();
+    }
+  });
+
+  // 6. Remove trailing Google Search suggestion pill links / source-chip rows even if class names change
+  Array.from(root.querySelectorAll('a[href*="google.com/search"], a[href*="vertexaisearch.cloud.google.com"]')).forEach((link) => {
+    if (!root.contains(link)) return;
+    const parent = link.parentElement;
     if (
-      (el.matches('[class*="header"], [class*="toolbar"], [class*="actions"], [class*="turn-header"], [class*="turn-footer"]') &&
-        el.querySelector('ms-code-block, pre')) ||
-      isCodeBlockContainer(el)
+      parent &&
+      parent !== root &&
+      !containsSubstantiveProseOrCode(parent) &&
+      isGroundingOrCitationChromeNode(parent)
     ) {
+      parent.remove();
+      return;
+    }
+    if (
+      link.matches('[class*="chip"], [class*="pill"], [class*="suggestion"], [class*="source"], [class*="grounding"]') ||
+      isDomainOrCitationChipText(link.textContent || '')
+    ) {
+      link.remove();
+    }
+  });
+
+  // 7. Remove ambient chrome containers ONLY when they do not wrap reply prose or code blocks
+  root.querySelectorAll(AMBIENT_CHROME_SELECTORS.join(',')).forEach((el) => {
+    if (!root.contains(el)) return;
+    if (isCodeBlockContainer(el) || containsSubstantiveProseOrCode(el)) {
       return;
     }
     el.remove();
@@ -190,9 +321,17 @@ function readCodeElementText(container: Element): string {
 
 function collectOutermostCodeBlocks(root: Element): Element[] {
   const candidates = Array.from(
-    root.querySelectorAll('ms-code-block, [class*="code-block"], pre')
+    root.querySelectorAll('ms-code-block, pre, .code-block')
   ).filter((el) => {
-    if (!el.querySelector('pre, code') && el.tagName !== 'PRE') return false;
+    if (el.tagName === 'PRE') {
+      return readCodeElementText(el).trim().length > 0;
+    }
+    if (el.tagName === 'MS-CODE-BLOCK') {
+      if (!el.querySelector('pre, code')) return false;
+      return readCodeElementText(el).trim().length > 0;
+    }
+    // Generic `.code-block` wrapper must contain an actual <pre> and NEVER sibling prose
+    if (!el.querySelector('pre') || hasNonCodeProse(el)) return false;
     return readCodeElementText(el).trim().length > 0;
   });
 
@@ -474,10 +613,18 @@ function serializeBlock(node: Node, langHints?: Map<Element, string>): string {
     return serializeInline(el);
   }
 
-  // Generic container (div, section, article, span, etc.)
-  const hasBlockChild = Array.from(el.children).some((c) =>
-    /^(DIV|P|PRE|MS-CODE-BLOCK|UL|OL|TABLE|BLOCKQUOTE|H[1-6]|SECTION|ARTICLE|HR)$/.test(c.tagName)
-  );
+  // Generic container (div, section, article, custom Angular elements like ms-prompt-chunk / ms-text-chunk / ms-cmark-node)
+  const hasBlockChild =
+    Array.from(el.children).some(
+      (c) =>
+        /^(DIV|P|PRE|MS-CODE-BLOCK|UL|OL|TABLE|BLOCKQUOTE|H[1-6]|SECTION|ARTICLE|HR)$/.test(c.tagName) ||
+        c.tagName.includes('-')
+    ) ||
+    Boolean(
+      el.querySelector(
+        'div, p, pre, ms-code-block, ul, ol, table, blockquote, h1, h2, h3, h4, h5, h6, section, article, hr'
+      )
+    );
   if (hasBlockChild) {
     return `${Array.from(el.childNodes)
       .map((child) => serializeBlock(child, langHints))
@@ -682,9 +829,11 @@ export function extractReadableTurnText(
   const skipCodeBlocks = opts.skipCodeBlocks ?? true;
   const announceSkippedCode = opts.announceSkippedCode ?? false;
 
-  const clone = turnEl.cloneNode(true) as Element;
+  // Always scope to the full model turn root so we never extract an empty sub-container
+  const rootEl = turnEl.closest('ms-chat-turn') || turnEl;
+  const clone = rootEl.cloneNode(true) as Element;
 
-  // Strip thought panels, timestamps, badges, buttons, icons, and code block chrome headers
+  // Strip thought panels, grounding/source rows, timestamps, badges, buttons, icons, and code block chrome headers
   stripResponseJunk(clone);
 
   const codeBlocks = collectOutermostCodeBlocks(clone);

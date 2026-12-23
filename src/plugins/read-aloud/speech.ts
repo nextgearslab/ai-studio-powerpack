@@ -20,6 +20,7 @@ export const MIN_RATE = 0.75;
 export const MAX_RATE = 2.0;
 export const MIN_PITCH = 0.7;
 export const MAX_PITCH = 1.4;
+export const BASE_CHARS_PER_SEC = 15;
 
 export interface NormalizeMarkdownOptions {
   skipCodeBlocks?: boolean;
@@ -29,6 +30,24 @@ export interface NormalizeMarkdownOptions {
 export interface ChunkOptions {
   targetMaxChars?: number;
   hardMaxChars?: number;
+}
+
+export interface ChunkTimingSegment {
+  index: number;
+  charLength: number;
+  startChar: number;
+  endChar: number;
+}
+
+export interface SpeechTimeline {
+  segments: ChunkTimingSegment[];
+  totalChars: number;
+}
+
+export interface SeekTarget {
+  chunkIndex: number;
+  charOffset: number;
+  globalChar: number;
 }
 
 export interface RankedVoice {
@@ -45,17 +64,22 @@ export interface SpeechPlaybackState {
   status: PlaybackStatus;
   chunkIndex: number;
   totalChunks: number;
+  chunkCharOffset: number;
   currentChunkText: string;
   rate: number;
   pitch: number;
   voiceURI: string;
   previewing: boolean;
+  elapsedSec: number;
+  totalDurationSec: number;
+  progress: number;
 }
 
 export interface SpeechEngineDeps {
   synth?: SpeechSynthesis | null;
   UtteranceCtor?: typeof SpeechSynthesisUtterance | null;
   getUserLocale?: () => string;
+  now?: () => number;
 }
 
 export function clampRate(rate: number): number {
@@ -72,6 +96,108 @@ export function formatSpeedLabel(rate: number): string {
   const clamped = clampRate(rate);
   const fixed = clamped.toFixed(2).replace(/(\.\d)0$/, '$1');
   return `${fixed}x`;
+}
+
+export function formatDuration(seconds: number): string {
+  const totalSec = Math.max(0, Math.round(Number.isFinite(seconds) ? seconds : 0));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const secStr = String(secs).padStart(2, '0');
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${secStr}`;
+  }
+  return `${mins}:${secStr}`;
+}
+
+export function estimateDurationSec(charCount: number, rate: number): number {
+  if (!Number.isFinite(charCount) || charCount <= 0) return 0;
+  return charCount / (BASE_CHARS_PER_SEC * clampRate(rate));
+}
+
+export function buildSpeechTimeline(chunks: readonly string[]): SpeechTimeline {
+  const segments: ChunkTimingSegment[] = [];
+  let cursor = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const charLength = Math.max(1, chunks[i].length);
+    segments.push({
+      index: i,
+      charLength,
+      startChar: cursor,
+      endChar: cursor + charLength,
+    });
+    cursor += charLength;
+  }
+  return { segments, totalChars: cursor };
+}
+
+/**
+ * Aligns a character offset safely to a word start so speech never slices a word in half
+ * and always leaves non-empty text remaining in the chunk.
+ */
+export function alignToWordStart(text: string, rawOffset: number): number {
+  if (!text || !Number.isFinite(rawOffset) || rawOffset <= 0) return 0;
+  const len = text.length;
+  let idx = Math.min(Math.floor(rawOffset), len - 1);
+
+  const findPrevWordStart = (from: number): number => {
+    let i = Math.min(from, len - 1);
+    while (i > 0 && /\s/.test(text[i])) i--;
+    while (i > 0 && !/\s/.test(text[i - 1])) i--;
+    return Math.max(0, i);
+  };
+
+  // If landing on whitespace, step forward to next word; if only trailing whitespace remains, step back to last word
+  if (/\s/.test(text[idx])) {
+    let next = idx;
+    while (next < len && /\s/.test(text[next])) next++;
+    if (next < len) return next;
+    return findPrevWordStart(idx);
+  }
+
+  // If landing mid-word, step back to the beginning of this word
+  while (idx > 0 && !/\s/.test(text[idx - 1])) {
+    idx--;
+  }
+
+  if (text.slice(idx).trim().length === 0) {
+    return findPrevWordStart(idx);
+  }
+  return idx;
+}
+
+export function resolveSeekTarget(
+  timeline: SpeechTimeline,
+  chunks: readonly string[],
+  ratio: number
+): SeekTarget {
+  if (timeline.segments.length === 0 || timeline.totalChars <= 0) {
+    return { chunkIndex: 0, charOffset: 0, globalChar: 0 };
+  }
+
+  const clampedRatio = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
+  const targetGlobal = Math.min(
+    timeline.totalChars - 1,
+    Math.floor(clampedRatio * timeline.totalChars)
+  );
+
+  let matched = timeline.segments[timeline.segments.length - 1];
+  for (const seg of timeline.segments) {
+    if (targetGlobal >= seg.startChar && targetGlobal < seg.endChar) {
+      matched = seg;
+      break;
+    }
+  }
+
+  const chunkText = chunks[matched.index] ?? '';
+  const rawOffset = targetGlobal - matched.startChar;
+  const charOffset = rawOffset <= 0 ? 0 : alignToWordStart(chunkText, rawOffset);
+
+  return {
+    chunkIndex: matched.index,
+    charOffset,
+    globalChar: matched.startChar + charOffset,
+  };
 }
 
 function formatBareUrlForSpeech(rawUrl: string): string {
@@ -123,8 +249,8 @@ export function normalizeMarkdownForSpeech(
   // 4. Bare URLs -> clean domain or "link"
   text = text.replace(/\bhttps?:\/\/[^\s<>()]+/gi, (url) => formatBareUrlForSpeech(url));
 
-  // 5. Citations like [1] or [1, 2]
-  text = text.replace(/\[\d+(?:\s*,\s*\d+)*\]/g, '');
+  // 5. Inline bracketed footnote citations like [1], [11][13], [11, 13], [11-13], [5]. -> .
+  text = text.replace(/(?:[ \t]*\[\d+(?:\s*[,–—-]\s*\d+)*\])+/g, '');
 
   // 6. Process line-by-line for headings, tables, blockquotes, horizontal rules, and bullets
   const lines = text.split('\n');
@@ -190,10 +316,11 @@ export function normalizeMarkdownForSpeech(
     .replace(/(^|[^\w*])\*([^*\n]+)\*(?!\*)/g, '$1$2')
     .replace(/(^|[^\w])_([^_\n]+)_(?![\w])/g, '$1$2');
 
-  // 9. Remove leftover stray markdown tokens & collapse whitespace
+  // 9. Remove leftover stray markdown tokens & collapse whitespace cleanly around punctuation
   text = text
     .replace(/[*`~#]+/g, '')
     .replace(/[ \t]+/g, ' ')
+    .replace(/[ \t]+([.,;:!?])/g, '$1')
     .replace(/ *\n */g, '\n')
     .replace(/\n{2,}/g, '\n')
     .trim();
@@ -486,10 +613,16 @@ export class SpeechEngine {
   private readonly synth: SpeechSynthesis | null;
   private readonly UtteranceCtor: typeof SpeechSynthesisUtterance | null;
   private readonly getUserLocale: () => string;
+  private readonly now: () => number;
 
   private voices: SpeechSynthesisVoice[] = [];
   private chunks: string[] = [];
+  private timeline: SpeechTimeline = { segments: [], totalChars: 0 };
   private chunkIndex = 0;
+  private chunkCharOffset = 0;
+  private hasBoundaryForUtterance = false;
+  private utteranceStartedAtMs: number | null = null;
+  private displayBaseExtraChars = 0;
   private status: PlaybackStatus = 'idle';
   private rate: number = DEFAULT_READ_ALOUD_SETTINGS.rate;
   private pitch: number = DEFAULT_READ_ALOUD_SETTINGS.pitch;
@@ -519,6 +652,7 @@ export class SpeechEngine {
           ? window.SpeechSynthesisUtterance
           : null;
     this.getUserLocale = deps.getUserLocale ?? getDefaultUserLocale;
+    this.now = deps.now ?? (() => Date.now());
 
     this.initVoiceLoading();
   }
@@ -527,16 +661,30 @@ export class SpeechEngine {
     return Boolean(this.synth && this.UtteranceCtor);
   }
 
+  getTimeline(): SpeechTimeline {
+    return this.timeline;
+  }
+
   getState(): SpeechPlaybackState {
+    const totalChars = this.timeline.totalChars;
+    const totalDurationSec = estimateDurationSec(totalChars, this.rate);
+    const currentGlobalChar = this.getCurrentGlobalChar();
+    const elapsedSec = Math.min(totalDurationSec, estimateDurationSec(currentGlobalChar, this.rate));
+    const progress = totalChars > 0 ? Math.max(0, Math.min(1, currentGlobalChar / totalChars)) : 0;
+
     return {
       status: this.status,
       chunkIndex: this.chunkIndex,
       totalChunks: this.chunks.length,
+      chunkCharOffset: this.chunkCharOffset,
       currentChunkText: this.chunks[this.chunkIndex] ?? '',
       rate: this.rate,
       pitch: this.pitch,
       voiceURI: this.voiceURI,
       previewing: this.previewing,
+      elapsedSec,
+      totalDurationSec,
+      progress,
     };
   }
 
@@ -569,7 +717,7 @@ export class SpeechEngine {
     return () => this.voiceListeners.delete(listener);
   }
 
-  play(chunks: string[], startIndex = 0): boolean {
+  play(chunks: string[], startIndex = 0, startCharOffset = 0): boolean {
     if (this.disposed || !this.synth || !this.UtteranceCtor) return false;
     const cleanChunks = chunks.map((c) => c.trim()).filter(Boolean);
     if (cleanChunks.length === 0) return false;
@@ -577,7 +725,12 @@ export class SpeechEngine {
     this.stopPreviewInternal(false);
     this.activeSessionToken++;
     this.chunks = cleanChunks;
+    this.timeline = buildSpeechTimeline(cleanChunks);
     this.chunkIndex = Math.max(0, Math.min(cleanChunks.length - 1, Math.floor(startIndex)));
+    this.chunkCharOffset = alignToWordStart(cleanChunks[this.chunkIndex], startCharOffset);
+    this.hasBoundaryForUtterance = false;
+    this.utteranceStartedAtMs = null;
+    this.displayBaseExtraChars = 0;
     this.status = 'playing';
     this.restartOnResume = false;
 
@@ -589,11 +742,13 @@ export class SpeechEngine {
 
   pause(): void {
     if (this.disposed || this.status !== 'playing') return;
+    this.displayBaseExtraChars = this.computeWithinChunkExtraChars();
+    this.utteranceStartedAtMs = null;
     this.status = 'paused';
 
     const voice = this.resolveCurrentVoice();
     // Chrome online/remote voices often stall permanently after synth.pause();
-    // cancel & replay the short current sentence cleanly on resume instead.
+    // cancel & replay from the saved chunk/word offset cleanly on resume instead.
     if (voice && !voice.localService) {
       this.activeSessionToken++;
       this.restartOnResume = true;
@@ -630,14 +785,16 @@ export class SpeechEngine {
     ) {
       try {
         this.synth.resume();
+        this.utteranceStartedAtMs = this.now();
         this.emitState();
         return;
       } catch {
-        // Fall through to clean re-speak of current chunk
+        // Fall through to clean re-speak from saved chunk/word offset
       }
     }
 
     this.restartOnResume = false;
+    this.displayBaseExtraChars = 0;
     this.activeSessionToken++;
     this.safeCancel();
     this.speakCurrentChunk();
@@ -647,7 +804,7 @@ export class SpeechEngine {
   prevChunk(): void {
     if (this.disposed || this.chunks.length === 0 || this.status === 'idle') return;
     const nextIdx = Math.max(0, this.chunkIndex - 1);
-    this.jumpToChunk(nextIdx);
+    this.jumpToPosition(nextIdx, 0);
   }
 
   nextChunk(): void {
@@ -656,7 +813,20 @@ export class SpeechEngine {
       this.stop();
       return;
     }
-    this.jumpToChunk(this.chunkIndex + 1);
+    this.jumpToPosition(this.chunkIndex + 1, 0);
+  }
+
+  seekToProgress(ratio: number): void {
+    if (this.disposed || this.chunks.length === 0 || this.status === 'idle') return;
+    const target = resolveSeekTarget(this.timeline, this.chunks, ratio);
+    this.jumpToPosition(target.chunkIndex, target.charOffset);
+  }
+
+  seekToTime(targetSec: number): void {
+    if (this.disposed || this.chunks.length === 0 || this.status === 'idle') return;
+    const totalSec = estimateDurationSec(this.timeline.totalChars, this.rate);
+    const ratio = totalSec > 0 ? targetSec / totalSec : 0;
+    this.seekToProgress(ratio);
   }
 
   stop(): void {
@@ -665,10 +835,7 @@ export class SpeechEngine {
     this.activeSessionToken++;
     this.previewToken++;
     this.previewing = false;
-    this.status = 'idle';
-    this.chunks = [];
-    this.chunkIndex = 0;
-    this.restartOnResume = false;
+    this.resetPlaybackToIdle();
     this.safeCancel();
     if (wasActive) {
       this.emitState();
@@ -732,8 +899,10 @@ export class SpeechEngine {
   ): boolean {
     if (this.disposed || !this.synth || !this.UtteranceCtor) return false;
 
-    // Pause active playback cleanly without losing chunks or chunkIndex
+    // Pause active playback cleanly without losing chunks, chunkIndex, or word offset
     if (this.status === 'playing') {
+      this.displayBaseExtraChars = this.computeWithinChunkExtraChars();
+      this.utteranceStartedAtMs = null;
       this.activeSessionToken++;
       this.status = 'paused';
       this.restartOnResume = true;
@@ -783,9 +952,7 @@ export class SpeechEngine {
     this.activeSessionToken++;
     this.previewToken++;
     this.previewing = false;
-    this.status = 'idle';
-    this.chunks = [];
-    this.chunkIndex = 0;
+    this.resetPlaybackToIdle();
 
     for (const id of this.retryTimerIds) {
       window.clearTimeout(id);
@@ -861,21 +1028,58 @@ export class SpeechEngine {
     return resolveVoice(this.voices, this.voiceURI, this.getUserLocale());
   }
 
+  private computeWithinChunkExtraChars(): number {
+    const seg = this.timeline.segments[this.chunkIndex];
+    if (!seg) return 0;
+    const maxExtra = Math.max(0, seg.charLength - this.chunkCharOffset - 1);
+    if (this.hasBoundaryForUtterance) return 0;
+    let extra = this.displayBaseExtraChars;
+    if (this.status === 'playing' && this.utteranceStartedAtMs !== null) {
+      const elapsedSec = Math.max(0, (this.now() - this.utteranceStartedAtMs) / 1000);
+      extra += elapsedSec * BASE_CHARS_PER_SEC * clampRate(this.rate);
+    }
+    return Math.min(maxExtra, extra);
+  }
+
+  private getCurrentGlobalChar(): number {
+    if (this.status === 'idle' || this.timeline.totalChars <= 0) return 0;
+    const seg = this.timeline.segments[this.chunkIndex];
+    if (!seg) return 0;
+    const withinChunk = Math.min(
+      seg.charLength,
+      this.chunkCharOffset + this.computeWithinChunkExtraChars()
+    );
+    return Math.min(this.timeline.totalChars, seg.startChar + withinChunk);
+  }
+
   private applyLiveVoiceParamChange(): void {
     if (this.status === 'playing') {
+      const currentChunk = this.chunks[this.chunkIndex] ?? '';
+      this.chunkCharOffset = alignToWordStart(currentChunk, this.chunkCharOffset);
+      this.displayBaseExtraChars = 0;
       this.activeSessionToken++;
       this.restartOnResume = false;
       this.safeCancel();
       this.speakCurrentChunk();
     } else if (this.status === 'paused') {
+      // Preserve exact chunkIndex & chunkCharOffset while paused; cancel any stale paused utterance
+      // so hitting Play resumes cleanly from this exact position with the new voice/rate/pitch.
+      this.activeSessionToken++;
       this.restartOnResume = true;
+      this.safeCancel();
     }
     this.emitState();
   }
 
-  private jumpToChunk(nextIdx: number): void {
+  private jumpToPosition(nextIdx: number, charOffset: number): void {
     this.stopPreviewInternal(false);
-    this.chunkIndex = nextIdx;
+    const clampedIdx = Math.max(0, Math.min(this.chunks.length - 1, nextIdx));
+    const chunkText = this.chunks[clampedIdx] ?? '';
+    this.chunkIndex = clampedIdx;
+    this.chunkCharOffset = alignToWordStart(chunkText, charOffset);
+    this.hasBoundaryForUtterance = false;
+    this.utteranceStartedAtMs = null;
+    this.displayBaseExtraChars = 0;
     this.activeSessionToken++;
 
     if (this.status === 'playing') {
@@ -890,21 +1094,38 @@ export class SpeechEngine {
     this.emitState();
   }
 
+  private resetPlaybackToIdle(): void {
+    this.status = 'idle';
+    this.chunks = [];
+    this.timeline = { segments: [], totalChars: 0 };
+    this.chunkIndex = 0;
+    this.chunkCharOffset = 0;
+    this.hasBoundaryForUtterance = false;
+    this.utteranceStartedAtMs = null;
+    this.displayBaseExtraChars = 0;
+    this.restartOnResume = false;
+  }
+
   private speakCurrentChunk(): void {
     if (this.disposed || !this.synth || !this.UtteranceCtor) return;
     if (this.status !== 'playing') return;
 
     if (this.chunkIndex >= this.chunks.length) {
-      this.status = 'idle';
-      this.chunks = [];
-      this.chunkIndex = 0;
+      this.resetPlaybackToIdle();
       this.emitState();
       return;
     }
 
     const token = this.activeSessionToken;
-    const text = this.chunks[this.chunkIndex];
-    const utter = new this.UtteranceCtor(text);
+    const fullText = this.chunks[this.chunkIndex];
+    const baseOffset = alignToWordStart(fullText, this.chunkCharOffset);
+    this.chunkCharOffset = baseOffset;
+    this.hasBoundaryForUtterance = false;
+    this.displayBaseExtraChars = 0;
+    this.utteranceStartedAtMs = this.now();
+
+    const textToSpeak = baseOffset > 0 ? fullText.slice(baseOffset) : fullText;
+    const utter = new this.UtteranceCtor(textToSpeak);
     const voice = this.resolveCurrentVoice();
     if (voice) {
       utter.voice = voice;
@@ -913,16 +1134,34 @@ export class SpeechEngine {
     utter.rate = this.rate;
     utter.pitch = this.pitch;
 
+    utter.onboundary = (ev) => {
+      if (this.disposed || token !== this.activeSessionToken || this.status !== 'playing') return;
+      const boundaryEv = ev as SpeechSynthesisEvent | undefined;
+      if (!boundaryEv || typeof boundaryEv.charIndex !== 'number' || boundaryEv.charIndex < 0) {
+        return;
+      }
+      if (boundaryEv.name && boundaryEv.name !== 'word' && boundaryEv.name !== 'sentence') {
+        return;
+      }
+      const absOffset = Math.min(fullText.length - 1, baseOffset + boundaryEv.charIndex);
+      this.chunkCharOffset = alignToWordStart(fullText, absOffset);
+      this.hasBoundaryForUtterance = true;
+      this.displayBaseExtraChars = 0;
+      this.emitState();
+    };
+
     utter.onend = () => {
       if (this.disposed || token !== this.activeSessionToken || this.status !== 'playing') return;
       if (this.chunkIndex + 1 < this.chunks.length) {
         this.chunkIndex++;
+        this.chunkCharOffset = 0;
+        this.hasBoundaryForUtterance = false;
+        this.displayBaseExtraChars = 0;
+        this.utteranceStartedAtMs = null;
         this.speakCurrentChunk();
         this.emitState();
       } else {
-        this.status = 'idle';
-        this.chunks = [];
-        this.chunkIndex = 0;
+        this.resetPlaybackToIdle();
         this.emitState();
       }
     };
@@ -933,12 +1172,14 @@ export class SpeechEngine {
       if (errCode === 'canceled' || errCode === 'interrupted') return;
       if (this.chunkIndex + 1 < this.chunks.length) {
         this.chunkIndex++;
+        this.chunkCharOffset = 0;
+        this.hasBoundaryForUtterance = false;
+        this.displayBaseExtraChars = 0;
+        this.utteranceStartedAtMs = null;
         this.speakCurrentChunk();
         this.emitState();
       } else {
-        this.status = 'idle';
-        this.chunks = [];
-        this.chunkIndex = 0;
+        this.resetPlaybackToIdle();
         this.emitState();
       }
     };

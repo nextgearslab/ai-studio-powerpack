@@ -702,6 +702,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const TURN_ACTION_STYLE_CSS = `
 .aispp-turn-action-btn {
+  position: static;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -757,10 +758,13 @@ html.dark-theme .aispp-turn-action-btn.is-active,
   pointer-events: none;
 }
 .aispp-turn-fallback-bar {
+  position: static;
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   gap: 4px;
-  margin-top: 6px;
+  margin-top: 8px;
+  padding: 2px 0;
 }
 `;
 
@@ -825,6 +829,39 @@ function applyTurnActionButtonState(
   }
   btn.classList.toggle('is-active', Boolean(state.active));
   btn.classList.toggle('is-paused', Boolean(state.active && state.paused));
+}
+
+function findTrailingTimestampChild(bar: HTMLElement): Element | null {
+  const children = Array.from(bar.children);
+  for (let i = children.length - 1; i >= 0; i--) {
+    const child = children[i];
+    if (child.hasAttribute('data-aispp-turn-action')) continue;
+    if (child.tagName === 'TIME' || child.matches('[class*="timestamp"]')) {
+      return child;
+    }
+    const txt = (child.textContent || '').trim();
+    if (
+      child.querySelector('button') === null &&
+      /^\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?$/i.test(txt)
+    ) {
+      return child;
+    }
+    break;
+  }
+  return null;
+}
+
+function insertActionButtonIntoBar(targetBar: HTMLElement, btn: HTMLButtonElement): void {
+  const trailingTime = findTrailingTimestampChild(targetBar);
+  if (trailingTime) {
+    if (btn.parentElement !== targetBar || btn.nextElementSibling !== trailingTime) {
+      targetBar.insertBefore(btn, trailingTime);
+    }
+    return;
+  }
+  if (btn.parentElement !== targetBar) {
+    targetBar.appendChild(btn);
+  }
 }
 
 function isOwnTurnMutationNode(node: Node, actionId: string): boolean {
@@ -925,15 +962,14 @@ export function mountModelTurnActionButtons(
         btn.setAttribute('data-aispp-turn-action', actionId);
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
-          onClick(turn, btn!);
+          const liveTurn = btn!.closest('ms-chat-turn') || turnRoot;
+          onClick(liveTurn, btn!);
         });
       }
 
-      if (btn.parentElement !== targetBar) {
-        targetBar.appendChild(btn);
-      }
+      insertActionButtonIntoBar(targetBar, btn);
 
-      applyTurnActionButtonState(btn, getState(turn));
+      applyTurnActionButtonState(btn, getState(turnRoot));
     }
   };
 
