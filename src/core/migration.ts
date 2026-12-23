@@ -29,17 +29,23 @@ export interface MigrationReport {
  * into chrome.storage.local. Guarded by `aispp:migrated_v1`.
  */
 export async function runMigrationIfNeeded(storage: StorageManager): Promise<MigrationReport> {
-  const alreadyMigrated = await storage.get<boolean>(STORAGE_KEYS.MIGRATED_V1, false);
-  if (alreadyMigrated) {
+  const migratedRead = await storage.getWithStatus<boolean>(STORAGE_KEYS.MIGRATED_V1);
+  if (migratedRead.status !== 'ok' || (migratedRead.found && migratedRead.value)) {
     return { ran: false, migratedSources: [] };
   }
 
   const migratedSources: string[] = [];
   const batch: Record<string, unknown> = {};
-  const enabledOverrides: Record<string, boolean> = await storage.get<Record<string, boolean>>(
-    STORAGE_KEYS.ENABLED_MAP,
-    {}
+  const enabledRead = await storage.getWithStatus<Record<string, boolean>>(
+    STORAGE_KEYS.ENABLED_MAP
   );
+  if (enabledRead.status !== 'ok') {
+    return { ran: false, migratedSources: [] };
+  }
+  const enabledOverrides: Record<string, boolean> =
+    enabledRead.found && enabledRead.value && typeof enabledRead.value === 'object'
+      ? { ...enabledRead.value }
+      : {};
 
   // 1. Legacy AI Studio Config Save (splits into `config-save` + `draft-guard`)
   const legacyConfig = safeReadLocalJson<{
@@ -117,10 +123,39 @@ export async function runMigrationIfNeeded(storage: StorageManager): Promise<Mig
   }
 
   // 5. Optional Usage Meter state if previously stored in localStorage
-  const legacyMeter = safeReadLocalJson<Record<string, unknown>>(LEGACY_KEYS.USAGE_METER);
-  if (legacyMeter && typeof legacyMeter === 'object' && !Array.isArray(legacyMeter)) {
-    migratedSources.push(LEGACY_KEYS.USAGE_METER);
-    batch[STORAGE_KEYS.dataKey('usage-meter', 'state')] = legacyMeter;
+  // Never overwrite an already-populated chrome.storage.local usage-meter state,
+  // and if legacy JSON fails to parse, preserve the raw string in a timestamped backup key.
+  let rawLegacyMeter: string | null = null;
+  try {
+    rawLegacyMeter = localStorage.getItem(LEGACY_KEYS.USAGE_METER);
+  } catch {
+    rawLegacyMeter = null;
+  }
+  if (rawLegacyMeter) {
+    const meterKey = STORAGE_KEYS.dataKey('usage-meter', 'state');
+    const existingMeter = await storage.getWithStatus<unknown>(meterKey);
+    if (existingMeter.status === 'ok' && !existingMeter.found) {
+      try {
+        const parsed: unknown = JSON.parse(rawLegacyMeter);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          migratedSources.push(LEGACY_KEYS.USAGE_METER);
+          batch[meterKey] = parsed;
+        } else {
+          const backupKey = STORAGE_KEYS.dataKey('usage-meter', `state_backup_${Date.now()}`);
+          batch[backupKey] = rawLegacyMeter;
+          console.error(
+            `[AI Studio Powerpack] Legacy usage-meter migration payload was not an object; preserved raw backup under "${backupKey}".`
+          );
+        }
+      } catch (err) {
+        const backupKey = STORAGE_KEYS.dataKey('usage-meter', `state_backup_${Date.now()}`);
+        batch[backupKey] = rawLegacyMeter;
+        console.error(
+          `[AI Studio Powerpack] Failed to parse legacy usage-meter JSON during migration; preserved raw backup under "${backupKey}":`,
+          err
+        );
+      }
+    }
   }
 
   if (Object.keys(enabledOverrides).length > 0) {

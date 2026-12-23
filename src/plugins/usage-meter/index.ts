@@ -1,3 +1,4 @@
+import { StorageMutationAbort } from '../../core/storage';
 import type {
   HookStatsSnapshot,
   NetRpcCompleteEvent,
@@ -11,7 +12,7 @@ import {
   newBucket,
   recomputeLearnedCapsFromLockouts,
 } from './analytics';
-import { UsageMeterDashboard } from './dashboard';
+import { UsageMeterDashboard, type MutateStateOptions } from './dashboard';
 import { exportDailyCsv } from './exporter';
 import { UsageMeterHud, type DashboardTab } from './hud';
 import {
@@ -26,7 +27,12 @@ import {
   parseCountTokensResponse,
   safeParseStreamingJson,
 } from './parsers';
-import { createEmptyMeterState, normalizeMeterState, normalizeModel } from './pricing';
+import {
+  createEmptyMeterState,
+  normalizeMeterState,
+  normalizeModel,
+  parseAndValidateMeterState,
+} from './pricing';
 import { USAGE_METER_CSS } from './styles';
 import { fmtM, getPacificParts, getResetCountdown, uid, weekdayLabelFromDayStr } from './timezone';
 import type {
@@ -136,6 +142,13 @@ class UsageMeterController {
   private hud: UsageMeterHud | null = null;
   private dashboard: UsageMeterDashboard | null = null;
 
+  private initLoadPromise: Promise<void> | null = null;
+  private stateHydrated = false;
+  private hydrationFailed = false;
+  private storageCorrupted = false;
+  private corruptedBackupSaved = false;
+  private invalidatedNoticeShown = false;
+
   private readonly debugLog: DebugWireEntry[] = [];
   private hookStats: MeterHookStats = {
     fetchCalls: 0,
@@ -201,9 +214,48 @@ class UsageMeterController {
 
   async init(ctx: PluginContext<UsageMeterPluginSettings>): Promise<void> {
     this.ctx = ctx;
-    this.pluginSettings = await ctx.storage.getSettings();
-    const stored = await ctx.storage.getData<UsageMeterState | null>(STATE_DATA_KEY, null);
-    this.appState = normalizeMeterState(stored);
+    this.stateHydrated = false;
+    this.hydrationFailed = false;
+    this.storageCorrupted = false;
+    this.corruptedBackupSaved = false;
+    this.invalidatedNoticeShown = false;
+
+    const loadTask = (async () => {
+      this.pluginSettings = await ctx.storage.getSettings();
+      const read = await ctx.storage.getDataWithStatus<unknown>(STATE_DATA_KEY);
+      if (read.status === 'invalidated') {
+        this.hydrationFailed = true;
+        this.notifyContextInvalidatedOnce();
+        return;
+      }
+      if (read.status === 'error') {
+        this.hydrationFailed = true;
+        ctx.logger.error(
+          'Failed to read stored usage-meter state; keeping writes paused to avoid overwriting existing data.',
+          read.error
+        );
+        return;
+      }
+      if (!read.found) {
+        this.appState = createEmptyMeterState();
+        this.stateHydrated = true;
+        return;
+      }
+      const parsed = parseAndValidateMeterState(read.value);
+      if (!parsed.ok) {
+        this.storageCorrupted = true;
+        await this.backupCorruptedRaw(read.value, parsed.reason);
+        return;
+      }
+      this.appState = parsed.state;
+      this.stateHydrated = true;
+    })();
+
+    this.initLoadPromise = loadTask;
+    await loadTask;
+    if (this.initLoadPromise === loadTask) {
+      this.initLoadPromise = null;
+    }
 
     this.locationChatIdAtLastRouteEvent = ctx.adapter.selectors.getCurrentChatId();
     this.currentChatId = this.locationChatIdAtLastRouteEvent;
@@ -215,10 +267,24 @@ class UsageMeterController {
     ctx.bridge.requestStats();
 
     // Cross-tab sync: update shared usage totals, turns, and lockouts without overwriting tabModel
-    ctx.storage.onDataChange<UsageMeterState>(STATE_DATA_KEY, (next) => {
-      if (!next) return;
-      this.appState = normalizeMeterState(next);
-      this.scheduleUiRefresh();
+    ctx.storage.onDataChange<unknown>(STATE_DATA_KEY, (next) => {
+      if (next === undefined || next === null) return;
+      const parsed = parseAndValidateMeterState(next);
+      if (!parsed.ok) {
+        ctx.logger.error(
+          `Ignored malformed usage-meter storage update (${parsed.reason}); preserving in-memory state.`
+        );
+        return;
+      }
+      this.appState = parsed.state;
+      this.stateHydrated = true;
+      this.hydrationFailed = false;
+      this.storageCorrupted = false;
+      if (this.dashboard?.isOpen()) {
+        this.renderUiNow();
+      } else {
+        this.scheduleUiRefresh();
+      }
     });
 
     // Bridge network events from MAIN world
@@ -292,12 +358,13 @@ class UsageMeterController {
       getState: () => this.appState,
       getDebugLog: () => this.debugLog,
       getHookStats: () => this.hookStats,
-      mutateState: (fn) => this.mutateState(fn),
+      mutateState: (fn, opts) => this.mutateState(fn, opts),
       recordManualLockout: (model) => {
-        this.recordLockoutEvent({
+        void this.recordLockoutEvent({
           model,
           triggerSource: 'manual',
           autoConfirm: true,
+          forceSave: true,
           reasonText: 'Manual limit snapshot',
         });
       },
@@ -426,6 +493,13 @@ class UsageMeterController {
     this.hud = null;
     this.dashboard = null;
     this.ctx = null;
+    this.initLoadPromise = null;
+    this.stateHydrated = false;
+    this.hydrationFailed = false;
+    this.storageCorrupted = false;
+    this.corruptedBackupSaved = false;
+    this.invalidatedNoticeShown = false;
+    this.appState = createEmptyMeterState();
   }
 
   openDashboard(tab: DashboardTab = 'live'): void {
@@ -851,23 +925,148 @@ class UsageMeterController {
     }
   }
 
-  private async mutateState(mutatorFn: (st: UsageMeterState) => void): Promise<UsageMeterState> {
-    if (!this.ctx) {
-      mutatorFn(this.appState);
-      return this.appState;
-    }
-    const updated = await this.ctx.storage.mutateData<UsageMeterState>(
-      STATE_DATA_KEY,
-      createEmptyMeterState(),
-      (latestRaw) => {
-        const normalized = normalizeMeterState(latestRaw);
-        mutatorFn(normalized);
-        return normalized;
-      }
+  private notifyContextInvalidatedOnce(): void {
+    if (this.invalidatedNoticeShown || !this.ctx) return;
+    this.invalidatedNoticeShown = true;
+    this.ctx.ui.toast(
+      'Extension was reloaded — refresh this AI Studio tab to resume saving usage data.',
+      { level: 'warn', durationMs: 12_000 }
     );
-    this.appState = normalizeMeterState(updated);
-    this.scheduleUiRefresh();
-    return this.appState;
+  }
+
+  private async backupCorruptedRaw(raw: unknown, reason: string): Promise<string | null> {
+    if (!this.ctx || this.corruptedBackupSaved) return null;
+    this.corruptedBackupSaved = true;
+    const backupSubKey = `state_backup_${Date.now()}`;
+    const fullKey = `aispp:data:usage-meter:${backupSubKey}`;
+    try {
+      await this.ctx.storage.setData(backupSubKey, raw);
+      this.ctx.logger.error(
+        `Usage Meter state validation failed (${reason}). Preserved raw payload under "${fullKey}" and paused writes so existing data is not overwritten.`
+      );
+      this.ctx.ui.toast(
+        `Usage Meter data could not be parsed (${reason}). Raw backup saved safely without overwriting.`,
+        { level: 'error', durationMs: 12_000 }
+      );
+      return fullKey;
+    } catch (err) {
+      this.ctx.logger.error(
+        `Usage Meter state validation failed (${reason}) and raw backup write failed; writes remain paused.`,
+        err
+      );
+      return null;
+    }
+  }
+
+  private renderUiNow(): void {
+    if (!this.ctx) return;
+    if (this.refreshTimerId !== -1) {
+      this.ctx.timers.clearTimeout(this.refreshTimerId);
+      this.refreshTimerId = -1;
+    }
+    if (this.pluginSettings.showHud) {
+      this.hud?.render();
+    }
+    if (this.dashboard?.isOpen()) {
+      this.dashboard.render();
+    }
+  }
+
+  private async mutateStateDetailed(
+    mutatorFn: (st: UsageMeterState) => void,
+    opts?: MutateStateOptions
+  ): Promise<{
+    state: UsageMeterState;
+    persisted: boolean;
+    reason?: 'invalidated' | 'corrupted' | 'unhydrated' | 'error' | 'aborted';
+  }> {
+    if (this.initLoadPromise) {
+      await this.initLoadPromise;
+    }
+    if (!this.ctx) {
+      if (!this.stateHydrated && !opts?.allowOverwriteCorrupted) {
+        return { state: this.appState, persisted: false, reason: 'unhydrated' };
+      }
+      mutatorFn(this.appState);
+      return { state: this.appState, persisted: false };
+    }
+    if (!this.ctx.storage.isAvailable()) {
+      this.notifyContextInvalidatedOnce();
+      return { state: this.appState, persisted: false, reason: 'invalidated' };
+    }
+    if (!opts?.allowOverwriteCorrupted) {
+      if (this.storageCorrupted) {
+        return { state: this.appState, persisted: false, reason: 'corrupted' };
+      }
+      if (this.hydrationFailed || !this.stateHydrated) {
+        return { state: this.appState, persisted: false, reason: 'unhydrated' };
+      }
+    }
+
+    let abortedDueToCorruption = false;
+    try {
+      const updated = await this.ctx.storage.mutateData<unknown>(
+        STATE_DATA_KEY,
+        createEmptyMeterState(),
+        (latestRaw) => {
+          if (!opts?.allowOverwriteCorrupted) {
+            const parsed = parseAndValidateMeterState(latestRaw);
+            if (!parsed.ok) {
+              abortedDueToCorruption = true;
+              this.storageCorrupted = true;
+              void this.backupCorruptedRaw(latestRaw, parsed.reason);
+              throw new StorageMutationAbort(parsed.reason);
+            }
+            const normalized = parsed.state;
+            mutatorFn(normalized);
+            return normalized;
+          }
+          const normalized = normalizeMeterState(latestRaw);
+          mutatorFn(normalized);
+          return normalized;
+        }
+      );
+
+      if (!this.ctx || !this.ctx.storage.isAvailable()) {
+        this.notifyContextInvalidatedOnce();
+        return { state: this.appState, persisted: false, reason: 'invalidated' };
+      }
+
+      this.appState = normalizeMeterState(updated);
+      if (opts?.allowOverwriteCorrupted) {
+        this.storageCorrupted = false;
+        this.hydrationFailed = false;
+        this.stateHydrated = true;
+        this.corruptedBackupSaved = false;
+      }
+      if (opts?.immediateRender || this.dashboard?.isOpen()) {
+        this.renderUiNow();
+      } else {
+        this.scheduleUiRefresh();
+      }
+      return { state: this.appState, persisted: true };
+    } catch (err) {
+      if (err instanceof StorageMutationAbort) {
+        return {
+          state: this.appState,
+          persisted: false,
+          reason: abortedDueToCorruption ? 'corrupted' : 'aborted',
+        };
+      }
+      this.ctx?.logger.error(
+        'Failed to persist usage-meter state; preserving in-memory and stored data.',
+        err
+      );
+      return { state: this.appState, persisted: false, reason: 'error' };
+    }
+  }
+
+  private async mutateState(
+    mutatorFn: (st: UsageMeterState) => void,
+    opts?: MutateStateOptions
+  ): Promise<UsageMeterState> {
+    const res = await this.mutateStateDetailed(mutatorFn, opts);
+    return res.state;
   }
 
   private scheduleUiRefresh(): void {
@@ -886,7 +1085,8 @@ class UsageMeterController {
 
   private syncPlanFromDom(force = false): PlanTier | null {
     const ctx = this.ctx;
-    if (!ctx) return null;
+    if (!ctx || !this.stateHydrated || this.hydrationFailed || this.storageCorrupted) return null;
+    if (!ctx.storage.isAvailable()) return null;
     const detected = ctx.adapter.selectors.detectPlanFromDom();
     if (!detected) return null;
     const cur = this.appState.settings;
@@ -952,14 +1152,15 @@ class UsageMeterController {
     return record;
   }
 
-  private recordLockoutEvent(opts: {
+  private async recordLockoutEvent(opts: {
     model?: string;
     triggerSource: string;
     attemptedInTok?: number;
     autoConfirm?: boolean;
+    forceSave?: boolean;
     reasonText?: string;
     chatId?: string;
-  }): LockoutRecord | null {
+  }): Promise<LockoutRecord | null> {
     const ctx = this.ctx;
     if (!ctx) return null;
 
@@ -973,8 +1174,9 @@ class UsageMeterController {
     const chatId = opts.chatId || this.getActiveChatId();
     const todayStr = getResetCountdown(this.appState.settings.timezoneMode).todayStr;
     const debounceKey = `${m}::${todayStr}`;
+    const bypassDebounce = Boolean(opts.forceSave || opts.triggerSource === 'manual');
     if (
-      opts.triggerSource !== 'manual' &&
+      !bypassDebounce &&
       this.lastLockoutNoticeByModel[debounceKey] &&
       now - this.lastLockoutNoticeByModel[debounceKey] < 10 * 60 * 1000
     ) {
@@ -982,32 +1184,87 @@ class UsageMeterController {
     }
     this.lastLockoutNoticeByModel[debounceKey] = now;
 
-    // Reclassify any immediately preceding 0-out/0-think update_prompt turn so it does NOT inflate raw usage
-    let reclaimedAttemptedIn = 0;
-    if (opts.triggerSource !== 'manual') {
-      reclaimedAttemptedIn = reclassifyRecentEmptyTurnAsRateLimited(
-        this.appState,
-        chatId,
-        m,
-        now,
-        'quota'
-      );
-    }
+    let createdLockout: LockoutRecord | null = null;
+    let promptRawTok = 0;
+    let promptAttemptedIn = Math.round(opts.attemptedInTok || 0);
+    let shouldPromptConfirm = false;
 
-    const analytics = computeAnalytics(this.appState);
-    const bucket = analytics.todayByModel[m] || newBucket();
-    const pst = getPacificParts(now, this.appState.settings.timezoneMode);
-    const plan = this.appState.settings.plan.toUpperCase();
-    const attemptedInTok = Math.round(opts.attemptedInTok || reclaimedAttemptedIn || 0);
+    const res = await this.mutateStateDetailed(
+      (st) => {
+        // Reclassify any immediately preceding 0-out/0-think update_prompt turn so it does NOT inflate raw usage
+        let reclaimedAttemptedIn = 0;
+        if (opts.triggerSource !== 'manual') {
+          reclaimedAttemptedIn = reclassifyRecentEmptyTurnAsRateLimited(
+            st,
+            chatId,
+            m,
+            now,
+            'quota'
+          );
+        }
 
-    if (!opts.autoConfirm || !this.appState.settings.autoSaveLockout) {
-      if (reclaimedAttemptedIn > 0) {
-        void this.mutateState((st) => {
-          reclassifyRecentEmptyTurnAsRateLimited(st, chatId, m, now, 'quota');
-        });
+        const analytics = computeAnalytics(st);
+        const bucket = analytics.todayByModel[m] || newBucket();
+        const pst = getPacificParts(now, st.settings.timezoneMode);
+        const plan = st.settings.plan.toUpperCase();
+        const attemptedInTok = Math.round(opts.attemptedInTok || reclaimedAttemptedIn || 0);
+
+        promptRawTok = bucket.rawTok;
+        promptAttemptedIn = attemptedInTok;
+
+        const shouldAutoSave = Boolean(
+          opts.forceSave ||
+            opts.triggerSource === 'manual' ||
+            (opts.autoConfirm && st.settings.autoSaveLockout)
+        );
+        if (!shouldAutoSave) {
+          shouldPromptConfirm = true;
+          if (reclaimedAttemptedIn === 0) {
+            throw new StorageMutationAbort('confirm_prompt_only');
+          }
+          return;
+        }
+
+        const lockout: LockoutRecord = {
+          id: uid('lo'),
+          ts: now,
+          pstDay: pst.dayStr,
+          dayOfWeek: weekdayLabelFromDayStr(pst.dayStr).name,
+          isWeekend: pst.isWeekend,
+          plan,
+          model: m,
+          chats: bucket.chats.size,
+          turns: bucket.turns,
+          safetyBlocks: bucket.safetyBlocks,
+          crashes: bucket.crashes,
+          inTok: bucket.inTok,
+          outTok: bucket.outTok,
+          thinkTok: bucket.thinkTok,
+          rawTok: bucket.rawTok,
+          w5Tok: bucket.w5Tok,
+          attemptedInTok,
+          triggerSource: opts.triggerSource,
+          reasonText: (opts.reasonText || '').slice(0, 140),
+          ignored: false,
+        };
+
+        st.lockouts.push(lockout);
+        // Never pollute learned token caps with a 0-token lockout sample
+        if (lockout.rawTok > 0) {
+          recomputeLearnedCapsFromLockouts(st);
+        }
+        createdLockout = lockout;
+      },
+      { immediateRender: true }
+    );
+
+    if (shouldPromptConfirm) {
+      if (!res.persisted && res.reason !== 'aborted') {
+        delete this.lastLockoutNoticeByModel[debounceKey];
+        return null;
       }
       ctx.ui.toast(
-        `⚠️ Rate limit on ${m} (${fmtM(bucket.rawTok)} raw today). Save as daily cap?`,
+        `⚠️ Rate limit on ${m} (${fmtM(promptRawTok)} raw today). Save as daily cap?`,
         {
           level: 'warn',
           durationMs: 18_000,
@@ -1015,11 +1272,12 @@ class UsageMeterController {
             {
               label: 'Save Daily Cap',
               onClick: () => {
-                this.recordLockoutEvent({
+                void this.recordLockoutEvent({
                   model: m,
                   triggerSource: `${opts.triggerSource}_confirmed`,
-                  attemptedInTok,
+                  attemptedInTok: promptAttemptedIn,
                   autoConfirm: true,
+                  forceSave: true,
                   reasonText: opts.reasonText,
                   chatId,
                 });
@@ -1032,42 +1290,17 @@ class UsageMeterController {
       return null;
     }
 
-    const lockout: LockoutRecord = {
-      id: uid('lo'),
-      ts: now,
-      pstDay: pst.dayStr,
-      dayOfWeek: weekdayLabelFromDayStr(pst.dayStr).name,
-      isWeekend: pst.isWeekend,
-      plan,
-      model: m,
-      chats: bucket.chats.size,
-      turns: bucket.turns,
-      safetyBlocks: bucket.safetyBlocks,
-      crashes: bucket.crashes,
-      inTok: bucket.inTok,
-      outTok: bucket.outTok,
-      thinkTok: bucket.thinkTok,
-      rawTok: bucket.rawTok,
-      w5Tok: bucket.w5Tok,
-      attemptedInTok,
-      triggerSource: opts.triggerSource,
-      reasonText: (opts.reasonText || '').slice(0, 140),
-      ignored: false,
-    };
+    if (!res.persisted || !createdLockout) {
+      delete this.lastLockoutNoticeByModel[debounceKey];
+      return null;
+    }
 
-    void this.mutateState((st) => {
-      if (opts.triggerSource !== 'manual') {
-        reclassifyRecentEmptyTurnAsRateLimited(st, chatId, m, now, 'quota');
-      }
-      st.lockouts.push(lockout);
-      recomputeLearnedCapsFromLockouts(st);
-    });
-
-    const dayTag = lockout.isWeekend ? 'Weekend' : 'Weekday';
+    const savedLockout: LockoutRecord = createdLockout;
+    const dayTag = savedLockout.isWeekend ? 'Weekend' : 'Weekday';
     const msg =
-      lockout.rawTok > 0
-        ? `🔒 Daily limit saved for ${m} (${plan} ${dayTag}): ${fmtM(lockout.rawTok)} raw / ${fmtM(lockout.w5Tok)} 5x`
-        : `🔒 Daily lockout logged for ${m} (${plan} ${dayTag}) — 0 tracked tokens today`;
+      savedLockout.rawTok > 0
+        ? `🔒 Daily limit saved for ${m} (${savedLockout.plan} ${dayTag}): ${fmtM(savedLockout.rawTok)} raw / ${fmtM(savedLockout.w5Tok)} 5x`
+        : `🔒 Daily lockout noted for ${m} (${savedLockout.plan} ${dayTag}) — 0 tokens tracked today (learned cap unchanged)`;
 
     ctx.ui.toast(msg, {
       level: 'error',
@@ -1075,18 +1308,25 @@ class UsageMeterController {
       actions: [
         {
           label: 'Undo',
-          onClick: () => {
-            void this.mutateState((st) => {
-              st.lockouts = st.lockouts.filter((x) => x.id !== lockout.id);
-              recomputeLearnedCapsFromLockouts(st);
-            });
-            ctx.ui.toast(`Removed lockout record for ${m}`, { level: 'info', durationMs: 3000 });
+          onClick: async () => {
+            const undoRes = await this.mutateStateDetailed(
+              (st) => {
+                st.lockouts = st.lockouts.filter((x) => x.id !== savedLockout.id);
+                if (savedLockout.rawTok > 0) {
+                  recomputeLearnedCapsFromLockouts(st);
+                }
+              },
+              { immediateRender: true }
+            );
+            if (undoRes.persisted) {
+              ctx.ui.toast(`Removed lockout record for ${m}`, { level: 'info', durationMs: 3000 });
+            }
           },
         },
       ],
     });
 
-    return lockout;
+    return savedLockout;
   }
 
   private handleDriveSave(bodyText: string): void {
@@ -1215,7 +1455,7 @@ class UsageMeterController {
         source: 'network',
         chatId: targetChatId,
       });
-      this.recordLockoutEvent({
+      void this.recordLockoutEvent({
         model,
         triggerSource: parsed.dailyLimitHit ? 'rpc_daily_limit' : `http_${status || '429'}`,
         attemptedInTok: parsed.inTok || bestFallbackIn,
@@ -1408,7 +1648,7 @@ class UsageMeterController {
         chatId,
       });
       if (chunkKind === 'daily') {
-        this.recordLockoutEvent({
+        void this.recordLockoutEvent({
           model: resolvedModel,
           triggerSource: 'update_prompt_error',
           attemptedInTok: lastIn,
@@ -1575,7 +1815,7 @@ class UsageMeterController {
           chatId: curChat,
         });
         if (targetModel !== 'unknown') {
-          this.recordLockoutEvent({
+          void this.recordLockoutEvent({
             model: targetModel,
             triggerSource: 'dom_lockout_modal',
             autoConfirm: true,

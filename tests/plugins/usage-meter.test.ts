@@ -1621,3 +1621,530 @@ describe('Usage Meter live lockout regression suite (2026-12-23)', () => {
     });
   });
 });
+
+describe('Usage Meter state safety, 0-token lockouts & corruption recovery', () => {
+  let manager: PluginManager | null = null;
+  let bus: EventBus;
+  let ui: ShadowUiHost & {
+    mountedPanels: Map<string, HTMLElement>;
+    mountedDialogs: Map<string, HTMLDialogElement>;
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.textContent = '';
+    bus = new EventBus();
+    ui = createMockUi();
+  });
+
+  afterEach(async () => {
+    if (manager) {
+      await manager.setEnabled('usage-meter', false);
+      manager = null;
+    }
+    document.body.textContent = '';
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  function patchDialogForJsdom(dialog: HTMLDialogElement | undefined): void {
+    if (dialog && typeof dialog.showModal !== 'function') {
+      dialog.showModal = () => {
+        dialog.setAttribute('open', '');
+      };
+      dialog.close = () => {
+        dialog.removeAttribute('open');
+      };
+    }
+  }
+
+  it('never clobbers stored state with empty defaults during concurrent initial load, save, recordLockout, and onChanged', async () => {
+    const store = new Map<string, unknown>();
+    const listeners = new Set<
+      (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>) => void
+    >();
+
+    const now = Date.now();
+    const todayParts = getPacificParts(now, 'pacific');
+    const meterKey = STORAGE_KEYS.dataKey('usage-meter', 'state');
+
+    const seed = createEmptyMeterState();
+    seed.settings.plan = 'PRO';
+    seed.turns.push({
+      id: 'seed-turn-1',
+      ts: now - 120_000,
+      pstDay: todayParts.dayStr,
+      isWeekend: todayParts.isWeekend,
+      model: 'gemini-4-neon',
+      chatId: 'chat-existing',
+      chatTitle: 'Existing Chat',
+      inTok: 3_500_000,
+      outTok: 320_000,
+      thinkTok: 0,
+      status: 'ok',
+      source: 'usage_metadata',
+      note: '',
+    });
+    seed.lockouts.push({
+      id: 'seed-lo-1',
+      ts: now - 86400_000,
+      pstDay: '2026-12-22',
+      dayOfWeek: 'Tue',
+      isWeekend: false,
+      plan: 'PRO',
+      model: 'gemini-4-neon',
+      chats: 2,
+      turns: 50,
+      safetyBlocks: 0,
+      crashes: 0,
+      inTok: 3_900_000,
+      outTok: 350_000,
+      thinkTok: 0,
+      rawTok: 4_250_000,
+      w5Tok: 5_650_000,
+      attemptedInTok: 0,
+      triggerSource: 'rpc_daily_limit',
+      reasonText: '',
+      ignored: false,
+    });
+    recomputeLearnedCapsFromLockouts(seed);
+    store.set(meterKey, structuredClone(seed));
+
+    // Hold the first read of meterKey until we explicitly release it
+    const gate: { release: (() => void) | null } = { release: null };
+    let notifyInitialReadStarted: (() => void) | null = null;
+    const initialReadStarted = new Promise<void>((resolve) => {
+      notifyInitialReadStarted = resolve;
+    });
+    let firstMeterReadIntercepted = false;
+    const setHistory: UsageMeterState[] = [];
+
+    const deferredBackend: StorageBackend = {
+      async get(keys) {
+        const list = keys === null ? Array.from(store.keys()) : Array.isArray(keys) ? keys : [keys];
+        if (!firstMeterReadIntercepted && list.includes(meterKey)) {
+          firstMeterReadIntercepted = true;
+          await new Promise<void>((resolve) => {
+            gate.release = resolve;
+            notifyInitialReadStarted?.();
+          });
+        }
+        const out: Record<string, unknown> = {};
+        for (const k of list) {
+          if (store.has(k)) out[k] = structuredClone(store.get(k));
+        }
+        return out;
+      },
+      async set(items) {
+        const changes: Record<string, { oldValue?: unknown; newValue?: unknown }> = {};
+        for (const [k, v] of Object.entries(items)) {
+          if (k === meterKey) {
+            setHistory.push(structuredClone(v as UsageMeterState));
+          }
+          changes[k] = { oldValue: store.get(k), newValue: v };
+          store.set(k, structuredClone(v));
+        }
+        for (const fn of listeners) fn(changes);
+      },
+      async remove(keys) {
+        const list = Array.isArray(keys) ? keys : [keys];
+        for (const k of list) store.delete(k);
+      },
+      addChangeListener(cb) {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+    };
+
+    const storage = new StorageManager(deferredBackend);
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager.register(usageMeterPlugin);
+
+    mountModelSelector('gemini-4-neon');
+    const bootPromise = manager.boot();
+
+    try {
+      // Wait until init() pauses on the deferred initial state read
+      await initialReadStarted;
+      expect(gate.release).not.toBeNull();
+
+      // Simulate concurrent cross-tab onChanged + save arriving before initial read resolves
+      const crossTabUpdate = structuredClone(seed);
+      crossTabUpdate.turns.push({
+        ...seed.turns[0],
+        id: 'cross-tab-turn-2',
+        inTok: 100_000,
+        outTok: 50_000,
+      });
+      await deferredBackend.set({ [meterKey]: crossTabUpdate });
+    } finally {
+      // Always release initial load so bootPromise & afterEach never hang
+      gate.release?.();
+    }
+    await bootPromise;
+
+    // Fire concurrent turn save + daily lockout immediately after boot
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: 'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent',
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'hi']]]),
+      status: 200,
+      resText: JSON.stringify({
+        usageMetadata: { promptTokenCount: 50_000, candidatesTokenCount: 10_000, totalTokenCount: 60_000 },
+      }),
+      preDomTokens: 50_000,
+      preModel: 'gemini-4-neon',
+      chatId: 'chat-existing',
+      chatTitle: 'Existing Chat',
+      transport: 'fetch',
+    });
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: 'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent',
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'next']]]),
+      status: 429,
+      resText: JSON.stringify({
+        error: { message: 'You have reached your daily limit of tokens for this model.' },
+      }),
+      preDomTokens: 60_000,
+      preModel: 'gemini-4-neon',
+      chatId: 'chat-existing',
+      chatTitle: 'Existing Chat',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(250);
+
+    // No write to storage EVER dropped the existing turns or lockouts
+    for (const snap of setHistory) {
+      expect(snap.turns.length).toBeGreaterThanOrEqual(2);
+      expect(snap.lockouts.length).toBeGreaterThanOrEqual(1);
+    }
+
+    const finalState = store.get(meterKey) as UsageMeterState;
+    expect(finalState.turns.map((t) => t.id)).toContain('seed-turn-1');
+    expect(finalState.turns.map((t) => t.id)).toContain('cross-tab-turn-2');
+    expect(finalState.turns.length).toBe(3);
+    expect(finalState.lockouts.length).toBe(2);
+    // Lockout snapshot computed from authoritative persisted turns (3.82M + 150K + 60K = 4.03M)
+    expect(finalState.lockouts[1].rawTok).toBe(4_030_000);
+  });
+
+  it('preserves loaded state and HUD/dashboard counts when extension context invalidates mid-session (reproduces live 10:37-10:38 AM bug)', async () => {
+    const store = new Map<string, unknown>();
+    let available = true;
+    const meterKey = STORAGE_KEYS.dataKey('usage-meter', 'state');
+    const now = Date.now();
+    const todayParts = getPacificParts(now, 'pacific');
+
+    const seed = createEmptyMeterState();
+    seed.settings.plan = 'PRO';
+    seed.settings.detectedPlan = 'PRO';
+    seed.turns.push({
+      id: 't-live-1',
+      ts: now - 30_000,
+      pstDay: todayParts.dayStr,
+      isWeekend: todayParts.isWeekend,
+      model: 'gemini-4-neon',
+      chatId: 'chat-live',
+      chatTitle: 'Live Chat',
+      inTok: 3_500_000,
+      outTok: 320_000,
+      thinkTok: 0,
+      status: 'ok',
+      source: 'usage_metadata',
+      note: '',
+    });
+    for (let i = 0; i < 8; i++) {
+      seed.lockouts.push({
+        id: `lo-${i}`,
+        ts: now - 86400_000 * (i + 1),
+        pstDay: `2026-12-${String(14 + i).padStart(2, '0')}`,
+        dayOfWeek: 'Mon',
+        isWeekend: false,
+        plan: 'PRO',
+        model: 'gemini-4-neon',
+        chats: 1,
+        turns: 50,
+        safetyBlocks: 0,
+        crashes: 0,
+        inTok: 4_000_000,
+        outTok: 250_000,
+        thinkTok: 0,
+        rawTok: 4_250_000,
+        w5Tok: 5_250_000,
+        attemptedInTok: 0,
+        triggerSource: 'rpc_daily_limit',
+        reasonText: '',
+        ignored: false,
+      });
+    }
+    recomputeLearnedCapsFromLockouts(seed);
+    store.set(meterKey, structuredClone(seed));
+
+    const backend: StorageBackend = {
+      isAvailable: () => available,
+      async get(keys) {
+        if (!available) throw new Error('Extension context invalidated.');
+        const out: Record<string, unknown> = {};
+        const list = keys === null ? Array.from(store.keys()) : Array.isArray(keys) ? keys : [keys];
+        for (const k of list) {
+          if (store.has(k)) out[k] = structuredClone(store.get(k));
+        }
+        return out;
+      },
+      async set(items) {
+        if (!available) throw new Error('Extension context invalidated.');
+        for (const [k, v] of Object.entries(items)) store.set(k, structuredClone(v));
+      },
+      async remove(keys) {
+        if (!available) throw new Error('Extension context invalidated.');
+        const list = Array.isArray(keys) ? keys : [keys];
+        for (const k of list) store.delete(k);
+      },
+      addChangeListener: () => () => {},
+    };
+
+    const storage = new StorageManager(backend);
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager.register(usageMeterPlugin);
+
+    mountModelSelector('gemini-4-neon');
+    await manager.boot();
+    await flushMutationsAndTimers(200);
+
+    const dialog = ui.mountedDialogs.get('usage-meter:dashboard');
+    patchDialogForJsdom(dialog);
+    const hudBody = ui.mountedPanels
+      .get('usage-meter:hud')
+      ?.querySelector('.asum-hud-body') as HTMLElement | null;
+    hudBody?.click();
+    expect(dialog?.textContent).toContain('Learned Caps & Lockouts (8)');
+    expect(dialog?.textContent).toContain('3.82M');
+
+    // Simulate extension reload invalidating the open AI Studio tab
+    available = false;
+
+    // Trigger a lockout event while context is invalidated
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: 'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent',
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'hi']]]),
+      status: 429,
+      resText: JSON.stringify({
+        error: { message: 'You have reached your daily limit of tokens for this model.' },
+      }),
+      preDomTokens: 1000,
+      preModel: 'gemini-4-neon',
+      chatId: 'chat-live',
+      chatTitle: 'Live Chat',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(450);
+
+    // HUD and Dashboard MUST STILL retain all loaded data (NEVER blank to 0 turns / 0 lockouts!)
+    expect(dialog?.textContent).toContain('Learned Caps & Lockouts (8)');
+    expect(dialog?.textContent).toContain('3.82M');
+    const hudText = ui.mountedPanels.get('usage-meter:hud')?.textContent || '';
+    expect(hudText).toContain('3.82M');
+    expect(hudText).toContain('1 turns');
+
+    // Shows reload warning toast once and does NOT emit a misleading "Daily lockout logged/saved" toast
+    expect(ui.toast).toHaveBeenCalledWith(
+      expect.stringContaining('refresh this AI Studio tab'),
+      expect.objectContaining({ level: 'warn' })
+    );
+    expect(ui.toast).not.toHaveBeenCalledWith(
+      expect.stringContaining('Daily lockout'),
+      expect.anything()
+    );
+    // Persisted storage untouched
+    expect((store.get(meterKey) as UsageMeterState).lockouts).toHaveLength(8);
+  });
+
+  it('records a 0-token lockout cleanly without polluting learned caps, updates badge & count immediately, and Undo syncs dashboard & storage', async () => {
+    const storage = new StorageManager(createMemoryBackend());
+    const now = Date.now();
+    const todayParts = getPacificParts(now, 'pacific');
+    const dayKey = todayParts.isWeekend ? 'wkend' : 'wkday';
+    const meterKey = STORAGE_KEYS.dataKey('usage-meter', 'state');
+
+    // Seed an existing learned cap for gemini-4-neon (4.25M) and 0 turns today
+    const seed = createEmptyMeterState();
+    seed.settings.plan = 'PRO';
+    seed.lockouts.push({
+      id: 'lo-prior-425m',
+      ts: now - 86400_000 * 7,
+      pstDay: '2026-12-16',
+      dayOfWeek: 'Wed',
+      isWeekend: todayParts.isWeekend,
+      plan: 'PRO',
+      model: 'gemini-4-neon',
+      chats: 2,
+      turns: 60,
+      safetyBlocks: 0,
+      crashes: 0,
+      inTok: 3_900_000,
+      outTok: 350_000,
+      thinkTok: 0,
+      rawTok: 4_250_000,
+      w5Tok: 5_650_000,
+      attemptedInTok: 0,
+      triggerSource: 'rpc_daily_limit',
+      reasonText: '',
+      ignored: false,
+    });
+    recomputeLearnedCapsFromLockouts(seed);
+    expect(seed.learnedCaps[`PRO::gemini-4-neon::${dayKey}`]).toMatchObject({
+      raw: 4_250_000,
+      weighted: 5_650_000,
+      samples: 1,
+    });
+    await storage.set(meterKey, seed);
+
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager.register(usageMeterPlugin);
+
+    mountModelSelector('gemini-4-neon');
+    await manager.boot();
+    await flushMutationsAndTimers(100);
+
+    // Open dashboard BEFORE lockout so we verify immediate live refresh
+    const dialog = ui.mountedDialogs.get('usage-meter:dashboard');
+    patchDialogForJsdom(dialog);
+    const hudBody = ui.mountedPanels
+      .get('usage-meter:hud')
+      ?.querySelector('.asum-hud-body') as HTMLElement | null;
+    hudBody?.click();
+    expect(dialog?.textContent).toContain('Learned Caps & Lockouts (1)');
+
+    // Trigger a real daily lockout on gemini-4-neon with 0 tracked tokens today
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: 'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent',
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'hello']]]),
+      status: 429,
+      resText: JSON.stringify({
+        error: { message: 'You have reached your daily limit of requests for this model.' },
+      }),
+      preDomTokens: 0,
+      preModel: 'gemini-4-neon',
+      chatId: 'zero-tok-chat',
+      chatTitle: 'Zero Tok Chat',
+      transport: 'fetch',
+    });
+    // Only flush microtasks (no 100ms debounce timer needed!) to verify immediate sync
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+
+    const persisted = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
+    expect(persisted.lockouts).toHaveLength(2);
+    expect(persisted.lockouts[1]).toMatchObject({
+      model: 'gemini-4-neon',
+      pstDay: todayParts.dayStr,
+      rawTok: 0,
+      w5Tok: 0,
+      ignored: false,
+    });
+    // Existing learned cap MUST remain completely unchanged (4.25M, samples = 1)
+    expect(persisted.learnedCaps[`PRO::gemini-4-neon::${dayKey}`]).toMatchObject({
+      raw: 4_250_000,
+      weighted: 5_650_000,
+      samples: 1,
+    });
+
+    // Dashboard immediately shows Learned Caps & Lockouts (2) and LOCKED TODAY badge
+    expect(dialog?.textContent).toContain('Learned Caps & Lockouts (2)');
+    expect(dialog?.textContent).toContain('LOCKED TODAY');
+    expect(dialog?.textContent).toContain('gemini-4-neon');
+
+    // Toast message is accurate for 0-token lockout and provides Undo
+    const toastMock = ui.toast as ReturnType<typeof vi.fn>;
+    const lockoutToastCall = toastMock.mock.calls.find(
+      (args) => typeof args[0] === 'string' && args[0].includes('Daily lockout noted for gemini-4-neon')
+    );
+    expect(lockoutToastCall).toBeDefined();
+    expect(lockoutToastCall![0]).toContain('0 tokens tracked today (learned cap unchanged)');
+    const undoAction = lockoutToastCall![1]?.actions?.find((a: { label: string }) => a.label === 'Undo');
+    expect(undoAction).toBeDefined();
+
+    // Clicking Undo removes the 0-token lockout from persisted storage and updates dashboard immediately
+    await undoAction.onClick();
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+
+    const afterUndo = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
+    expect(afterUndo.lockouts).toHaveLength(1);
+    expect(afterUndo.learnedCaps[`PRO::gemini-4-neon::${dayKey}`]?.raw).toBe(4_250_000);
+    expect(dialog?.textContent).toContain('Learned Caps & Lockouts (1)');
+    expect(dialog?.textContent).not.toContain('LOCKED TODAY');
+  });
+
+  it('backs up corrupted stored state under a timestamped backup key and refuses to overwrite aispp:data:usage-meter:state with empty defaults', async () => {
+    const backend = createMemoryBackend();
+    const storage = new StorageManager(backend);
+    const meterKey = STORAGE_KEYS.dataKey('usage-meter', 'state');
+
+    // Seed corrupted raw string in chrome.storage.local
+    const corruptedPayload = '{corrupted-json-payload-with-863-turns';
+    await backend.set({ [meterKey]: corruptedPayload });
+
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager.register(usageMeterPlugin);
+
+    // Mount plan badge + model selector to trigger syncPlanFromDom & turn/lockout mutations
+    const badge = document.createElement('span');
+    badge.textContent = 'Google AI Pro';
+    document.body.appendChild(badge);
+    mountModelSelector('gemini-4-neon');
+
+    await manager.boot();
+    await flushMutationsAndTimers(450);
+
+    // Attempt to write a turn and a lockout while storage is corrupted
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: 'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent',
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'hi']]]),
+      status: 200,
+      resText: JSON.stringify({
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 150 },
+      }),
+      preDomTokens: 100,
+      preModel: 'gemini-4-neon',
+      chatId: 'chat-corrupt',
+      chatTitle: 'Corrupt Chat',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(200);
+
+    const allStored = await backend.get(null);
+    // Original raw key MUST NOT have been overwritten with empty defaults!
+    expect(allStored[meterKey]).toBe(corruptedPayload);
+    // A timestamped backup copy MUST exist in chrome.storage.local
+    const backupKey = Object.keys(allStored).find((k) =>
+      /^aispp:data:usage-meter:state_backup_\d+$/.test(k)
+    );
+    expect(backupKey).toBeDefined();
+    expect(allStored[backupKey!]).toBe(corruptedPayload);
+    expect(errSpy).toHaveBeenCalled();
+  });
+});

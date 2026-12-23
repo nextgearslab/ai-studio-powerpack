@@ -17,8 +17,8 @@ import {
   createEmptyMeterState,
   DEFAULT_PLAN_CAPS,
   getModelRates,
-  normalizeMeterState,
   normalizeModel,
+  parseAndValidateMeterState,
 } from './pricing';
 import { fmtInt, fmtM, fmtUsd, getResetCountdown, weekdayLabelFromDayStr } from './timezone';
 import { statusColorsForPct, type DashboardTab } from './hud';
@@ -33,11 +33,19 @@ import type {
   UsageMeterState,
 } from './types';
 
+export interface MutateStateOptions {
+  allowOverwriteCorrupted?: boolean;
+  immediateRender?: boolean;
+}
+
 export interface DashboardCallbacks {
   getState: () => UsageMeterState;
   getDebugLog: () => DebugWireEntry[];
   getHookStats: () => MeterHookStats;
-  mutateState: (fn: (st: UsageMeterState) => void) => Promise<UsageMeterState>;
+  mutateState: (
+    fn: (st: UsageMeterState) => void,
+    opts?: MutateStateOptions
+  ) => Promise<UsageMeterState>;
   recordManualLockout: (model: string) => void;
   syncPlanFromDom: (force: boolean) => PlanTier | null;
   getDomDiagnostics: () => {
@@ -488,9 +496,12 @@ export class UsageMeterDashboard {
                       className: 'asum-icon-btn',
                       title: 'Delete turn',
                       onClick: () => {
-                        void this.cb.mutateState((st) => {
-                          st.turns = st.turns.filter((x) => x.id !== t.id);
-                        });
+                        void this.cb.mutateState(
+                          (st) => {
+                            st.turns = st.turns.filter((x) => x.id !== t.id);
+                          },
+                          { immediateRender: true }
+                        );
                       },
                     },
                     '🗑'
@@ -509,14 +520,17 @@ export class UsageMeterDashboard {
     const targetModel = normalizeModel(model);
     let removedCount = 0;
     void this.cb
-      .mutateState((st) => {
-        const before = st.lockouts.length;
-        st.lockouts = st.lockouts.filter(
-          (lo) => !(!lo.ignored && lo.pstDay === today && normalizeModel(lo.model) === targetModel)
-        );
-        removedCount = before - st.lockouts.length;
-        recomputeLearnedCapsFromLockouts(st);
-      })
+      .mutateState(
+        (st) => {
+          const before = st.lockouts.length;
+          st.lockouts = st.lockouts.filter(
+            (lo) => !(!lo.ignored && lo.pstDay === today && normalizeModel(lo.model) === targetModel)
+          );
+          removedCount = before - st.lockouts.length;
+          recomputeLearnedCapsFromLockouts(st);
+        },
+        { immediateRender: true }
+      )
       .then(() => {
         if (removedCount > 0) {
           this.cb.toast(
@@ -722,7 +736,17 @@ export class UsageMeterDashboard {
                 h('td', {}, lo.plan),
                 h('td', {}, lo.model),
                 h('td', { className: 'asum-num asum-mono' }, `${lo.chats} / ${lo.turns}`),
-                h('td', { className: 'asum-num asum-mono' }, fmtM(lo.rawTok)),
+                h(
+                  'td',
+                  {
+                    className: 'asum-num asum-mono',
+                    title:
+                      lo.rawTok === 0
+                        ? '0 tracked tokens — learned cap unchanged'
+                        : undefined,
+                  },
+                  fmtM(lo.rawTok)
+                ),
                 h('td', { className: 'asum-num asum-mono' }, fmtM(lo.w5Tok)),
                 h(
                   'td',
@@ -742,11 +766,14 @@ export class UsageMeterDashboard {
                         type: 'button',
                         className: 'asum-btn asum-btn-sm',
                         onClick: () => {
-                          void this.cb.mutateState((st) => {
-                            const target = st.lockouts.find((x) => x.id === lo.id);
-                            if (target) target.ignored = !target.ignored;
-                            recomputeLearnedCapsFromLockouts(st);
-                          });
+                          void this.cb.mutateState(
+                            (st) => {
+                              const target = st.lockouts.find((x) => x.id === lo.id);
+                              if (target) target.ignored = !target.ignored;
+                              recomputeLearnedCapsFromLockouts(st);
+                            },
+                            { immediateRender: true }
+                          );
                         },
                       },
                       lo.ignored ? 'Restore' : 'Ignore'
@@ -758,10 +785,13 @@ export class UsageMeterDashboard {
                         className: 'asum-icon-btn',
                         title: 'Delete',
                         onClick: () => {
-                          void this.cb.mutateState((st) => {
-                            st.lockouts = st.lockouts.filter((x) => x.id !== lo.id);
-                            recomputeLearnedCapsFromLockouts(st);
-                          });
+                          void this.cb.mutateState(
+                            (st) => {
+                              st.lockouts = st.lockouts.filter((x) => x.id !== lo.id);
+                              recomputeLearnedCapsFromLockouts(st);
+                            },
+                            { immediateRender: true }
+                          );
                         },
                       },
                       '🗑'
@@ -1062,10 +1092,20 @@ export class UsageMeterDashboard {
         if (!f) return;
         try {
           const parsed: unknown = JSON.parse(await f.text());
-          const normalized = normalizeMeterState(parsed);
-          await this.cb.mutateState((st) => {
-            Object.assign(st, normalized);
-          });
+          const validated = parseAndValidateMeterState(parsed);
+          if (!validated.ok || validated.empty) {
+            this.cb.toast(`Invalid backup file: ${validated.ok ? 'empty state' : validated.reason}`, {
+              level: 'error',
+            });
+            input.value = '';
+            return;
+          }
+          await this.cb.mutateState(
+            (st) => {
+              Object.assign(st, validated.state);
+            },
+            { allowOverwriteCorrupted: true, immediateRender: true }
+          );
           this.cb.toast('Full backup restored!', { level: 'info' });
         } catch {
           this.cb.toast('Invalid JSON backup file.', { level: 'error' });
@@ -1582,9 +1622,12 @@ export class UsageMeterDashboard {
                     'Erase ALL turns, lockout history, learned caps, and settings?'
                   )
                 ) {
-                  void this.cb.mutateState((st) => {
-                    Object.assign(st, createEmptyMeterState());
-                  });
+                  void this.cb.mutateState(
+                    (st) => {
+                      Object.assign(st, createEmptyMeterState());
+                    },
+                    { allowOverwriteCorrupted: true, immediateRender: true }
+                  );
                   this.cb.syncPlanFromDom(true);
                 }
               },

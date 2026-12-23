@@ -222,10 +222,17 @@ export interface MainBridgeClient {
   requestStats(): void;
 }
 
+export type StorageReadResult<T> =
+  | { status: 'ok'; found: true; value: T }
+  | { status: 'ok'; found: false }
+  | { status: 'invalidated' }
+  | { status: 'error'; error: unknown };
+
 export interface ScopedPluginStorage<TSettings extends Record<string, unknown>> {
   getSettings(): Promise<TSettings>;
   setSettings(partial: Partial<TSettings>): Promise<TSettings>;
   getData<T>(key: string, fallback: T): Promise<T>;
+  getDataWithStatus<T>(key: string): Promise<StorageReadResult<T>>;
   setData<T>(key: string, value: T): Promise<void>;
   mutateData<T>(key: string, fallback: T, mutator: (current: T) => T | void): Promise<T>;
   removeData(key: string): Promise<void>;
@@ -233,6 +240,8 @@ export interface ScopedPluginStorage<TSettings extends Record<string, unknown>> 
   onSettingsChange(listener: (next: TSettings, prev: TSettings) => void): () => void;
   /** Read another plugin's public data key (read-only cross-plugin lookup). */
   readExternalData<T>(otherPluginId: string, key: string, fallback: T): Promise<T>;
+  /** Returns false once the extension context has been invalidated (e.g. after extension reload). */
+  isAvailable(): boolean;
 }
 
 export interface ShadowUiHost {

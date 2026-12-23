@@ -1,12 +1,20 @@
-import { STORAGE_KEYS, type ScopedPluginStorage } from './types';
+import { STORAGE_KEYS, type ScopedPluginStorage, type StorageReadResult } from './types';
 
 type ChangeListener = (next: unknown, prev: unknown) => void;
+
+export class StorageMutationAbort extends Error {
+  constructor(message = 'Storage mutation aborted') {
+    super(message);
+    this.name = 'StorageMutationAbort';
+  }
+}
 
 export interface StorageBackend {
   get(keys: string | string[] | null): Promise<Record<string, unknown>>;
   set(items: Record<string, unknown>): Promise<void>;
   remove(keys: string | string[]): Promise<void>;
   addChangeListener(cb: (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>) => void): () => void;
+  isAvailable?: () => boolean;
 }
 
 function isContextValid(): boolean {
@@ -24,32 +32,24 @@ function isContextInvalidatedError(err: unknown): boolean {
 
 function createChromeLocalBackend(): StorageBackend {
   return {
+    isAvailable: isContextValid,
     async get(keys) {
-      if (!isContextValid()) return {};
-      try {
-        return await chrome.storage.local.get(keys);
-      } catch (err) {
-        if (isContextInvalidatedError(err)) return {};
-        throw err;
+      if (!isContextValid()) {
+        throw new Error('Extension context invalidated.');
       }
+      return await chrome.storage.local.get(keys);
     },
     async set(items) {
-      if (!isContextValid()) return;
-      try {
-        await chrome.storage.local.set(items);
-      } catch (err) {
-        if (isContextInvalidatedError(err)) return;
-        throw err;
+      if (!isContextValid()) {
+        throw new Error('Extension context invalidated.');
       }
+      await chrome.storage.local.set(items);
     },
     async remove(keys) {
-      if (!isContextValid()) return;
-      try {
-        await chrome.storage.local.remove(keys);
-      } catch (err) {
-        if (isContextInvalidatedError(err)) return;
-        throw err;
+      if (!isContextValid()) {
+        throw new Error('Extension context invalidated.');
       }
+      await chrome.storage.local.remove(keys);
     },
     addChangeListener(cb) {
       if (!isContextValid()) return () => {};
@@ -82,12 +82,19 @@ export class StorageManager {
   private readonly backend: StorageBackend;
   private readonly listeners = new Map<string, Set<ChangeListener>>();
   private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly cache = new Map<string, unknown>();
   private readonly removeBackendListener: () => void;
+  private contextInvalidated = false;
 
   constructor(backend: StorageBackend = createChromeLocalBackend()) {
     this.backend = backend;
     this.removeBackendListener = this.backend.addChangeListener((changes) => {
       for (const [key, change] of Object.entries(changes)) {
+        if (change.newValue === undefined) {
+          this.cache.delete(key);
+        } else {
+          this.cache.set(key, structuredCloneSafe(change.newValue));
+        }
         const set = this.listeners.get(key);
         if (!set || set.size === 0) continue;
         for (const fn of Array.from(set)) {
@@ -101,45 +108,99 @@ export class StorageManager {
     });
   }
 
-  async get<T>(key: string, fallback: T): Promise<T> {
+  isAvailable(): boolean {
+    if (this.contextInvalidated) return false;
+    return this.backend.isAvailable ? this.backend.isAvailable() : true;
+  }
+
+  async getWithStatus<T>(key: string): Promise<StorageReadResult<T>> {
+    if (!this.isAvailable()) {
+      return { status: 'invalidated' };
+    }
     try {
       const result = await this.backend.get(key);
       if (Object.prototype.hasOwnProperty.call(result, key) && result[key] !== undefined) {
+        this.cache.set(key, structuredCloneSafe(result[key]));
+        return { status: 'ok', found: true, value: result[key] as T };
+      }
+      this.cache.delete(key);
+      return { status: 'ok', found: false };
+    } catch (err) {
+      if (isContextInvalidatedError(err)) {
+        this.contextInvalidated = true;
+        return { status: 'invalidated' };
+      }
+      console.error(`[AI Studio Powerpack] Storage get failed for "${key}":`, err);
+      return { status: 'error', error: err };
+    }
+  }
+
+  async get<T>(key: string, fallback: T): Promise<T> {
+    if (!this.isAvailable()) {
+      return this.cache.has(key) ? structuredCloneSafe(this.cache.get(key) as T) : fallback;
+    }
+    try {
+      const result = await this.backend.get(key);
+      if (Object.prototype.hasOwnProperty.call(result, key) && result[key] !== undefined) {
+        this.cache.set(key, structuredCloneSafe(result[key]));
         return result[key] as T;
       }
+      this.cache.delete(key);
       return fallback;
     } catch (err) {
-      if (!isContextInvalidatedError(err)) {
+      if (isContextInvalidatedError(err)) {
+        this.contextInvalidated = true;
+      } else {
         console.error(`[AI Studio Powerpack] Storage get failed for "${key}":`, err);
       }
-      return fallback;
+      return this.cache.has(key) ? structuredCloneSafe(this.cache.get(key) as T) : fallback;
     }
   }
 
   async set<T>(key: string, value: T): Promise<void> {
     await this.enqueue(key, async () => {
+      if (!this.isAvailable()) return;
       try {
         await this.backend.set({ [key]: value });
+        this.cache.set(key, structuredCloneSafe(value));
       } catch (err) {
-        if (!isContextInvalidatedError(err)) throw err;
+        if (isContextInvalidatedError(err)) {
+          this.contextInvalidated = true;
+          return;
+        }
+        throw err;
       }
     });
   }
 
   async setMany(items: Record<string, unknown>): Promise<void> {
+    if (!this.isAvailable()) return;
     try {
       await this.backend.set(items);
+      for (const [k, v] of Object.entries(items)) {
+        this.cache.set(k, structuredCloneSafe(v));
+      }
     } catch (err) {
-      if (!isContextInvalidatedError(err)) throw err;
+      if (isContextInvalidatedError(err)) {
+        this.contextInvalidated = true;
+        return;
+      }
+      throw err;
     }
   }
 
   async remove(key: string): Promise<void> {
     await this.enqueue(key, async () => {
+      if (!this.isAvailable()) return;
       try {
         await this.backend.remove(key);
+        this.cache.delete(key);
       } catch (err) {
-        if (!isContextInvalidatedError(err)) throw err;
+        if (isContextInvalidatedError(err)) {
+          this.contextInvalidated = true;
+          return;
+        }
+        throw err;
       }
     });
   }
@@ -147,17 +208,44 @@ export class StorageManager {
   /**
    * Atomic per-key read-modify-write serialized through a promise queue so rapid
    * concurrent updates never clobber each other.
+   *
+   * Safety guarantees:
+   * - On a backend read error, NEVER writes `fallback` over existing storage.
+   * - On extension context invalidation, preserves the last known cached value
+   *   instead of resetting to blank `fallback` and skips backend writes.
    */
   async mutate<T>(key: string, fallback: T, mutator: (current: T) => T | void): Promise<T> {
     return await this.enqueue(key, async () => {
-      const current = await this.get<T>(key, structuredCloneSafe(fallback));
-      const cloned = structuredCloneSafe(current);
-      const returned = mutator(cloned);
-      const next = returned !== undefined ? returned : cloned;
+      const read = await this.getWithStatus<T>(key);
+      if (read.status === 'error') {
+        throw read.error;
+      }
+      if (read.status === 'invalidated') {
+        const base = this.cache.has(key)
+          ? structuredCloneSafe(this.cache.get(key) as T)
+          : structuredCloneSafe(fallback);
+        const returned = mutator(base);
+        const next = returned !== undefined ? returned : base;
+        if (this.cache.has(key)) {
+          this.cache.set(key, structuredCloneSafe(next));
+        }
+        return next;
+      }
+
+      const current = read.found
+        ? structuredCloneSafe(read.value)
+        : structuredCloneSafe(fallback);
+      const returned = mutator(current);
+      const next = returned !== undefined ? returned : current;
       try {
         await this.backend.set({ [key]: next });
+        this.cache.set(key, structuredCloneSafe(next));
       } catch (err) {
-        if (!isContextInvalidatedError(err)) throw err;
+        if (isContextInvalidatedError(err)) {
+          this.contextInvalidated = true;
+          return next;
+        }
+        throw err;
       }
       return next;
     });
@@ -205,6 +293,9 @@ export class StorageManager {
       getData: async <T>(key: string, fallback: T) => {
         return await this.get<T>(STORAGE_KEYS.dataKey(pluginId, key), fallback);
       },
+      getDataWithStatus: async <T>(key: string) => {
+        return await this.getWithStatus<T>(STORAGE_KEYS.dataKey(pluginId, key));
+      },
       setData: async <T>(key: string, value: T) => {
         await this.set(STORAGE_KEYS.dataKey(pluginId, key), value);
       },
@@ -225,6 +316,7 @@ export class StorageManager {
       readExternalData: async <T>(otherPluginId: string, key: string, fallback: T) => {
         return await this.get<T>(STORAGE_KEYS.dataKey(otherPluginId, key), fallback);
       },
+      isAvailable: () => this.isAvailable(),
     };
   }
 
@@ -236,11 +328,13 @@ export class StorageManager {
   private enqueue<T>(key: string, task: () => Promise<T>): Promise<T> {
     const prev = this.locks.get(key) ?? Promise.resolve();
     const next = prev.catch(() => undefined).then(task);
-    const tracked = next.finally(() => {
-      if (this.locks.get(key) === tracked) {
-        this.locks.delete(key);
-      }
-    });
+    const tracked = next
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.locks.get(key) === tracked) {
+          this.locks.delete(key);
+        }
+      });
     this.locks.set(key, tracked);
     return next;
   }

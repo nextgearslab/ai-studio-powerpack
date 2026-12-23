@@ -32,11 +32,88 @@ export function createEmptyMeterState(): UsageMeterState {
   };
 }
 
+export type MeterStateParseResult =
+  | { ok: true; empty: boolean; state: UsageMeterState }
+  | { ok: false; reason: string; raw: unknown };
+
+const KNOWN_STATE_KEYS = [
+  'version',
+  'settings',
+  'turns',
+  'lockouts',
+  'customCaps',
+  'learnedCaps',
+] as const;
+
+export function parseAndValidateMeterState(raw: unknown): MeterStateParseResult {
+  if (raw === null || raw === undefined) {
+    return { ok: true, empty: true, state: createEmptyMeterState() };
+  }
+
+  let candidate: unknown = raw;
+  if (typeof raw === 'string') {
+    if (!raw.trim()) {
+      return { ok: false, reason: 'Stored state is an empty string', raw };
+    }
+    try {
+      candidate = JSON.parse(raw);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? 'parse error');
+      return { ok: false, reason: `Failed to parse stored state JSON: ${msg}`, raw };
+    }
+  }
+
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+    return { ok: false, reason: 'Stored state is not a plain object', raw };
+  }
+
+  const obj = candidate as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length > 0 && !KNOWN_STATE_KEYS.some((k) => Object.prototype.hasOwnProperty.call(obj, k))) {
+    return { ok: false, reason: 'Stored state has unrecognized schema keys', raw };
+  }
+
+  if (
+    obj.version !== undefined &&
+    (typeof obj.version !== 'number' || !Number.isFinite(obj.version))
+  ) {
+    return { ok: false, reason: 'Stored state has invalid version field', raw };
+  }
+  if (
+    obj.settings !== undefined &&
+    (typeof obj.settings !== 'object' || obj.settings === null || Array.isArray(obj.settings))
+  ) {
+    return { ok: false, reason: 'Stored state has invalid settings field', raw };
+  }
+  if (obj.turns !== undefined && !Array.isArray(obj.turns)) {
+    return { ok: false, reason: 'Stored state has non-array turns field', raw };
+  }
+  if (obj.lockouts !== undefined && !Array.isArray(obj.lockouts)) {
+    return { ok: false, reason: 'Stored state has non-array lockouts field', raw };
+  }
+  if (
+    obj.customCaps !== undefined &&
+    (typeof obj.customCaps !== 'object' || obj.customCaps === null || Array.isArray(obj.customCaps))
+  ) {
+    return { ok: false, reason: 'Stored state has invalid customCaps field', raw };
+  }
+  if (
+    obj.learnedCaps !== undefined &&
+    (typeof obj.learnedCaps !== 'object' ||
+      obj.learnedCaps === null ||
+      Array.isArray(obj.learnedCaps))
+  ) {
+    return { ok: false, reason: 'Stored state has invalid learnedCaps field', raw };
+  }
+
+  return { ok: true, empty: false, state: normalizeMeterState(obj) };
+}
+
 export function normalizeMeterState(raw: unknown): UsageMeterState {
   const base = createEmptyMeterState();
-  if (!raw || typeof raw !== 'object') return base;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
   const obj = raw as Partial<UsageMeterState>;
-  if (obj.settings && typeof obj.settings === 'object') {
+  if (obj.settings && typeof obj.settings === 'object' && !Array.isArray(obj.settings)) {
     const {
       activeModel: _activeModel,
       lastModel: _lastModel,
@@ -50,14 +127,20 @@ export function normalizeMeterState(raw: unknown): UsageMeterState {
   }
   base.settings.planCaps = Object.assign(
     JSON.parse(JSON.stringify(DEFAULT_PLAN_CAPS)) as Record<PlanTier, PlanCapConfig>,
-    obj.settings?.planCaps || {}
+    obj.settings?.planCaps && typeof obj.settings.planCaps === 'object'
+      ? obj.settings.planCaps
+      : {}
   );
   base.turns = Array.isArray(obj.turns) ? obj.turns : [];
   base.lockouts = Array.isArray(obj.lockouts) ? obj.lockouts : [];
   base.customCaps =
-    obj.customCaps && typeof obj.customCaps === 'object' ? obj.customCaps : {};
+    obj.customCaps && typeof obj.customCaps === 'object' && !Array.isArray(obj.customCaps)
+      ? obj.customCaps
+      : {};
   base.learnedCaps =
-    obj.learnedCaps && typeof obj.learnedCaps === 'object' ? obj.learnedCaps : {};
+    obj.learnedCaps && typeof obj.learnedCaps === 'object' && !Array.isArray(obj.learnedCaps)
+      ? obj.learnedCaps
+      : {};
   return base;
 }
 

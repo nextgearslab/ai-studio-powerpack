@@ -94,4 +94,88 @@ describe('StorageManager extension context invalidation', () => {
     await expect(storage.setMany({ k: 'v' })).rejects.toThrow('Quota exceeded');
     expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('preserves cached data instead of clobbering with empty fallback when context invalidates mid-session', async () => {
+    const backing = new Map<string, unknown>([
+      ['aispp:data:usage-meter:state', { turns: [{ id: 't1' }], lockouts: [{ id: 'lo1' }] }],
+    ]);
+    const getSpy = vi.fn(async (keys: string | string[] | null) => {
+      const out: Record<string, unknown> = {};
+      if (typeof keys === 'string' && backing.has(keys)) {
+        out[keys] = backing.get(keys);
+      }
+      return out;
+    });
+    const setSpy = vi.fn(async (items: Record<string, unknown>) => {
+      for (const [k, v] of Object.entries(items)) backing.set(k, v);
+    });
+
+    const runtimeObj: { id?: string } = { id: 'ext-123' };
+    (globalThis as { chrome?: unknown }).chrome = {
+      runtime: runtimeObj,
+      storage: {
+        local: { get: getSpy, set: setSpy, remove: vi.fn() },
+        onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+      },
+    };
+
+    const storage = new StorageManager();
+    const initial = await storage.get<{ turns: unknown[]; lockouts: unknown[] }>(
+      'aispp:data:usage-meter:state',
+      { turns: [], lockouts: [] }
+    );
+    expect(initial.turns).toHaveLength(1);
+    expect(initial.lockouts).toHaveLength(1);
+    expect(storage.isAvailable()).toBe(true);
+
+    // Simulate extension reload invalidating the open tab context
+    delete runtimeObj.id;
+    expect(storage.isAvailable()).toBe(false);
+
+    // Subsequent get() and mutate() must preserve previously cached data, never fall back to empty defaults
+    const afterGet = await storage.get<{ turns: unknown[]; lockouts: unknown[] }>(
+      'aispp:data:usage-meter:state',
+      { turns: [], lockouts: [] }
+    );
+    expect(afterGet.turns).toHaveLength(1);
+    expect(afterGet.lockouts).toHaveLength(1);
+
+    const afterMutate = await storage.mutate<{ turns: unknown[]; lockouts: unknown[] }>(
+      'aispp:data:usage-meter:state',
+      { turns: [], lockouts: [] },
+      (cur) => {
+        cur.lockouts.push({ id: 'lo2' });
+      }
+    );
+    expect(afterMutate.turns).toHaveLength(1);
+    expect(afterMutate.lockouts).toHaveLength(2);
+    expect(setSpy).not.toHaveBeenCalled();
+    // Underlying storage untouched
+    expect((backing.get('aispp:data:usage-meter:state') as { turns: unknown[] }).turns).toHaveLength(1);
+    storage.dispose();
+  });
+
+  it('never writes fallback defaults over existing storage when backend.get fails during mutate()', async () => {
+    const setSpy = vi.fn(async () => {});
+    const backend: StorageBackend = {
+      get: vi.fn(async () => {
+        throw new Error('Transient IPC failure');
+      }),
+      set: setSpy,
+      remove: vi.fn(async () => {}),
+      addChangeListener: () => () => {},
+    };
+
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const storage = new StorageManager(backend);
+
+    await expect(
+      storage.mutate<{ turns: string[] }>('aispp:data:usage-meter:state', { turns: [] }, (st) => {
+        st.turns.push('new');
+      })
+    ).rejects.toThrow('Transient IPC failure');
+
+    expect(setSpy).not.toHaveBeenCalled();
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+  });
 });

@@ -89,7 +89,7 @@ export function recomputeLearnedCapsFromLockouts(state: UsageMeterState): void {
   const groups: Record<string, LockoutRecord[]> = {};
   for (const lo of state.lockouts) {
     if (lo.ignored) continue;
-    if (!lo.rawTok || lo.rawTok <= 0) continue;
+    if (!Number.isFinite(lo.rawTok) || lo.rawTok <= 0) continue;
     const dayType = lo.isWeekend ? 'wkend' : 'wkday';
     const key = `${lo.plan.toUpperCase()}::${normalizeModel(lo.model)}::${dayType}`;
     if (!groups[key]) groups[key] = [];
