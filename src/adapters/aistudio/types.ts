@@ -48,6 +48,36 @@ export interface NavigateNewChatOptions {
   signal?: AbortSignal;
 }
 
+export type LockoutSignalKind = 'daily' | 'rate' | 'unknown';
+export type LockoutSignalSurface = 'toast' | 'modal' | 'banner' | 'turn_error' | 'alert';
+
+export interface LockoutAlertSignal {
+  element: Element;
+  kind: LockoutSignalKind;
+  surface: LockoutSignalSurface;
+  text: string;
+  resetText?: string;
+}
+
+export interface TurnErrorInfo {
+  isError: boolean;
+  kind: LockoutSignalKind;
+  message: string;
+  resetText?: string;
+  surface: LockoutSignalSurface;
+}
+
+export interface AvailableModelOption {
+  id: string;
+  label: string;
+}
+
+export interface RerunLastTurnOptions {
+  turnEl?: Element | null;
+  fallbackPromptText?: string;
+  signal?: AbortSignal;
+}
+
 export interface AiStudioSelectors {
   readonly TOOL_LABELS: readonly string[];
   isNewChatPath(pathname?: string): boolean;
@@ -87,9 +117,16 @@ export interface AiStudioSelectors {
   getTurnSignature(turnEl: Element, text: string): string;
   detectPlanFromDom(): 'FREE' | 'PRO' | 'ULTRA' | null;
   readModelForMeter(fallback?: string): string;
+  readActiveModelLabel(): string | null;
+  findModelSelectorControl(): HTMLElement | null;
   readTokenCountFromDom(): number | null;
+  extractResetCountdownText(text: string): string | undefined;
+  findLockoutAlertSignals(): LockoutAlertSignal[];
   findLockoutAlertElements(): Element[];
   findLockoutAlertElement(): Element | null;
+  inspectTurnError(turnEl: Element | null): TurnErrorInfo | null;
+  findRerunButtonForTurn(turnEl: Element | null): HTMLButtonElement | null;
+  findQuotaModalDismissButton(): HTMLButtonElement | null;
 }
 
 export interface AiStudioActions {
@@ -108,6 +145,10 @@ export interface AiStudioActions {
   getLastResponseMarkdown(opts?: { preferredRawMarkdown?: string }): string;
   navigateToNewChat(opts?: NavigateNewChatOptions): Promise<boolean>;
   scrubPromptBoxOverlays(killClass: string): number;
+  listAvailableModels(opts?: { signal?: AbortSignal }): Promise<AvailableModelOption[]>;
+  switchModel(targetModelId: string, opts?: { signal?: AbortSignal }): Promise<boolean>;
+  dismissQuotaModal(): Promise<boolean>;
+  rerunLastTurn(opts?: RerunLastTurnOptions): Promise<boolean>;
 }
 
 export interface AiStudioAdapter {

@@ -11,8 +11,69 @@ export interface ParsedGenerateResponse {
   dailyLimitHit: boolean;
   rateLimitHit: boolean;
   errorMessage: string;
+  resetText?: string;
   estOutChars: number;
   estThinkChars: number;
+}
+
+export function extractResetCountdownFromText(text: string): string | undefined {
+  if (!text) return undefined;
+  const m = text.match(
+    /resets?\s+in\s+((?:\d+\s*(?:hours?|hrs?|h)\s*,?\s*)?(?:\d+\s*(?:minutes?|mins?|m))?(?:\s*,?\s*\d+\s*(?:seconds?|secs?|s))?)/i
+  );
+  if (!m) return undefined;
+  const raw = m[1].trim().replace(/,\s*$/, '');
+  if (!raw) return undefined;
+  const hMatch = raw.match(/(\d+)\s*(?:hours?|hrs?|h)\b/i);
+  const mMatch = raw.match(/(\d+)\s*(?:minutes?|mins?|m)\b/i);
+  const sMatch = raw.match(/(\d+)\s*(?:seconds?|secs?|s)\b/i);
+  const parts: string[] = [];
+  if (hMatch) parts.push(`${hMatch[1]}h`);
+  if (mMatch) parts.push(`${mMatch[1]}m`);
+  if (sMatch && parts.length === 0) parts.push(`${sMatch[1]}s`);
+  return parts.length > 0 ? parts.join(' ') : raw;
+}
+
+export function isDailyQuotaErrorText(text: string): boolean {
+  if (!text) return false;
+  const lower = text.toLowerCase();
+  const dailyPatterns = [
+    'daily limit of tokens',
+    'daily limit of requests',
+    'out of free generations',
+    'daily quota',
+    'tokens per day',
+    'requests per day',
+    'daily token limit',
+    'daily request limit',
+    'daily limit for this model',
+    'exceeded your daily',
+    'reached your google ai pro limit',
+    'reached your google ai ultra limit',
+    'reached your google ai free limit',
+  ];
+  if (dailyPatterns.some((p) => lower.includes(p))) return true;
+  if (/reached (?:your|the)\s+(?:[\w\s]{0,40}\s+)?daily\s+(?:(?:token|request)\s+)?limit/i.test(text)) {
+    return true;
+  }
+  if (
+    /quota exceeded|resource_exhausted/i.test(text) &&
+    /(?:try again tomorrow|resets in \d+\s*(?:hours?|hrs?|h))/i.test(text)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isRateQuotaErrorText(text: string): boolean {
+  if (!text) return false;
+  const lower = text.toLowerCase();
+  return (
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests')
+  );
 }
 
 const MODEL_RESOURCE_RE = /^(?:publishers\/google\/)?models\/([a-z0-9._-]+)$/i;
@@ -253,28 +314,13 @@ export function extractUsageAndContentFromResponse(rawText: string): ParsedGener
   if (!rawText || typeof rawText !== 'string') return out;
   const lower = rawText.toLowerCase();
 
-  const dailyPatterns = [
-    'daily limit of tokens',
-    'out of free generations',
-    'daily quota',
-    'tokens per day',
-    'daily token limit',
-    'daily limit for this model',
-    'exceeded your daily',
-  ];
-  if (
-    dailyPatterns.some((p) => lower.includes(p)) ||
-    /reached (?:your|the)\s+(?:[\w\s]{0,40}\s+)?daily\s+(?:token\s+)?limit/i.test(rawText)
-  ) {
+  if (isDailyQuotaErrorText(rawText)) {
     out.dailyLimitHit = true;
     out.rateLimitHit = true;
-  } else if (
-    lower.includes('resource_exhausted') ||
-    lower.includes('quota exceeded') ||
-    lower.includes('rate limit')
-  ) {
+  } else if (isRateQuotaErrorText(rawText)) {
     out.rateLimitHit = true;
   }
+  out.resetText = extractResetCountdownFromText(rawText);
 
   if (
     lower.includes('"finishreason":"safety"') ||
@@ -411,8 +457,31 @@ export function extractUsageAndContentFromResponse(rawText: string): ParsedGener
         if (rec.thought) out.estThinkChars += rec.text.length;
         else out.estOutChars += rec.text.length;
       }
-      if (rec.error && typeof rec.error === 'object' && 'message' in rec.error) {
-        out.errorMessage = String((rec.error as { message?: unknown }).message || '');
+      if (rec.error && typeof rec.error === 'object') {
+        const errRec = rec.error as { code?: unknown; status?: unknown; message?: unknown };
+        if (typeof errRec.message === 'string' && errRec.message) {
+          out.errorMessage = errRec.message;
+        }
+        const errCode = Number(errRec.code);
+        const errStatus = typeof errRec.status === 'string' ? errRec.status.toUpperCase() : '';
+        if (errCode === 429 || errCode === 8 || errStatus === 'RESOURCE_EXHAUSTED') {
+          out.rateLimitHit = true;
+          if (isDailyQuotaErrorText(out.errorMessage)) {
+            out.dailyLimitHit = true;
+          }
+        }
+      }
+      if (
+        (rec.code === 8 || rec.code === 429 || rec.status === 'RESOURCE_EXHAUSTED') &&
+        (typeof rec.message === 'string' || rec.status === 'RESOURCE_EXHAUSTED')
+      ) {
+        out.rateLimitHit = true;
+        if (typeof rec.message === 'string' && rec.message) {
+          out.errorMessage = rec.message;
+          if (isDailyQuotaErrorText(rec.message)) {
+            out.dailyLimitHit = true;
+          }
+        }
       }
       for (const v of Object.values(rec)) inspectNode(v, depth + 1);
       return;
@@ -420,6 +489,23 @@ export function extractUsageAndContentFromResponse(rawText: string): ParsedGener
 
     if (Array.isArray(node)) {
       inspectUsageTuple(node);
+
+      // Clients6 / gRPC-JSON error tuple: [8, "Quota exceeded: ..."] (gRPC code 8 = RESOURCE_EXHAUSTED)
+      if (
+        node.length >= 2 &&
+        (node[0] === 8 || node[0] === 429) &&
+        typeof node[1] === 'string' &&
+        node[1].length > 0 &&
+        (isRateQuotaErrorText(node[1]) ||
+          isDailyQuotaErrorText(node[1]) ||
+          /failed to generate|quota|limit/i.test(node[1]))
+      ) {
+        out.rateLimitHit = true;
+        out.errorMessage = node[1];
+        if (isDailyQuotaErrorText(node[1])) {
+          out.dailyLimitHit = true;
+        }
+      }
 
       if (
         node.length >= 2 &&
@@ -448,6 +534,10 @@ export function extractUsageAndContentFromResponse(rawText: string): ParsedGener
     out.outTok = found.outTok;
     out.thinkTok = found.thinkTok;
     out.source = 'usage_metadata';
+  }
+
+  if (out.errorMessage && !out.resetText) {
+    out.resetText = extractResetCountdownFromText(out.errorMessage);
   }
 
   return out;

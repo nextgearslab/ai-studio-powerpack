@@ -3,6 +3,8 @@ import type {
   NetRpcCompleteEvent,
   PluginContext,
   PowerpackPlugin,
+  QuotaLimitHitEvent,
+  QuotaLimitKind,
 } from '../../core/types';
 import {
   computeAnalytics,
@@ -17,7 +19,10 @@ import {
   extractLastTurnFromDriveSaveBody,
   extractModelFromRequest,
   extractModelFromResponse,
+  extractResetCountdownFromText,
   extractUsageAndContentFromResponse,
+  isDailyQuotaErrorText,
+  isRateQuotaErrorText,
   parseCountTokensResponse,
   safeParseStreamingJson,
 } from './parsers';
@@ -40,6 +45,66 @@ export interface UsageMeterPluginSettings extends Record<string, unknown> {
 const STATE_DATA_KEY = 'state';
 const RECONCILE_WINDOW_MS = 5 * 60 * 1000;
 const ROUTE_HYDRATION_RETRY_MS = [150, 500, 1200] as const;
+
+function normalizeAlertSig(text: string): string {
+  return text
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .replace(/resets?\s+in\s+[^).]+/gi, 'resets in <t>');
+}
+
+function isPersistentChatId(chatId: string): boolean {
+  return Boolean(chatId && chatId !== 'new_chat' && !chatId.startsWith('session:'));
+}
+
+function findChunkErrorString(node: unknown, depth = 0): string | null {
+  if (depth > 4 || node == null) return null;
+  if (typeof node === 'string') {
+    if (
+      node.length <= 500 &&
+      (isDailyQuotaErrorText(node) || isRateQuotaErrorText(node))
+    ) {
+      return node;
+    }
+    return null;
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = findChunkErrorString(item, depth + 1);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function reclassifyRecentEmptyTurnAsRateLimited(
+  st: UsageMeterState,
+  chatId: string,
+  model: string,
+  now: number,
+  note: string
+): number {
+  const normModel = normalizeModel(model);
+  let attemptedIn = 0;
+  for (let i = st.turns.length - 1; i >= 0; i--) {
+    const t = st.turns[i];
+    if (t.chatId !== chatId) continue;
+    if (Math.abs(now - (t.ts || 0)) > 20_000) continue;
+    const tm = normalizeModel(t.model);
+    if (normModel !== 'unknown' && tm !== 'unknown' && tm !== normModel) continue;
+    if (t.outTok === 0 && t.thinkTok === 0 && t.status === 'ok') {
+      t.status = 'rate_limited';
+      t.note = note;
+      if (normModel !== 'unknown' && tm === 'unknown') {
+        t.model = normModel;
+      }
+      attemptedIn = Math.max(attemptedIn, t.inTok || 0);
+      break;
+    }
+  }
+  return attemptedIn;
+}
 
 function reconcileUnknownDomFallbackTurns(
   st: UsageMeterState,
@@ -104,14 +169,22 @@ class UsageMeterController {
     { id: string; ts: number; source: string }
   > = {};
   private readonly seenUpdatePromptTurns = new Set<string>();
-  private staleLockoutElements = new WeakSet<Element>();
+  private staleLockoutSignatures = new WeakMap<Element, string>();
   private activeGenerationAttempt: {
     model: string;
     chatId: string;
     startedAt: number;
     succeeded: boolean;
     networkLockoutHandled: boolean;
+    domDailyLockoutHandled: boolean;
+    domRateLockoutHandled: boolean;
   } | null = null;
+  private lastArmedAt = 0;
+  private readonly recentLimitByChat: Record<
+    string,
+    { model: string; kind: QuotaLimitKind; ts: number; message: string; resetText?: string }
+  > = {};
+  private lastQuotaEventEmitted = { key: '', kind: '' as string, resetText: '', ts: 0 };
   private lastGenSignature = { key: '', ts: 0 };
 
   private domFallbackState = {
@@ -124,6 +197,7 @@ class UsageMeterController {
 
   private refreshTimerId = -1;
   private domCheckTimerId = -1;
+  private domLockoutTimerId = -1;
 
   async init(ctx: PluginContext<UsageMeterPluginSettings>): Promise<void> {
     this.ctx = ctx;
@@ -166,6 +240,10 @@ class UsageMeterController {
       if (this.syncTabModelFromDom()) {
         this.scheduleUiRefresh();
       }
+    });
+
+    ctx.bus.on('aistudio:generation-attempt', (ev) => {
+      this.armGenerationAttempt(ev.modelId, ev.chatId);
     });
 
     const handleTabFocus = () => {
@@ -304,6 +382,10 @@ class UsageMeterController {
         this.ctx.timers.clearTimeout(this.domCheckTimerId);
         this.domCheckTimerId = -1;
       }
+      if (this.domLockoutTimerId !== -1) {
+        this.ctx.timers.clearTimeout(this.domLockoutTimerId);
+        this.domLockoutTimerId = -1;
+      }
       if (this.domFallbackState.pendingTimerId !== -1) {
         this.ctx.timers.clearTimeout(this.domFallbackState.pendingTimerId);
         this.domFallbackState.pendingTimerId = -1;
@@ -314,8 +396,13 @@ class UsageMeterController {
       this.ctx.ui.unmountDialog('dashboard');
       this.ctx.ui.removeStyleSheet('usage-meter');
     }
-    this.staleLockoutElements = new WeakSet<Element>();
+    this.staleLockoutSignatures = new WeakMap<Element, string>();
     this.activeGenerationAttempt = null;
+    this.lastArmedAt = 0;
+    for (const k of Object.keys(this.recentLimitByChat)) {
+      delete this.recentLimitByChat[k];
+    }
+    this.lastQuotaEventEmitted = { key: '', kind: '', resetText: '', ts: 0 };
     this.tabModel = 'unknown';
     this.tabModelChatId = '';
     this.currentChatId = '';
@@ -370,6 +457,10 @@ class UsageMeterController {
     const curChat = this.getActiveChatId();
     if (this.tabModel !== 'unknown' && this.tabModelChatId === curChat) {
       return this.tabModel;
+    }
+    if (isPersistentChatId(curChat)) {
+      const hist = this.getLastKnownModelForChatToday(curChat);
+      if (hist !== 'unknown') return hist;
     }
     return 'unknown';
   }
@@ -566,12 +657,127 @@ class UsageMeterController {
     this.scheduleUiRefresh();
   }
 
-  private markCurrentLockoutBannersStale(): void {
+  private markCurrentLockoutBannersStale(reset = false): void {
     const ctx = this.ctx;
     if (!ctx) return;
-    for (const el of ctx.adapter.selectors.findLockoutAlertElements()) {
-      this.staleLockoutElements.add(el);
+    if (reset) {
+      this.staleLockoutSignatures = new WeakMap<Element, string>();
     }
+    for (const sig of ctx.adapter.selectors.findLockoutAlertSignals()) {
+      this.staleLockoutSignatures.set(sig.element, normalizeAlertSig(sig.text));
+    }
+  }
+
+  private armGenerationAttempt(modelOverride?: string, chatIdOverride?: string): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const now = Date.now();
+    const curChat = chatIdOverride || this.getActiveChatId();
+    const overrideNorm = normalizeModel(modelOverride);
+    const resolvedModel =
+      overrideNorm !== 'unknown'
+        ? overrideNorm
+        : this.resolveModelForChat({ chatId: curChat });
+
+    // Avoid double-arming within 100ms when programmatic submit also triggers synthetic click/keydown
+    if (
+      this.activeGenerationAttempt &&
+      this.activeGenerationAttempt.chatId === curChat &&
+      now - this.lastArmedAt < 100
+    ) {
+      if (resolvedModel !== 'unknown' && this.activeGenerationAttempt.model === 'unknown') {
+        this.activeGenerationAttempt.model = resolvedModel;
+      }
+      return;
+    }
+    this.lastArmedAt = now;
+
+    const { selectors } = ctx.adapter;
+    if (this.domFallbackState.chatId !== curChat) {
+      this.domFallbackState.chatId = curChat;
+      this.domFallbackState.baselineTokens = selectors.readTokenCountFromDom();
+    } else if (this.domFallbackState.baselineTokens === null) {
+      this.domFallbackState.baselineTokens = selectors.readTokenCountFromDom();
+    }
+
+    if (resolvedModel !== 'unknown') {
+      this.handleLocalModelChange(resolvedModel, curChat);
+    }
+
+    // Snapshot ONLY currently-mounted lockout signals as stale before the new attempt starts.
+    // Reused Angular containers that were cleared between turns are dropped so fresh errors trigger cleanly.
+    this.markCurrentLockoutBannersStale(true);
+
+    this.domFallbackState.userTriggeredAt = now;
+    this.activeGenerationAttempt = {
+      model: resolvedModel,
+      chatId: curChat,
+      startedAt: now,
+      succeeded: false,
+      networkLockoutHandled: false,
+      domDailyLockoutHandled: false,
+      domRateLockoutHandled: false,
+    };
+  }
+
+  private emitQuotaLimitHit(opts: {
+    modelId: string;
+    kind: QuotaLimitKind;
+    message: string;
+    resetText?: string;
+    source: 'network' | 'dom';
+    chatId?: string;
+  }): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const now = Date.now();
+    const modelId = normalizeModel(opts.modelId);
+    const chatId = opts.chatId || this.getActiveChatId();
+    const key = `${chatId}::${modelId}`;
+
+    // Keep recent limit cache for update_prompt reconciliation
+    const prevRecent = this.recentLimitByChat[chatId];
+    if (
+      !prevRecent ||
+      now - prevRecent.ts > 20_000 ||
+      opts.kind === 'daily' ||
+      (!prevRecent.resetText && opts.resetText)
+    ) {
+      this.recentLimitByChat[chatId] = {
+        model: modelId,
+        kind: opts.kind,
+        ts: now,
+        message: opts.message,
+        resetText: opts.resetText,
+      };
+    }
+
+    // Deduplicate identical burst emissions while allowing upgrades (rate -> daily, or adding resetText)
+    const isDuplicate =
+      this.lastQuotaEventEmitted.key === key &&
+      now - this.lastQuotaEventEmitted.ts < 2500 &&
+      (this.lastQuotaEventEmitted.kind === opts.kind ||
+        this.lastQuotaEventEmitted.kind === 'daily') &&
+      (!opts.resetText || Boolean(this.lastQuotaEventEmitted.resetText));
+    if (isDuplicate) return;
+
+    this.lastQuotaEventEmitted = {
+      key,
+      kind: opts.kind,
+      resetText: opts.resetText || '',
+      ts: now,
+    };
+
+    const payload: QuotaLimitHitEvent = {
+      modelId,
+      kind: opts.kind,
+      message: opts.message,
+      resetText: opts.resetText,
+      source: opts.source,
+      chatId,
+      ts: now,
+    };
+    ctx.bus.emit('quota:limit-hit', payload);
   }
 
   private handleLocalModelChange(nextModel: string, chatIdOverride?: string): boolean {
@@ -615,7 +821,14 @@ class UsageMeterController {
     const urlModel = normalizeModel(
       routeUrl ? ctx.adapter.selectors.getUrlModel(routeUrl) : ctx.adapter.selectors.getUrlModel()
     );
-    const detected = domModel !== 'unknown' ? domModel : urlModel;
+    const detected =
+      domModel !== 'unknown'
+        ? domModel
+        : urlModel !== 'unknown'
+          ? urlModel
+          : isPersistentChatId(activeChatId)
+            ? this.getLastKnownModelForChatToday(activeChatId)
+            : 'unknown';
     if (detected === 'unknown') return false;
     return this.handleLocalModelChange(detected, activeChatId);
   }
@@ -745,17 +958,19 @@ class UsageMeterController {
     attemptedInTok?: number;
     autoConfirm?: boolean;
     reasonText?: string;
+    chatId?: string;
   }): LockoutRecord | null {
     const ctx = this.ctx;
     if (!ctx) return null;
 
     const domModel = this.readDomModelOnly();
     const m = normalizeModel(
-      opts.model || (domModel !== 'unknown' ? domModel : this.tabModel)
+      opts.model || (domModel !== 'unknown' ? domModel : this.getTabModelForCurrentRoute())
     );
     if (!m || m === 'unknown') return null;
 
     const now = Date.now();
+    const chatId = opts.chatId || this.getActiveChatId();
     const todayStr = getResetCountdown(this.appState.settings.timezoneMode).todayStr;
     const debounceKey = `${m}::${todayStr}`;
     if (
@@ -767,12 +982,30 @@ class UsageMeterController {
     }
     this.lastLockoutNoticeByModel[debounceKey] = now;
 
+    // Reclassify any immediately preceding 0-out/0-think update_prompt turn so it does NOT inflate raw usage
+    let reclaimedAttemptedIn = 0;
+    if (opts.triggerSource !== 'manual') {
+      reclaimedAttemptedIn = reclassifyRecentEmptyTurnAsRateLimited(
+        this.appState,
+        chatId,
+        m,
+        now,
+        'quota'
+      );
+    }
+
     const analytics = computeAnalytics(this.appState);
     const bucket = analytics.todayByModel[m] || newBucket();
     const pst = getPacificParts(now, this.appState.settings.timezoneMode);
     const plan = this.appState.settings.plan.toUpperCase();
+    const attemptedInTok = Math.round(opts.attemptedInTok || reclaimedAttemptedIn || 0);
 
     if (!opts.autoConfirm || !this.appState.settings.autoSaveLockout) {
+      if (reclaimedAttemptedIn > 0) {
+        void this.mutateState((st) => {
+          reclassifyRecentEmptyTurnAsRateLimited(st, chatId, m, now, 'quota');
+        });
+      }
       ctx.ui.toast(
         `⚠️ Rate limit on ${m} (${fmtM(bucket.rawTok)} raw today). Save as daily cap?`,
         {
@@ -785,9 +1018,10 @@ class UsageMeterController {
                 this.recordLockoutEvent({
                   model: m,
                   triggerSource: `${opts.triggerSource}_confirmed`,
-                  attemptedInTok: opts.attemptedInTok,
+                  attemptedInTok,
                   autoConfirm: true,
                   reasonText: opts.reasonText,
+                  chatId,
                 });
               },
             },
@@ -815,13 +1049,16 @@ class UsageMeterController {
       thinkTok: bucket.thinkTok,
       rawTok: bucket.rawTok,
       w5Tok: bucket.w5Tok,
-      attemptedInTok: Math.round(opts.attemptedInTok || 0),
+      attemptedInTok,
       triggerSource: opts.triggerSource,
       reasonText: (opts.reasonText || '').slice(0, 140),
       ignored: false,
     };
 
     void this.mutateState((st) => {
+      if (opts.triggerSource !== 'manual') {
+        reclassifyRecentEmptyTurnAsRateLimited(st, chatId, m, now, 'quota');
+      }
       st.lockouts.push(lockout);
       recomputeLearnedCapsFromLockouts(st);
     });
@@ -956,20 +1193,35 @@ class UsageMeterController {
     });
 
     if (status === 429 || parsed.dailyLimitHit || parsed.rateLimitHit) {
+      const limitKind: QuotaLimitKind = parsed.dailyLimitHit ? 'daily' : 'rate';
+      const limitMsg =
+        parsed.errorMessage ||
+        (parsed.dailyLimitHit ? 'Daily quota limit reached' : `Rate limit exceeded (HTTP ${status || 429})`);
+      const resetText = parsed.resetText || extractResetCountdownFromText(limitMsg);
+
       if (
         this.activeGenerationAttempt &&
-        (this.activeGenerationAttempt.chatId === chatId ||
-          this.doesAttemptMatch(chatId, model))
+        (this.activeGenerationAttempt.chatId === targetChatId ||
+          this.doesAttemptMatch(targetChatId, model))
       ) {
         this.activeGenerationAttempt.networkLockoutHandled = true;
       }
       this.markCurrentLockoutBannersStale();
+      this.emitQuotaLimitHit({
+        modelId: model,
+        kind: limitKind,
+        message: limitMsg,
+        resetText,
+        source: 'network',
+        chatId: targetChatId,
+      });
       this.recordLockoutEvent({
         model,
         triggerSource: parsed.dailyLimitHit ? 'rpc_daily_limit' : `http_${status || '429'}`,
         attemptedInTok: parsed.inTok || bestFallbackIn,
         autoConfirm: parsed.dailyLimitHit,
-        reasonText: parsed.errorMessage || `HTTP ${status}`,
+        reasonText: limitMsg,
+        chatId: targetChatId,
       });
       return;
     }
@@ -1052,6 +1304,13 @@ class UsageMeterController {
     });
     if (rpcModel && rpcModel !== 'unknown' && chatId === this.getActiveChatId()) {
       this.handleLocalModelChange(rpcModel, chatId);
+      if (
+        this.activeGenerationAttempt &&
+        this.activeGenerationAttempt.chatId === chatId &&
+        normalizeModel(this.activeGenerationAttempt.model) === 'unknown'
+      ) {
+        this.activeGenerationAttempt.model = rpcModel;
+      }
     }
     const chatTitle =
       Array.isArray(root[4]) && typeof root[4][0] === 'string' && root[4][0].trim()
@@ -1075,6 +1334,7 @@ class UsageMeterController {
     let lastThink = 0;
     let lastModelTsMs = 0;
     let lastModelIdx = -1;
+    let lastModelChunkError: string | null = null;
 
     chunks.forEach((ch, idx) => {
       if (!Array.isArray(ch)) return;
@@ -1096,7 +1356,12 @@ class UsageMeterController {
           lastIn = runningCtx;
           lastOut = 0;
           lastThink = 0;
+          lastModelChunkError = null;
           pendingUser = false;
+        }
+        const chunkErr = findChunkErrorString(ch);
+        if (chunkErr) {
+          lastModelChunkError = chunkErr;
         }
         if (isThought) lastThink += toks;
         else {
@@ -1108,6 +1373,58 @@ class UsageMeterController {
       }
     });
 
+    const isEmptyFailedOutput = lastOut === 0 && lastThink === 0;
+    if (isEmptyFailedOutput) {
+      // Check DOM lockout signals synchronously in case the modal/toast/banner is already rendered
+      this.checkDomLockoutFallback();
+    } else if (
+      !lastModelChunkError &&
+      this.activeGenerationAttempt &&
+      this.doesAttemptMatch(chatId, resolvedModel)
+    ) {
+      this.activeGenerationAttempt.succeeded = true;
+    }
+
+    const recentLimit = this.recentLimitByChat[chatId];
+    const hasActiveLimit = Boolean(
+      lastModelChunkError ||
+        (recentLimit && now - recentLimit.ts < 25_000) ||
+        (this.activeGenerationAttempt &&
+          this.activeGenerationAttempt.chatId === chatId &&
+          (this.activeGenerationAttempt.networkLockoutHandled ||
+            this.activeGenerationAttempt.domDailyLockoutHandled ||
+            this.activeGenerationAttempt.domRateLockoutHandled))
+    );
+
+    if (lastModelChunkError && resolvedModel !== 'unknown') {
+      const chunkKind: QuotaLimitKind = isDailyQuotaErrorText(lastModelChunkError) ? 'daily' : 'rate';
+      const chunkReset = extractResetCountdownFromText(lastModelChunkError);
+      this.emitQuotaLimitHit({
+        modelId: resolvedModel,
+        kind: chunkKind,
+        message: lastModelChunkError,
+        resetText: chunkReset,
+        source: 'network',
+        chatId,
+      });
+      if (chunkKind === 'daily') {
+        this.recordLockoutEvent({
+          model: resolvedModel,
+          triggerSource: 'update_prompt_error',
+          attemptedInTok: lastIn,
+          autoConfirm: true,
+          reasonText: lastModelChunkError,
+          chatId,
+        });
+      }
+    }
+
+    const turnStatus: TurnRecord['status'] =
+      (isEmptyFailedOutput && hasActiveLimit) || Boolean(lastModelChunkError)
+        ? 'rate_limited'
+        : 'ok';
+    const turnNote = turnStatus === 'rate_limited' ? 'quota' : '';
+
     this.pushDebug({
       kind: `UpdatePrompt (${transport})`,
       model: resolvedModel,
@@ -1115,7 +1432,7 @@ class UsageMeterController {
       inTok: lastIn,
       outTok: lastOut,
       thinkTok: lastThink,
-      source: 'update_prompt',
+      source: turnStatus === 'rate_limited' ? 'update_prompt (limit)' : 'update_prompt',
     });
 
     if (lastModelIdx < 0 || (lastIn === 0 && lastOut === 0)) {
@@ -1147,6 +1464,10 @@ class UsageMeterController {
             t.outTok = lastOut;
             t.thinkTok = Math.max(t.thinkTok || 0, lastThink);
             t.source = 'update_prompt';
+            if (turnStatus === 'rate_limited') {
+              t.status = 'rate_limited';
+              t.note = turnNote;
+            }
             recent.source = 'update_prompt';
           }
         }
@@ -1188,9 +1509,108 @@ class UsageMeterController {
       inTok: lastIn,
       outTok: lastOut,
       thinkTok: lastThink,
-      status: 'ok',
+      status: turnStatus,
       source: 'update_prompt',
+      note: turnNote,
     });
+  }
+
+  private checkDomLockoutFallback(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const signals = ctx.adapter.selectors.findLockoutAlertSignals();
+    if (signals.length === 0) return;
+
+    const curChat = this.getActiveChatId();
+    const curModel = normalizeModel(this.resolveModelForChat({ chatId: curChat }));
+    const attempt = this.activeGenerationAttempt;
+    const now = Date.now();
+    const attemptModel = attempt ? normalizeModel(attempt.model) : 'unknown';
+
+    // Attribute strictly to the attempt's model (never a newly switched model).
+    // If attempt started before model hydrated ('unknown'), bind it to the resolved chat model.
+    const targetModel = attemptModel !== 'unknown' ? attemptModel : curModel;
+    const modelMatchesAttempt = Boolean(
+      attempt &&
+        (attemptModel === 'unknown' ||
+          curModel === 'unknown' ||
+          attemptModel === curModel)
+    );
+
+    const hasEligibleAttempt = Boolean(
+      attempt &&
+        !attempt.succeeded &&
+        !attempt.networkLockoutHandled &&
+        attempt.chatId === curChat &&
+        modelMatchesAttempt &&
+        now - attempt.startedAt < 120_000
+    );
+
+    for (const sig of signals) {
+      const normalizedSig = normalizeAlertSig(sig.text);
+      const prevSig = this.staleLockoutSignatures.get(sig.element);
+      if (prevSig === normalizedSig) continue;
+
+      // Record every seen element + normalized text signature so stale banners are never re-attributed.
+      this.staleLockoutSignatures.set(sig.element, normalizedSig);
+
+      if (!hasEligibleAttempt || !attempt) continue;
+
+      if (attemptModel === 'unknown' && targetModel !== 'unknown') {
+        attempt.model = targetModel;
+      }
+
+      const txt = sig.text.slice(0, 180);
+      if (!txt) continue;
+
+      if (sig.kind === 'daily') {
+        if (attempt.domDailyLockoutHandled) continue;
+        attempt.domDailyLockoutHandled = true;
+        this.emitQuotaLimitHit({
+          modelId: targetModel,
+          kind: 'daily',
+          message: txt,
+          resetText: sig.resetText,
+          source: 'dom',
+          chatId: curChat,
+        });
+        if (targetModel !== 'unknown') {
+          this.recordLockoutEvent({
+            model: targetModel,
+            triggerSource: 'dom_lockout_modal',
+            autoConfirm: true,
+            reasonText: txt,
+            chatId: curChat,
+          });
+        }
+        continue;
+      }
+
+      if (sig.kind === 'rate' && !attempt.domDailyLockoutHandled && !attempt.domRateLockoutHandled) {
+        attempt.domRateLockoutHandled = true;
+        this.emitQuotaLimitHit({
+          modelId: targetModel,
+          kind: 'rate',
+          message: txt,
+          resetText: sig.resetText,
+          source: 'dom',
+          chatId: curChat,
+        });
+        // Reclassify any immediately preceding 0-out/0-think update_prompt turn so it doesn't count as ok
+        const reclaimed = reclassifyRecentEmptyTurnAsRateLimited(
+          this.appState,
+          curChat,
+          targetModel,
+          now,
+          'limit'
+        );
+        if (reclaimed > 0) {
+          void this.mutateState((st) => {
+            reclassifyRecentEmptyTurnAsRateLimited(st, curChat, targetModel, now, 'limit');
+          });
+        }
+      }
+    }
   }
 
   private startDomObservers(): void {
@@ -1198,39 +1618,15 @@ class UsageMeterController {
     if (!ctx) return;
     const { selectors } = ctx.adapter;
 
-    const markUserSendTrigger = () => {
-      const curChat = this.getActiveChatId();
-      if (this.domFallbackState.chatId !== curChat) {
-        this.domFallbackState.chatId = curChat;
-        this.domFallbackState.baselineTokens = selectors.readTokenCountFromDom();
-      } else if (this.domFallbackState.baselineTokens === null) {
-        this.domFallbackState.baselineTokens = selectors.readTokenCountFromDom();
-      }
-      const now = Date.now();
-      const curModel = this.resolveModelForChat({ chatId: curChat });
-      if (
-        curModel !== 'unknown' &&
-        this.domFallbackState.lastDomModel &&
-        this.domFallbackState.lastDomModel !== 'unknown' &&
-        curModel !== this.domFallbackState.lastDomModel
-      ) {
-        this.markCurrentLockoutBannersStale();
-        this.domFallbackState.lastDomModel = curModel;
-      } else if (
-        curModel !== 'unknown' &&
-        (!this.domFallbackState.lastDomModel || this.domFallbackState.lastDomModel === 'unknown')
-      ) {
-        this.domFallbackState.lastDomModel = curModel;
-      }
-      this.domFallbackState.userTriggeredAt = now;
-      this.activeGenerationAttempt = {
-        model: curModel,
-        chatId: curChat,
-        startedAt: now,
-        succeeded: false,
-        networkLockoutHandled: false,
-      };
-    };
+    ctx.timers.addEventListener(
+      document,
+      'aispp:submit-attempt',
+      (e) => {
+        const detail = (e as CustomEvent<{ modelId?: string }>).detail;
+        this.armGenerationAttempt(detail?.modelId);
+      },
+      true
+    );
 
     ctx.timers.addEventListener(
       document,
@@ -1240,7 +1636,7 @@ class UsageMeterController {
           e.key === 'Enter' &&
           (e.ctrlKey || e.metaKey || (!e.shiftKey && selectors.isPromptTextarea(e.target)))
         ) {
-          markUserSendTrigger();
+          this.armGenerationAttempt();
         }
       },
       true
@@ -1251,7 +1647,7 @@ class UsageMeterController {
       'click',
       (e) => {
         if (selectors.isSubmitTriggerClick(e.target)) {
-          markUserSendTrigger();
+          this.armGenerationAttempt();
         }
       },
       true
@@ -1336,49 +1732,26 @@ class UsageMeterController {
       }
     };
 
-    const checkDomLockoutFallback = () => {
-      const alertElements = selectors.findLockoutAlertElements();
-      if (alertElements.length === 0) return;
-
-      const curChat = this.getActiveChatId();
-      const curModel = normalizeModel(this.readModelFromDom());
-      const attempt = this.activeGenerationAttempt;
-      const now = Date.now();
-      const hasEligibleAttempt = Boolean(
-        attempt &&
-          !attempt.succeeded &&
-          !attempt.networkLockoutHandled &&
-          attempt.chatId === curChat &&
-          curModel !== 'unknown' &&
-          normalizeModel(attempt.model) === curModel &&
-          now - attempt.startedAt < 120_000
-      );
-
-      for (const el of alertElements) {
-        if (this.staleLockoutElements.has(el)) continue;
-
-        // Track every seen banner so a stale element is never re-attributed after switching models.
-        this.staleLockoutElements.add(el);
-
-        if (!hasEligibleAttempt) continue;
-
-        const txt = (el.textContent || '').trim().slice(0, 140);
-        if (!txt) continue;
-
-        this.recordLockoutEvent({
-          model: curModel,
-          triggerSource: 'dom_lockout_modal',
-          autoConfirm: true,
-          reasonText: txt,
-        });
-        break;
-      }
-    };
-
     ctx.timers.observeMutations(
       document.documentElement,
-      { childList: true, subtree: true },
+      { childList: true, subtree: true, characterData: true },
       () => {
+        // Fast debounce for transient snackbar/toast & modal lockout detection
+        if (this.domLockoutTimerId === -1) {
+          this.domLockoutTimerId = ctx.timers.setTimeout(() => {
+            this.domLockoutTimerId = -1;
+            const curModel = this.readDomModelOnly();
+            if (
+              curModel !== 'unknown' &&
+              (curModel !== this.domFallbackState.lastDomModel || this.tabModel === 'unknown')
+            ) {
+              this.handleLocalModelChange(curModel);
+              this.scheduleUiRefresh();
+            }
+            this.checkDomLockoutFallback();
+          }, 120);
+        }
+
         if (this.domCheckTimerId !== -1) return;
         this.domCheckTimerId = ctx.timers.setTimeout(() => {
           this.domCheckTimerId = -1;
@@ -1393,7 +1766,7 @@ class UsageMeterController {
             this.scheduleUiRefresh();
           }
 
-          checkDomLockoutFallback();
+          this.checkDomLockoutFallback();
           checkDomTokenFallback();
         }, 350);
       }

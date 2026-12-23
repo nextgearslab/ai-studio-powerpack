@@ -452,11 +452,13 @@ export class UsageMeterDashboard {
                 second: '2-digit',
               });
               const stBadge =
-                t.status === 'safety_block'
-                  ? h('span', { className: 'asum-badge asum-badge-amber' }, 'safety')
-                  : t.status === 'crash_5xx'
-                    ? h('span', { className: 'asum-badge asum-badge-red' }, t.note || '5xx')
-                    : h('span', { className: 'asum-badge asum-badge-green' }, 'ok');
+                t.status === 'rate_limited'
+                  ? h('span', { className: 'asum-badge asum-badge-red' }, t.note || 'limit')
+                  : t.status === 'safety_block'
+                    ? h('span', { className: 'asum-badge asum-badge-amber' }, 'safety')
+                    : t.status === 'crash_5xx'
+                      ? h('span', { className: 'asum-badge asum-badge-red' }, t.note || '5xx')
+                      : h('span', { className: 'asum-badge asum-badge-green' }, 'ok');
               return h(
                 'tr',
                 {},

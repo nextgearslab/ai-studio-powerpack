@@ -1356,3 +1356,309 @@ describe('PluginManager quick-action auto-cleanup', () => {
     expect(ui.unregisterQuickAction).toHaveBeenCalledWith('sample-plugin:run');
   });
 });
+
+describe('handoff-workflow quota limit-hit recovery, fallback picker, and live auto-send toggle', () => {
+  function createRecoveryHarness(opts: {
+    initialAutoSend?: boolean;
+    availableModels?: Array<{ id: string; label: string }>;
+    briefText?: string;
+  }) {
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const mountedPanels = new Map<string, HTMLElement>();
+    const mountedDialogs = new Map<string, HTMLDialogElement>();
+    const registeredQuickActions: Array<{
+      id: string;
+      label: string;
+      onClick: () => void | Promise<void>;
+    }> = [];
+
+    const brief = opts.briefText ?? 'H'.repeat(MIN_HANDOFF_LENGTH + 60);
+    let currentModel = 'gemini-4-neon';
+    let attemptCount = 0;
+
+    const dismissQuotaModalSpy = vi.fn(async () => true);
+    const switchModelSpy = vi.fn(async (target: string) => {
+      currentModel = target;
+      return true;
+    });
+    const rerunLastTurnSpy = vi.fn(async () => true);
+    const navigateSpy = vi.fn(async () => true);
+    const listAvailableModelsSpy = vi.fn(
+      async () =>
+        opts.availableModels ?? [
+          { id: 'gemini-4-neon', label: 'Gemini 4 Neon' },
+          { id: 'gemini-helium', label: 'Gemini Helium' },
+          { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+        ]
+    );
+
+    const ui: ShadowUiHost = {
+      toast: vi.fn(),
+      mountFloatingPanel: vi.fn((id, el) => {
+        mountedPanels.set(id, el);
+      }),
+      unmountFloatingPanel: vi.fn((id) => {
+        mountedPanels.delete(id);
+      }),
+      registerToolbarButton: vi.fn(),
+      unregisterToolbarButton: vi.fn(),
+      registerQuickAction: vi.fn((def) => {
+        registeredQuickActions.push(def);
+      }),
+      unregisterQuickAction: vi.fn(),
+      mountDialog: vi.fn((id, el) => {
+        Object.assign(el, {
+          showModal: () => el.setAttribute('open', ''),
+          close: () => el.removeAttribute('open'),
+        });
+        mountedDialogs.set(id, el);
+      }),
+      unmountDialog: vi.fn((id) => {
+        mountedDialogs.delete(id);
+      }),
+      addStyleSheet: vi.fn(),
+      removeStyleSheet: vi.fn(),
+      openSettingsDrawer: vi.fn(),
+      closeSettingsDrawer: vi.fn(),
+      resetLauncherPosition: vi.fn(async () => {}),
+      isOwnNode: () => false,
+    };
+
+    const manager = new PluginManager({
+      bus,
+      bridge: { setFlag: vi.fn(), setFlags: vi.fn(), requestStats: vi.fn() },
+      storage,
+      ui,
+      adapter: {
+        selectors: {
+          getCurrentChatTitle: () => 'Limit Recovery Chat',
+          getCurrentChatId: () => 'chat-limit-1',
+          isNewChatPath: () => false,
+          readModelForMeter: () => currentModel,
+          extractMarkdownFromRpcPayload: () => brief,
+          hasCodeBlockCopyButton: () => true,
+          findLockoutAlertSignals: () => [],
+          inspectTurnError: () => null,
+        } as never,
+        actions: {
+          setPromptText: vi.fn(async () => true),
+          submitPrompt: vi.fn(async () => true),
+          waitForStreamComplete: vi.fn(async ({ signal }: { signal?: AbortSignal } = {}) => {
+            attemptCount++;
+            if (attemptCount === 1) {
+              // First attempt hits daily quota on gemini-4-neon while waiting
+              return await new Promise<{ completed: boolean; turnEl: Element | null; text: string }>(
+                (resolve) => {
+                  const onAbort = () => resolve({ completed: false, turnEl: null, text: '' });
+                  signal?.addEventListener('abort', onAbort, { once: true });
+                  setTimeout(() => {
+                    bus.emit('quota:limit-hit', {
+                      modelId: 'gemini-4-neon',
+                      kind: 'daily',
+                      message:
+                        'Quota exceeded: you have reached the daily limit of requests for this model (resets in 16 hours, 56 minutes).',
+                      resetText: '16h 56m',
+                      source: 'dom',
+                      chatId: 'chat-limit-1',
+                      ts: Date.now(),
+                    });
+                  }, 15);
+                }
+              );
+            }
+            // Second attempt on fallback model succeeds
+            bus.emit('net:rpc-complete', {
+              kind: 'generate',
+              url: 'https://clients6.google.com/v1/GenerateContent',
+              reqBodyText: '',
+              status: 200,
+              resText: 'mock',
+              preDomTokens: null,
+              preModel: currentModel,
+              chatId: 'chat-limit-1',
+              chatTitle: 'Limit Recovery Chat',
+              transport: 'fetch',
+            });
+            return { completed: true, turnEl: null, text: brief };
+          }),
+          getLastResponseMarkdown: vi.fn(() => brief),
+          getModelTurns: vi.fn(() => []),
+          navigateToNewChat: navigateSpy,
+          listAvailableModels: listAvailableModelsSpy,
+          switchModel: switchModelSpy,
+          dismissQuotaModal: dismissQuotaModalSpy,
+          rerunLastTurn: rerunLastTurnSpy,
+        } as never,
+      },
+    });
+
+    manager.register(handoffPlugin);
+
+    const startHandoff = async () => {
+      if (opts.initialAutoSend !== undefined) {
+        const scoped = storage.createScoped<HandoffWorkflowSettings>(
+          'handoff-workflow',
+          DEFAULT_HANDOFF_SETTINGS
+        );
+        await scoped.setSettings({ autoSend: opts.initialAutoSend });
+      }
+      await registeredQuickActions.find((a) => a.label === 'Continue in New Chat')!.onClick();
+      await vi.advanceTimersByTimeAsync(0);
+      const dialog = Array.from(mountedDialogs.values())[0];
+      const submitBtn = Array.from(dialog.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Continue in New Chat'
+      );
+      submitBtn!.click();
+      await vi.advanceTimersByTimeAsync(50);
+    };
+
+    return {
+      storage,
+      bus,
+      ui,
+      manager,
+      mountedPanels,
+      dismissQuotaModalSpy,
+      switchModelSpy,
+      rerunLastTurnSpy,
+      navigateSpy,
+      listAvailableModelsSpy,
+      startHandoff,
+    };
+  }
+
+  it('transitions to limit-hit (NOT Extraction failed), lets user pick fallback model and Switch & Retry to complete cleanly', async () => {
+    vi.useFakeTimers();
+    const h = createRecoveryHarness({ initialAutoSend: false });
+    await h.manager.boot();
+
+    try {
+      await h.startHandoff();
+
+      const panel = h.mountedPanels.get('handoff-workflow:progress');
+      expect(panel).toBeDefined();
+      expect(panel!.textContent).toContain('Daily limit hit on gemini-4-neon');
+      expect(panel!.textContent).toContain('Resets in 16h 56m');
+      expect(panel!.textContent).not.toContain('Extraction failed');
+      expect(h.navigateSpy).not.toHaveBeenCalled();
+
+      // Fallback dropdown excludes locked gemini-4-neon and offers gemini-helium + gemini-2.5-pro
+      const select = panel!.querySelector(
+        'select.aispp-handoff-fallback-select'
+      ) as HTMLSelectElement;
+      expect(select).not.toBeNull();
+      const optionValues = Array.from(select.options).map((o) => o.value);
+      expect(optionValues).not.toContain('gemini-4-neon');
+      expect(optionValues).toEqual(['gemini-helium', 'gemini-2.5-pro']);
+
+      // Choose gemini-helium and click Switch & Retry
+      select.value = 'gemini-helium';
+      const switchBtn = Array.from(panel!.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Switch & Retry'
+      ) as HTMLButtonElement;
+      expect(switchBtn).toBeDefined();
+      switchBtn.click();
+
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(h.dismissQuotaModalSpy).toHaveBeenCalledTimes(1);
+      expect(h.switchModelSpy).toHaveBeenCalledWith(
+        'gemini-helium',
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
+      );
+      expect(h.rerunLastTurnSpy).toHaveBeenCalledTimes(1);
+
+      // Should now be waiting for chat save (Step 4) after successful extraction on fallback model
+      expect(panel!.textContent).toContain('Waiting for chat to save…');
+
+      // Complete save wait -> navigates to new chat with pendingHandoff stored
+      h.bus.emit('net:rpc-complete', {
+        kind: 'update_prompt',
+        url: 'https://clients6.google.com/v1/UpdatePrompt',
+        reqBodyText: '',
+        status: 200,
+        resText: '{}',
+        preDomTokens: null,
+        preModel: 'gemini-helium',
+        chatId: 'chat-limit-1',
+        chatTitle: 'Limit Recovery Chat',
+        transport: 'fetch',
+      });
+      await vi.advanceTimersByTimeAsync(SAVE_SETTLE_MS + 50);
+
+      expect(h.navigateSpy).toHaveBeenCalledTimes(1);
+      const scoped = h.storage.createScoped<HandoffWorkflowSettings>(
+        'handoff-workflow',
+        DEFAULT_HANDOFF_SETTINGS
+      );
+      const pending = await scoped.getData<PendingHandoff | null>(PENDING_HANDOFF_KEY, null);
+      expect(pending).not.toBeNull();
+      expect(pending?.autoSend).toBe(false);
+    } finally {
+      await h.manager.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+
+  it('toggles Auto-send in new chat live mid-run during steps 1-4, updates pendingHandoff.autoSend, and persists setting', async () => {
+    vi.useFakeTimers();
+    const h = createRecoveryHarness({ initialAutoSend: false });
+    await h.manager.boot();
+
+    try {
+      await h.startHandoff();
+      const panel = h.mountedPanels.get('handoff-workflow:progress')!;
+
+      const liveToggle = panel.querySelector(
+        '#aispp-handoff-live-autosend'
+      ) as HTMLInputElement;
+      const liveStatus = panel.querySelector(
+        '.aispp-handoff-live-toggle-status'
+      ) as HTMLSpanElement;
+
+      expect(liveToggle).not.toBeNull();
+      expect(liveToggle.checked).toBe(false);
+      expect(liveStatus.textContent).toBe('Will paste for review');
+
+      // Flip live toggle ON mid-run (during limit-hit / before Step 5)
+      liveToggle.checked = true;
+      liveToggle.dispatchEvent(new Event('change'));
+      await vi.advanceTimersByTimeAsync(20);
+
+      expect(liveStatus.textContent).toBe('Will auto-send');
+
+      // Persisted immediately as the new default preference
+      const scoped = h.storage.createScoped<HandoffWorkflowSettings>(
+        'handoff-workflow',
+        DEFAULT_HANDOFF_SETTINGS
+      );
+      expect((await scoped.getSettings()).autoSend).toBe(true);
+
+      // Resume via Switch & Retry and complete through Step 5
+      const switchBtn = Array.from(panel.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Switch & Retry'
+      ) as HTMLButtonElement;
+      switchBtn.click();
+      await vi.advanceTimersByTimeAsync(50);
+
+      // Live toggle is still visible during Step 4 (Save Wait)
+      const toggleRow = panel.querySelector('.aispp-handoff-live-toggle') as HTMLDivElement;
+      expect(toggleRow.hidden).toBe(false);
+
+      // Skip save wait via Navigate Now -> Step 5 writes pendingHandoff with autoSend: true
+      const navNowBtn = Array.from(panel.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Navigate Now'
+      ) as HTMLButtonElement;
+      navNowBtn.click();
+      await vi.advanceTimersByTimeAsync(50);
+
+      const pending = await scoped.getData<PendingHandoff | null>(PENDING_HANDOFF_KEY, null);
+      expect(pending).not.toBeNull();
+      expect(pending?.autoSend).toBe(true);
+    } finally {
+      await h.manager.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+});

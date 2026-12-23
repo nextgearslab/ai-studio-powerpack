@@ -1,4 +1,9 @@
-import type { PluginContext, PowerpackPlugin } from '../../core/types';
+import type {
+  PluginContext,
+  PowerpackPlugin,
+  QuotaLimitHitEvent,
+  QuotaLimitKind,
+} from '../../core/types';
 import { clearChildren, h } from '../../core/ui/dom';
 import {
   DEFAULT_HANDOFF_SETTINGS,
@@ -25,6 +30,66 @@ import {
   hasTemplateOverride,
   type HandoffTemplateId,
 } from './templates';
+
+interface UsageMeterPublicSnapshot {
+  turns?: Array<{ model?: string; ts?: number }>;
+  lockouts?: Array<{ model?: string; pstDay?: string; ignored?: boolean }>;
+  learnedCaps?: Record<string, unknown>;
+  customCaps?: Record<string, unknown>;
+}
+
+interface FallbackModelChoice {
+  id: string;
+  label: string;
+  lockedToday: boolean;
+}
+
+interface ActiveHandoffRun {
+  templateId: HandoffTemplateId;
+  customNote: string;
+  overrideText?: string;
+  promptText: string;
+  sourceTitle: string;
+  autoSend: boolean;
+  timeoutMs: number;
+  initialTurnCount: number;
+  initialLastTurnEl: Element | null;
+  modelId: string;
+  limitHit: QuotaLimitHitEvent | null;
+  lastFailedTurnEl: Element | null;
+  inLimitRecovery: boolean;
+}
+
+function normalizeModelSlug(modelId: string | null | undefined): string {
+  if (!modelId || typeof modelId !== 'string') return 'unknown';
+  const cleaned = modelId
+    .trim()
+    .toLowerCase()
+    .replace(/^models\//, '')
+    .replace(/^publishers\/google\/models\//, '');
+  return cleaned || 'unknown';
+}
+
+function normalizeAlertSignature(text: string): string {
+  return text
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .replace(/resets?\s+in\s+[^).]+/gi, 'resets in <t>');
+}
+
+function getTodayPacificStr(now: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(now);
+  } catch {
+    return now.toISOString().slice(0, 10);
+  }
+}
 
 const DIALOG_ID = 'modal';
 const PROGRESS_PANEL_ID = 'progress';
@@ -112,17 +177,30 @@ class HandoffWorkflowController {
   private selectedTemplate: HandoffTemplateId = 'universal';
 
   private activeAbort: AbortController | null = null;
+  private stepAbort: AbortController | null = null;
+  private activeRun: ActiveHandoffRun | null = null;
+  private preExistingAlertSigs = new WeakMap<Element, string>();
   private consumeAbort: AbortController | null = null;
   private progressTimerId = -1;
   private progressStartMs = 0;
   private progressTitleEl: HTMLSpanElement | null = null;
   private progressStepEl: HTMLDivElement | null = null;
   private progressElapsedEl: HTMLSpanElement | null = null;
+  private progressAutoSendRow: HTMLDivElement | null = null;
+  private progressAutoSendInput: HTMLInputElement | null = null;
+  private progressAutoSendStatusEl: HTMLSpanElement | null = null;
+  private progressLimitBox: HTMLDivElement | null = null;
+  private progressLimitDetailEl: HTMLDivElement | null = null;
+  private progressFallbackSelect: HTMLSelectElement | null = null;
+  private progressLimitErrorEl: HTMLDivElement | null = null;
+  private progressSwitchRetryBtn: HTMLButtonElement | null = null;
+  private progressRetryCurrentBtn: HTMLButtonElement | null = null;
   private progressCopyBtn: HTMLButtonElement | null = null;
   private progressNavNowBtn: HTMLButtonElement | null = null;
   private progressCancelBtn: HTMLButtonElement | null = null;
   private progressBars: HTMLDivElement[] = [];
   private lastExtractedBrief = '';
+  private limitActionBusy = false;
 
   private rpcCaptureActive = false;
   private rpcCapturedRawText = '';
@@ -188,6 +266,11 @@ class HandoffWorkflowController {
       }
     });
 
+    // React immediately to quota/rate-limit signals during an active handoff run
+    ctx.bus.on('quota:limit-hit', (ev) => {
+      this.handleQuotaLimitEvent(ev);
+    });
+
     // Step 5 trigger on SPA route changes (handles /prompts/new_chat and ?model= updates)
     ctx.bus.on('route:change', (ev) => {
       if (ctx.adapter.selectors.isNewChatPath(ev.pathname)) {
@@ -231,6 +314,10 @@ class HandoffWorkflowController {
       this.autoSendEl.setAttribute('aria-checked', String(autoSend));
     }
     this.syncAutoSendHint(Boolean(next.autoSend));
+    if (this.activeRun) {
+      this.activeRun.autoSend = Boolean(next.autoSend);
+    }
+    this.syncLiveAutoSendControl(Boolean(next.autoSend));
     if (this.customHintEl) {
       this.syncTemplateHint();
     }
@@ -274,10 +361,23 @@ class HandoffWorkflowController {
     this.progressTitleEl = null;
     this.progressStepEl = null;
     this.progressElapsedEl = null;
+    this.progressAutoSendRow = null;
+    this.progressAutoSendInput = null;
+    this.progressAutoSendStatusEl = null;
+    this.progressLimitBox = null;
+    this.progressLimitDetailEl = null;
+    this.progressFallbackSelect = null;
+    this.progressLimitErrorEl = null;
+    this.progressSwitchRetryBtn = null;
+    this.progressRetryCurrentBtn = null;
     this.progressCopyBtn = null;
     this.progressNavNowBtn = null;
     this.progressCancelBtn = null;
     this.progressBars = [];
+    this.activeRun = null;
+    this.stepAbort = null;
+    this.preExistingAlertSigs = new WeakMap<Element, string>();
+    this.limitActionBusy = false;
     this.rpcCaptureActive = false;
     this.rpcCapturedRawText = '';
     this.saveWaitActive = false;
@@ -725,6 +825,235 @@ class HandoffWorkflowController {
       : 'Off — paste only so you can review before sending.';
   }
 
+  private syncLiveAutoSendControl(enabled: boolean): void {
+    if (this.progressAutoSendInput) {
+      this.progressAutoSendInput.checked = enabled;
+      this.progressAutoSendInput.setAttribute('aria-checked', String(enabled));
+    }
+    if (this.progressAutoSendStatusEl) {
+      this.progressAutoSendStatusEl.textContent = enabled
+        ? 'Will auto-send'
+        : 'Will paste for review';
+      this.progressAutoSendStatusEl.classList.toggle('is-on', enabled);
+    }
+  }
+
+  private handleLiveAutoSendToggle(checked: boolean): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    if (this.activeRun) {
+      this.activeRun.autoSend = checked;
+    }
+    this.settings = { ...this.settings, autoSend: checked };
+    this.syncLiveAutoSendControl(checked);
+    if (this.autoSendEl) {
+      this.autoSendEl.checked = checked;
+      this.autoSendEl.setAttribute('aria-checked', String(checked));
+    }
+    this.syncAutoSendHint(checked);
+
+    void ctx.storage.setSettings({ autoSend: checked }).then((saved) => {
+      if (this.ctx === ctx) this.settings = saved;
+    });
+  }
+
+  private snapshotPreExistingAlerts(): void {
+    this.preExistingAlertSigs = new WeakMap<Element, string>();
+    const signals = this.ctx?.adapter.selectors.findLockoutAlertSignals?.() ?? [];
+    for (const sig of signals) {
+      this.preExistingAlertSigs.set(sig.element, normalizeAlertSignature(sig.text));
+    }
+  }
+
+  private handleQuotaLimitEvent(ev: QuotaLimitHitEvent): void {
+    const run = this.activeRun;
+    if (!run || run.inLimitRecovery) return;
+
+    const prev = run.limitHit;
+    if (
+      !prev ||
+      (prev.kind !== 'daily' && ev.kind === 'daily') ||
+      (!prev.resetText && ev.resetText)
+    ) {
+      run.limitHit = {
+        ...ev,
+        modelId:
+          normalizeModelSlug(ev.modelId) !== 'unknown'
+            ? normalizeModelSlug(ev.modelId)
+            : run.modelId,
+        resetText: ev.resetText || prev?.resetText,
+      };
+    }
+
+    // Wake up Step 2's waitForStreamComplete immediately rather than waiting for timeout
+    if (this.stepAbort && !this.stepAbort.signal.aborted) {
+      this.stepAbort.abort();
+    }
+  }
+
+  private detectFreshLimitHit(turnElFromStream: Element | null): QuotaLimitHitEvent | null {
+    const ctx = this.ctx;
+    const run = this.activeRun;
+    if (!ctx || !run) return null;
+
+    const currentModel =
+      run.modelId !== 'unknown'
+        ? run.modelId
+        : normalizeModelSlug(ctx.adapter.selectors.readModelForMeter?.('unknown'));
+    const chatId = ctx.adapter.selectors.getCurrentChatId?.() ?? '';
+
+    let best: QuotaLimitHitEvent | null = run.limitHit ? { ...run.limitHit } : null;
+
+    const consider = (cand: QuotaLimitHitEvent) => {
+      if (!best) {
+        best = cand;
+        return;
+      }
+      const bestIsDaily = best.kind === 'daily';
+      const candIsDaily = cand.kind === 'daily';
+      if (!bestIsDaily && candIsDaily) {
+        best = {
+          ...cand,
+          resetText: cand.resetText || best.resetText,
+        };
+      } else if (!best.resetText && cand.resetText) {
+        best = { ...best, resetText: cand.resetText };
+      }
+    };
+
+    // 1. Check fresh DOM lockout alerts (toast / modal / non-stale banner / fresh turn error)
+    const signals = ctx.adapter.selectors.findLockoutAlertSignals?.() ?? [];
+    for (const sig of signals) {
+      const normSig = normalizeAlertSignature(sig.text);
+      if (this.preExistingAlertSigs.get(sig.element) === normSig) continue;
+      consider({
+        modelId: currentModel,
+        kind: sig.kind,
+        message: sig.text,
+        resetText: sig.resetText,
+        source: 'dom',
+        chatId,
+        ts: Date.now(),
+      });
+    }
+
+    // 2. Check the latest model turn created by THIS run for inline error
+    const turns = ctx.adapter.actions.getModelTurns();
+    const latestTurn =
+      turnElFromStream ||
+      (turns.length > 0 &&
+      (turns.length > run.initialTurnCount || turns[turns.length - 1] !== run.initialLastTurnEl)
+        ? turns[turns.length - 1]
+        : null);
+
+    if (latestTurn) {
+      const turnErr = ctx.adapter.selectors.inspectTurnError?.(latestTurn) ?? null;
+      if (turnErr?.isError) {
+        run.lastFailedTurnEl = latestTurn;
+        consider({
+          modelId: currentModel,
+          kind: turnErr.kind,
+          message: turnErr.message,
+          resetText: turnErr.resetText,
+          source: 'dom',
+          chatId,
+          ts: Date.now(),
+        });
+      }
+    }
+
+    return best;
+  }
+
+  private async loadFallbackModelChoices(
+    lockedModelId: string,
+    kind: QuotaLimitKind,
+    signal: AbortSignal
+  ): Promise<{ choices: FallbackModelChoice[]; usedFallbackList: boolean }> {
+    const ctx = this.ctx;
+    if (!ctx) return { choices: [], usedFallbackList: false };
+
+    const normLocked = normalizeModelSlug(lockedModelId);
+    const meterState = await ctx.storage.readExternalData<UsageMeterPublicSnapshot | null>(
+      'usage-meter',
+      'state',
+      null
+    );
+    const todayStr = getTodayPacificStr();
+    const lockedToday = new Set<string>();
+    if (normLocked !== 'unknown' && kind === 'daily') {
+      lockedToday.add(normLocked);
+    }
+    if (Array.isArray(meterState?.lockouts)) {
+      for (const lo of meterState.lockouts) {
+        if (!lo || lo.ignored) continue;
+        if (lo.pstDay === todayStr) {
+          const m = normalizeModelSlug(lo.model);
+          if (m !== 'unknown') lockedToday.add(m);
+        }
+      }
+    }
+
+    const domModels = (await ctx.adapter.actions.listAvailableModels?.({ signal })) ?? [];
+    if (signal.aborted) return { choices: [], usedFallbackList: false };
+
+    let usedFallbackList = false;
+    const byId = new Map<string, FallbackModelChoice>();
+
+    for (const opt of domModels) {
+      const id = normalizeModelSlug(opt.id);
+      if (id === 'unknown' || id === normLocked) continue;
+      if (!byId.has(id)) {
+        const isLocked = lockedToday.has(id);
+        byId.set(id, {
+          id,
+          label: isLocked ? `${opt.label} (locked today)` : opt.label,
+          lockedToday: isLocked,
+        });
+      }
+    }
+
+    if (byId.size === 0 && meterState) {
+      usedFallbackList = true;
+      const knownModels: string[] = [];
+      if (Array.isArray(meterState.turns)) {
+        const sortedTurns = meterState.turns.slice().sort((a, b) => (b.ts || 0) - (a.ts || 0));
+        for (const t of sortedTurns) {
+          const m = normalizeModelSlug(t?.model);
+          if (m !== 'unknown' && m !== normLocked && !knownModels.includes(m)) {
+            knownModels.push(m);
+          }
+        }
+      }
+      for (const key of [
+        ...Object.keys(meterState.customCaps || {}),
+        ...Object.keys(meterState.learnedCaps || {}),
+      ]) {
+        const parts = key.split('::');
+        const m = normalizeModelSlug(parts[1]);
+        if (m !== 'unknown' && m !== normLocked && !knownModels.includes(m)) {
+          knownModels.push(m);
+        }
+      }
+
+      for (const id of knownModels) {
+        const isLocked = lockedToday.has(id);
+        byId.set(id, {
+          id,
+          label: isLocked ? `${id} (locked today)` : id,
+          lockedToday: isLocked,
+        });
+      }
+    }
+
+    // Prefer non-locked models first
+    const choices = Array.from(byId.values()).sort(
+      (a, b) => Number(a.lockedToday) - Number(b.lockedToday)
+    );
+    return { choices, usedFallbackList };
+  }
+
   private syncTemplateHint(): void {
     if (!this.customHintEl) return;
     const hasOverride = hasTemplateOverride(
@@ -866,6 +1195,101 @@ class HandoffWorkflowController {
         h('div', { className: 'aispp-handoff-step-bar' })
       );
       this.progressStepEl = h('div', { className: 'aispp-handoff-progress-msg' });
+
+      // Live mid-run Auto-send toggle (visible during steps 1–4 and limit-hit)
+      const liveToggleId = 'aispp-handoff-live-autosend';
+      const initialAutoSend = this.activeRun?.autoSend ?? Boolean(this.settings.autoSend);
+      this.progressAutoSendStatusEl = h(
+        'span',
+        {
+          className: `aispp-handoff-live-toggle-status${initialAutoSend ? ' is-on' : ''}`,
+        },
+        initialAutoSend ? 'Will auto-send' : 'Will paste for review'
+      );
+      this.progressAutoSendInput = h('input', {
+        id: liveToggleId,
+        type: 'checkbox',
+        role: 'switch',
+        className: 'aispp-switch',
+        checked: initialAutoSend,
+        'aria-checked': String(initialAutoSend),
+        onChange: (e: Event) => {
+          this.handleLiveAutoSendToggle((e.target as HTMLInputElement).checked);
+        },
+      });
+      this.progressAutoSendRow = h(
+        'div',
+        { className: 'aispp-handoff-live-toggle' },
+        h(
+          'div',
+          { className: 'aispp-handoff-live-toggle-copy' },
+          h(
+            'label',
+            { className: 'aispp-handoff-live-toggle-label', for: liveToggleId },
+            'Auto-send in new chat'
+          ),
+          this.progressAutoSendStatusEl
+        ),
+        this.progressAutoSendInput
+      );
+
+      // Dedicated limit-hit recovery panel
+      const fallbackSelectId = 'aispp-handoff-fallback-select';
+      this.progressLimitDetailEl = h('div', { className: 'aispp-handoff-limit-detail' });
+      this.progressFallbackSelect = h('select', {
+        id: fallbackSelectId,
+        className: 'aispp-select aispp-handoff-fallback-select',
+        'aria-label': 'Fallback model',
+      });
+      this.progressLimitErrorEl = h('div', {
+        className: 'aispp-handoff-limit-error',
+        hidden: true,
+      });
+      this.progressSwitchRetryBtn = h(
+        'button',
+        {
+          type: 'button',
+          className: 'aispp-btn aispp-btn-sm aispp-btn-primary',
+          onClick: () => {
+            void this.handleSwitchAndRetry();
+          },
+        },
+        'Switch & Retry'
+      );
+      this.progressRetryCurrentBtn = h(
+        'button',
+        {
+          type: 'button',
+          className: 'aispp-btn aispp-btn-sm',
+          onClick: () => {
+            void this.handleRetryCurrent();
+          },
+        },
+        'Retry Current'
+      );
+      this.progressLimitBox = h(
+        'div',
+        { className: 'aispp-handoff-limit-box', hidden: true },
+        this.progressLimitDetailEl,
+        h(
+          'div',
+          { className: 'aispp-handoff-limit-field' },
+          h(
+            'label',
+            { className: 'aispp-handoff-limit-field-label', for: fallbackSelectId },
+            'Fallback model'
+          ),
+          this.progressFallbackSelect
+        ),
+        this.progressLimitErrorEl,
+        h(
+          'div',
+          { className: 'aispp-handoff-limit-actions' },
+          this.progressRetryCurrentBtn,
+          this.progressSwitchRetryBtn
+        )
+      );
+
       this.progressCopyBtn = h(
         'button',
         {
@@ -917,6 +1341,8 @@ class HandoffWorkflowController {
         ),
         h('div', { className: 'aispp-handoff-steps' }, this.progressBars),
         this.progressStepEl,
+        this.progressLimitBox,
+        this.progressAutoSendRow,
         h(
           'div',
           { className: 'aispp-handoff-progress-actions' },
@@ -927,18 +1353,19 @@ class HandoffWorkflowController {
       );
 
       ctx.ui.mountFloatingPanel(PROGRESS_PANEL_ID, panel);
-      this.stopProgressTimer();
-      this.progressTimerId = ctx.timers.setInterval(() => {
-        if (this.progressElapsedEl) {
-          const sec = Math.max(0, Math.floor((Date.now() - this.progressStartMs) / 1000));
-          this.progressElapsedEl.textContent = `${sec}s`;
-        }
-      }, 1000);
+      this.startProgressTimer();
     }
 
     if (this.progressTitleEl) {
       this.progressTitleEl.textContent = '↪ Handoff in progress';
     }
+    if (this.progressLimitBox) {
+      this.progressLimitBox.hidden = true;
+    }
+    if (this.progressAutoSendRow) {
+      this.progressAutoSendRow.hidden = step >= 5;
+    }
+    this.syncLiveAutoSendControl(this.activeRun?.autoSend ?? Boolean(this.settings.autoSend));
     if (this.progressCancelBtn) {
       this.progressCancelBtn.textContent = 'Cancel';
       this.progressCancelBtn.className = 'aispp-btn aispp-btn-sm aispp-btn-danger';
@@ -947,6 +1374,7 @@ class HandoffWorkflowController {
       const n = idx + 1;
       bar.classList.toggle('is-done', n < step);
       bar.classList.toggle('is-active', n === step);
+      bar.classList.remove('is-error');
     });
     if (this.progressStepEl) {
       this.progressStepEl.textContent = `${step}/${TOTAL_STEPS} • ${message ?? STEP_LABELS[step] ?? ''}`;
@@ -959,6 +1387,282 @@ class HandoffWorkflowController {
     }
   }
 
+  private startProgressTimer(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    this.stopProgressTimer();
+    this.progressTimerId = ctx.timers.setInterval(() => {
+      if (this.progressElapsedEl) {
+        const sec = Math.max(0, Math.floor((Date.now() - this.progressStartMs) / 1000));
+        this.progressElapsedEl.textContent = `${sec}s`;
+      }
+    }, 1000);
+  }
+
+  private async showLimitHitState(limitHit: QuotaLimitHitEvent): Promise<void> {
+    const ctx = this.ctx;
+    const run = this.activeRun;
+    const signal = this.activeAbort?.signal;
+    if (!ctx || !run || !signal || signal.aborted) return;
+
+    run.inLimitRecovery = true;
+    this.showProgressPanel(2);
+    this.stopProgressTimer();
+
+    const modelLabel =
+      limitHit.modelId && limitHit.modelId !== 'unknown' ? limitHit.modelId : run.modelId;
+    const hasModel = Boolean(modelLabel && modelLabel !== 'unknown');
+    const isDaily = limitHit.kind === 'daily';
+
+    if (this.progressTitleEl) {
+      this.progressTitleEl.textContent = isDaily
+        ? hasModel
+          ? `🔒 Daily limit hit on ${modelLabel}`
+          : '🔒 Daily limit hit'
+        : hasModel
+          ? `⚠ Rate limit hit on ${modelLabel}`
+          : '⚠ Rate limit hit';
+    }
+
+    this.progressBars.forEach((bar, idx) => {
+      const n = idx + 1;
+      bar.classList.toggle('is-done', n < 2);
+      bar.classList.remove('is-active');
+      bar.classList.toggle('is-error', n === 2);
+    });
+
+    const resetPart = limitHit.resetText ? `Resets in ${limitHit.resetText}` : '';
+    const summaryText = isDaily
+      ? resetPart
+        ? `Daily quota reached — ${resetPart}. Pick a fallback model to continue.`
+        : 'Daily quota reached for this model. Pick a fallback model to continue.'
+      : resetPart
+        ? `Temporary rate limit hit (${resetPart}). Retry or switch to another model.`
+        : 'Rate limit hit on this turn. Switch models or retry when ready.';
+
+    if (this.progressStepEl) {
+      this.progressStepEl.textContent = summaryText;
+    }
+    if (this.progressLimitBox) {
+      this.progressLimitBox.hidden = false;
+    }
+    if (this.progressLimitDetailEl) {
+      const conciseReason = limitHit.message.replace(/\s+/g, ' ').trim().slice(0, 180);
+      this.progressLimitDetailEl.textContent = conciseReason || summaryText;
+    }
+    if (this.progressAutoSendRow) {
+      this.progressAutoSendRow.hidden = false;
+    }
+    if (this.progressCopyBtn) {
+      this.progressCopyBtn.hidden = true;
+    }
+    if (this.progressNavNowBtn) {
+      this.progressNavNowBtn.hidden = true;
+    }
+    if (this.progressCancelBtn) {
+      this.progressCancelBtn.textContent = 'Cancel';
+      this.progressCancelBtn.className = 'aispp-btn aispp-btn-sm aispp-btn-danger';
+    }
+
+    this.setLimitErrorText('');
+    this.setLimitButtonsDisabled(true);
+
+    if (this.progressFallbackSelect) {
+      clearChildren(this.progressFallbackSelect);
+      this.progressFallbackSelect.appendChild(
+        h('option', { value: '' }, 'Loading available models…')
+      );
+      this.progressFallbackSelect.disabled = true;
+    }
+
+    const { choices, usedFallbackList } = await this.loadFallbackModelChoices(
+      hasModel ? modelLabel : 'unknown',
+      limitHit.kind,
+      signal
+    );
+    if (signal.aborted || this.activeRun !== run) return;
+
+    if (this.progressFallbackSelect) {
+      clearChildren(this.progressFallbackSelect);
+      if (choices.length === 0) {
+        this.progressFallbackSelect.appendChild(
+          h('option', { value: '' }, 'No fallback models found')
+        );
+        this.progressFallbackSelect.disabled = true;
+        this.setLimitErrorText(
+          'Could not read available models from AI Studio. Switch models manually in the sidebar, then click Retry Current.'
+        );
+      } else {
+        for (const ch of choices) {
+          this.progressFallbackSelect.appendChild(h('option', { value: ch.id }, ch.label));
+        }
+        this.progressFallbackSelect.value = choices[0].id;
+        this.progressFallbackSelect.disabled = false;
+        if (usedFallbackList) {
+          this.setLimitErrorText(
+            'Model menu could not be inspected — showing known models from Usage Meter.'
+          );
+        }
+      }
+    }
+
+    this.limitActionBusy = false;
+    if (this.progressRetryCurrentBtn) {
+      this.progressRetryCurrentBtn.disabled = false;
+    }
+    if (this.progressSwitchRetryBtn) {
+      this.progressSwitchRetryBtn.disabled = choices.length === 0;
+    }
+  }
+
+  private setLimitErrorText(msg: string): void {
+    if (!this.progressLimitErrorEl) return;
+    this.progressLimitErrorEl.textContent = msg;
+    this.progressLimitErrorEl.hidden = !msg;
+  }
+
+  private setLimitButtonsDisabled(disabled: boolean): void {
+    if (this.progressSwitchRetryBtn) this.progressSwitchRetryBtn.disabled = disabled;
+    if (this.progressRetryCurrentBtn) this.progressRetryCurrentBtn.disabled = disabled;
+  }
+
+  private async handleSwitchAndRetry(): Promise<void> {
+    const ctx = this.ctx;
+    const run = this.activeRun;
+    const ac = this.activeAbort;
+    if (!ctx || !run || !ac || ac.signal.aborted || this.limitActionBusy) return;
+
+    const targetModel = this.progressFallbackSelect?.value?.trim() || '';
+    if (!targetModel) {
+      this.setLimitErrorText(
+        'Select a fallback model first, or switch manually and click Retry Current.'
+      );
+      return;
+    }
+
+    this.limitActionBusy = true;
+    this.setLimitButtonsDisabled(true);
+    this.setLimitErrorText('');
+    if (this.progressStepEl) {
+      this.progressStepEl.textContent = `Switching to ${targetModel}…`;
+    }
+
+    try {
+      await ctx.adapter.actions.dismissQuotaModal?.();
+      if (ac.signal.aborted) return;
+
+      const switched = await ctx.adapter.actions.switchModel?.(targetModel, {
+        signal: ac.signal,
+      });
+      if (ac.signal.aborted) return;
+
+      if (!switched) {
+        this.setLimitErrorText(
+          `Could not switch to ${targetModel}. Please switch manually in AI Studio, then click Retry Current.`
+        );
+        this.limitActionBusy = false;
+        this.setLimitButtonsDisabled(false);
+        return;
+      }
+
+      run.modelId = normalizeModelSlug(targetModel);
+      await this.resumeRunAfterRecovery(ctx, ac, targetModel);
+    } catch (err) {
+      if (!ac.signal.aborted) {
+        this.setLimitErrorText(
+          `Switch failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+        this.limitActionBusy = false;
+        this.setLimitButtonsDisabled(false);
+      }
+    }
+  }
+
+  private async handleRetryCurrent(): Promise<void> {
+    const ctx = this.ctx;
+    const run = this.activeRun;
+    const ac = this.activeAbort;
+    if (!ctx || !run || !ac || ac.signal.aborted || this.limitActionBusy) return;
+
+    this.limitActionBusy = true;
+    this.setLimitButtonsDisabled(true);
+    this.setLimitErrorText('');
+
+    try {
+      await ctx.adapter.actions.dismissQuotaModal?.();
+      if (ac.signal.aborted) return;
+
+      const currentModel = normalizeModelSlug(
+        ctx.adapter.selectors.readModelForMeter?.('unknown') || run.modelId
+      );
+      if (currentModel !== 'unknown') {
+        run.modelId = currentModel;
+      }
+      await this.resumeRunAfterRecovery(ctx, ac, run.modelId);
+    } catch (err) {
+      if (!ac.signal.aborted) {
+        this.setLimitErrorText(
+          `Retry failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+        this.limitActionBusy = false;
+        this.setLimitButtonsDisabled(false);
+      }
+    }
+  }
+
+  private async resumeRunAfterRecovery(
+    ctx: PluginContext<HandoffWorkflowSettings>,
+    ac: AbortController,
+    modelId: string
+  ): Promise<void> {
+    const run = this.activeRun;
+    if (!run || ac.signal.aborted) return;
+
+    const turnsBefore = ctx.adapter.actions.getModelTurns();
+    run.initialTurnCount = turnsBefore.length;
+    run.initialLastTurnEl = turnsBefore.length > 0 ? turnsBefore[turnsBefore.length - 1] : null;
+    run.limitHit = null;
+    run.inLimitRecovery = false;
+
+    // Snapshot any remaining stale banners (e.g. bottom upgrade banner from the previous locked model)
+    this.snapshotPreExistingAlerts();
+
+    this.rpcCapturedRawText = '';
+    this.rpcCaptureActive = true;
+    this.saveWaitActive = true;
+    this.sawSaveAfterGenerate = false;
+    this.waitingForSave = false;
+
+    const chatId = ctx.adapter.selectors.getCurrentChatId?.() ?? '';
+    ctx.bus.emit('aistudio:generation-attempt', {
+      chatId,
+      modelId: modelId !== 'unknown' ? modelId : undefined,
+      source: 'rerun',
+    });
+
+    const retried =
+      (await ctx.adapter.actions.rerunLastTurn?.({
+        turnEl: run.lastFailedTurnEl,
+        fallbackPromptText: run.promptText,
+        signal: ac.signal,
+      })) ?? false;
+    if (ac.signal.aborted) return;
+
+    if (!retried) {
+      run.inLimitRecovery = true;
+      this.setLimitErrorText(
+        'Could not rerun or resubmit automatically. Click Rerun in AI Studio or try again.'
+      );
+      this.limitActionBusy = false;
+      this.setLimitButtonsDisabled(false);
+      return;
+    }
+
+    this.limitActionBusy = false;
+    this.startProgressTimer();
+    await this.continueFromWaitStep(ctx, ac);
+  }
+
   private showProgressError(message: string): void {
     this.showProgressPanel(3, message);
     this.stopProgressTimer();
@@ -967,6 +1671,12 @@ class HandoffWorkflowController {
     }
     if (this.progressStepEl) {
       this.progressStepEl.textContent = message;
+    }
+    if (this.progressLimitBox) {
+      this.progressLimitBox.hidden = true;
+    }
+    if (this.progressAutoSendRow) {
+      this.progressAutoSendRow.hidden = true;
     }
     if (this.progressNavNowBtn) {
       this.progressNavNowBtn.hidden = true;
@@ -983,6 +1693,15 @@ class HandoffWorkflowController {
     this.progressTitleEl = null;
     this.progressStepEl = null;
     this.progressElapsedEl = null;
+    this.progressAutoSendRow = null;
+    this.progressAutoSendInput = null;
+    this.progressAutoSendStatusEl = null;
+    this.progressLimitBox = null;
+    this.progressLimitDetailEl = null;
+    this.progressFallbackSelect = null;
+    this.progressLimitErrorEl = null;
+    this.progressSwitchRetryBtn = null;
+    this.progressRetryCurrentBtn = null;
     this.progressCopyBtn = null;
     this.progressNavNowBtn = null;
     this.progressCancelBtn = null;
@@ -998,8 +1717,12 @@ class HandoffWorkflowController {
 
   private cancelWorkflow(showToast: boolean): void {
     const hadActive = Boolean(this.activeAbort && !this.activeAbort.signal.aborted);
+    this.stepAbort?.abort();
+    this.stepAbort = null;
     this.activeAbort?.abort();
     this.activeAbort = null;
+    this.activeRun = null;
+    this.limitActionBusy = false;
     this.rpcCaptureActive = false;
     this.saveWaitActive = false;
     this.waitingForSave = false;
@@ -1090,7 +1813,6 @@ class HandoffWorkflowController {
     this.activeAbort = ac;
     const signal = ac.signal;
     this.lastExtractedBrief = '';
-    let keepErrorPanelVisible = false;
 
     const sourceTitle = ctx.adapter.selectors.getCurrentChatTitle();
     const timeoutMs = Math.max(15, Number(this.settings.timeoutSeconds) || 180) * 1000;
@@ -1102,7 +1824,30 @@ class HandoffWorkflowController {
       customNote: opts.customNote,
     });
 
+    const initialTurns = ctx.adapter.actions.getModelTurns();
+    const activeModel = normalizeModelSlug(ctx.adapter.selectors.readModelForMeter?.('unknown'));
+    const chatId = ctx.adapter.selectors.getCurrentChatId?.() ?? '';
+
+    this.activeRun = {
+      templateId: opts.templateId,
+      customNote: opts.customNote,
+      overrideText: opts.overrideText,
+      promptText,
+      sourceTitle,
+      autoSend: opts.autoSend,
+      timeoutMs,
+      initialTurnCount: initialTurns.length,
+      initialLastTurnEl: initialTurns.length > 0 ? initialTurns[initialTurns.length - 1] : null,
+      modelId: activeModel,
+      limitHit: null,
+      lastFailedTurnEl: null,
+      inLimitRecovery: false,
+    };
+
     try {
+      // Snapshot pre-existing stale banners before submitting
+      this.snapshotPreExistingAlerts();
+
       // Step 1: Send handoff prompt
       this.showProgressPanel(1);
       this.rpcCapturedRawText = '';
@@ -1115,23 +1860,112 @@ class HandoffWorkflowController {
       if (signal.aborted) return;
       if (!wrote) {
         ctx.ui.toast('Could not locate prompt input box for handoff.', { level: 'error' });
+        this.cleanupFinishedRun(ac, false);
         return;
       }
+
+      ctx.bus.emit('aistudio:generation-attempt', {
+        chatId,
+        modelId: activeModel !== 'unknown' ? activeModel : undefined,
+        source: 'programmatic',
+      });
 
       const submitted = await ctx.adapter.actions.submitPrompt({ signal });
       if (signal.aborted) return;
       if (!submitted) {
         ctx.ui.toast('Could not submit handoff prompt.', { level: 'error' });
+        this.cleanupFinishedRun(ac, false);
         return;
       }
 
-      // Step 2: Wait for stream completion
+      await this.continueFromWaitStep(ctx, ac);
+    } catch (err) {
+      if (!signal.aborted) {
+        ctx.logger.error('Handoff workflow error:', err);
+        ctx.ui.toast(
+          `Handoff failed: ${err instanceof Error ? err.message : String(err)}`,
+          { level: 'error', durationMs: 4500 }
+        );
+      }
+      this.cleanupFinishedRun(ac, false);
+    }
+  }
+
+  private cleanupFinishedRun(ac: AbortController, keepPanelVisible: boolean): void {
+    this.stepAbort?.abort();
+    this.stepAbort = null;
+    this.rpcCaptureActive = false;
+    this.saveWaitActive = false;
+    this.waitingForSave = false;
+    this.saveWaitResolve = null;
+    if (this.activeAbort === ac) {
+      if (!keepPanelVisible) {
+        this.activeAbort = null;
+        this.activeRun = null;
+        this.hideProgressPanel();
+      } else if (!this.activeRun?.inLimitRecovery) {
+        // Extraction error panel stays visible until dismissed, but run is no longer active
+        this.activeAbort = null;
+        this.activeRun = null;
+      }
+    }
+  }
+
+  private async continueFromWaitStep(
+    ctx: PluginContext<HandoffWorkflowSettings>,
+    ac: AbortController
+  ): Promise<void> {
+    const signal = ac.signal;
+    const run = this.activeRun;
+    if (!run || signal.aborted) return;
+
+    let keepPanelVisible = false;
+
+    try {
+      // Step 2: Wait for stream completion (interruptible immediately by quota:limit-hit)
       this.showProgressPanel(2);
-      const streamRes = await ctx.adapter.actions.waitForStreamComplete({
-        timeoutMs,
-        signal,
-      });
+
+      const stepAc = ctx.timers.createAbortController();
+      this.stepAbort = stepAc;
+      const forwardAbort = () => stepAc.abort();
+      signal.addEventListener('abort', forwardAbort, { once: true });
+
+      let streamRes: { completed: boolean; turnEl: Element | null; text: string };
+      try {
+        // If a quota limit already arrived before wait began, skip straight to limit handling
+        if (run.limitHit) {
+          streamRes = { completed: false, turnEl: null, text: '' };
+        } else {
+          streamRes = await ctx.adapter.actions.waitForStreamComplete({
+            timeoutMs: run.timeoutMs,
+            signal: stepAc.signal,
+          });
+        }
+      } finally {
+        signal.removeEventListener('abort', forwardAbort);
+        if (this.stepAbort === stepAc) {
+          this.stepAbort = null;
+        }
+      }
+
       if (signal.aborted) return;
+
+      // If a transient rate-limit fired first, allow a brief 200ms beat for a simultaneous daily toast/modal to upgrade it
+      if (run.limitHit && run.limitHit.kind !== 'daily') {
+        const okWait = await abortableDelay(ctx, 200, signal);
+        if (!okWait || signal.aborted) return;
+      }
+
+      // Check for quota/rate-limit or error-only turn BEFORE extraction
+      const preExtractLimit = this.detectFreshLimitHit(streamRes.turnEl);
+      if (preExtractLimit) {
+        keepPanelVisible = true;
+        this.rpcCaptureActive = false;
+        this.saveWaitActive = false;
+        await this.showLimitHitState(preExtractLimit);
+        return;
+      }
+
       if (!streamRes.completed) {
         ctx.ui.toast(
           'Handoff generation timed out before completing. Stayed in this chat.',
@@ -1144,9 +1978,18 @@ class HandoffWorkflowController {
       this.showProgressPanel(3);
       // Give an in-flight net:rpc-complete event a brief window to arrive after DOM settles
       const rpcWaitStart = Date.now();
-      while (!this.rpcCapturedRawText && Date.now() - rpcWaitStart < 600) {
+      while (!this.rpcCapturedRawText && !run.limitHit && Date.now() - rpcWaitStart < 600) {
         const okDelay = await abortableDelay(ctx, 100, signal);
         if (!okDelay || signal.aborted) return;
+      }
+
+      const lateLimit = this.detectFreshLimitHit(streamRes.turnEl);
+      if (lateLimit) {
+        keepPanelVisible = true;
+        this.rpcCaptureActive = false;
+        this.saveWaitActive = false;
+        await this.showLimitHitState(lateLimit);
+        return;
       }
 
       const brief = ctx.adapter.actions.getLastResponseMarkdown({
@@ -1158,6 +2001,14 @@ class HandoffWorkflowController {
       if (!check.ok) {
         const turns = ctx.adapter.actions.getModelTurns();
         const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+        const turnLimit = this.detectFreshLimitHit(lastTurn);
+        if (turnLimit) {
+          keepPanelVisible = true;
+          this.saveWaitActive = false;
+          await this.showLimitHitState(turnLimit);
+          return;
+        }
+
         const hasNativeCopy = ctx.adapter.selectors.hasCodeBlockCopyButton(lastTurn);
         ctx.logger.warn('Handoff extraction failed sanity guard:', {
           reason: check.reason,
@@ -1165,7 +2016,7 @@ class HandoffWorkflowController {
           hasNativeCopy,
           usedRpc: Boolean(this.rpcCapturedRawText),
         });
-        keepErrorPanelVisible = true;
+        keepPanelVisible = true;
         this.showProgressError(
           hasNativeCopy
             ? 'Could not extract handoff brief — please click Copy on the Markdown block and paste it manually.'
@@ -1184,8 +2035,8 @@ class HandoffWorkflowController {
         id: `hf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         text: brief,
         createdAt: Date.now(),
-        sourceTitle,
-        templateId: opts.templateId,
+        sourceTitle: run.sourceTitle,
+        templateId: run.templateId,
       };
       await appendHandoffHistory(ctx.storage, historyEntry);
       if (signal.aborted) return;
@@ -1201,12 +2052,12 @@ class HandoffWorkflowController {
           : 'Brief saved — opening new chat…'
       );
 
-      // Step 5: Persist pendingHandoff with 2-minute TTL, then navigate to new chat
+      // Step 5: Persist pendingHandoff with live autoSend preference and 2-minute TTL, then navigate
       const pending: PendingHandoff = {
         text: brief,
-        autoSend: opts.autoSend,
+        autoSend: run.autoSend,
         createdAt: Date.now(),
-        sourceTitle,
+        sourceTitle: run.sourceTitle,
       };
       await ctx.storage.setData(PENDING_HANDOFF_KEY, pending);
       if (signal.aborted) return;
@@ -1233,16 +2084,7 @@ class HandoffWorkflowController {
         );
       }
     } finally {
-      this.rpcCaptureActive = false;
-      this.saveWaitActive = false;
-      this.waitingForSave = false;
-      this.saveWaitResolve = null;
-      if (this.activeAbort === ac) {
-        this.activeAbort = null;
-        if (!keepErrorPanelVisible) {
-          this.hideProgressPanel();
-        }
-      }
+      this.cleanupFinishedRun(ac, keepPanelVisible);
     }
   }
 

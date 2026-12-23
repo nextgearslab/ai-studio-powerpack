@@ -205,8 +205,16 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
 
   function isGenerateUrl(url: string): boolean {
     return (
-      (url.includes('clients6.google.com') && /GenerateContent/i.test(url)) ||
+      ((url.includes('clients6.google.com') || url.includes('googleapis.com')) &&
+        /GenerateContent/i.test(url)) ||
       (url.includes('generativelanguage.googleapis.com') && /:(stream)?generateContent/i.test(url))
+    );
+  }
+
+  function isQuotaCapableApiUrl(url: string): boolean {
+    return (
+      !isDriveSaveUrl(url) &&
+      (url.includes('clients6.google.com') || url.includes('generativelanguage.googleapis.com'))
     );
   }
 
@@ -250,9 +258,10 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     chatId?: string;
     chatTitle?: string;
     transport: string;
+    forceKind?: 'generate' | 'count_tokens' | 'update_prompt';
   }): void {
     if (!flags.usageMeterNet) return;
-    const kind = classifyRpcKind(opts.url);
+    const kind = opts.forceKind ?? classifyRpcKind(opts.url);
     if (!kind) return;
     if (kind === 'generate') hookStats.matchedGen++;
     else if (kind === 'count_tokens') hookStats.matchedCount++;
@@ -359,19 +368,21 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
       }
 
       const kind = classifyRpcKind(url);
+      const isQuotaHost = !kind && isQuotaCapableApiUrl(url);
       const isGen = kind === 'generate';
-      const preDomTokens = isGen ? readTokenCountFromDom() : null;
-      const preModel = isGen ? capturePreModel(url, reqBodyText) : null;
-      const chatId = kind ? getCurrentChatId() : '';
-      const chatTitle = isGen ? getCurrentChatTitle() : '';
+      const preDomTokens = isGen || isQuotaHost ? readTokenCountFromDom() : null;
+      const preModel = isGen || isQuotaHost ? capturePreModel(url, reqBodyText) : null;
+      const chatId = kind || isQuotaHost ? getCurrentChatId() : '';
+      const chatTitle = isGen || isQuotaHost ? getCurrentChatTitle() : '';
 
       const promise = origFetch.call(this, input, init);
 
-      if (kind) {
+      if (kind || isQuotaHost) {
         void (async () => {
           try {
             const res = await promise;
             const status = res.status;
+            if (!kind && status !== 429) return;
             const cloned = res.clone();
             handledResponses.add(res);
             const [resText, asyncReqBody] = await Promise.all([
@@ -388,6 +399,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
               chatId,
               chatTitle,
               transport: 'fetch',
+              forceKind: kind ?? 'generate',
             });
           } catch (err) {
             if (isGen) reportHookError('fetch', url, err);
@@ -559,7 +571,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
               return chunk;
             } catch (err) {
               try {
-                if (acc) finalize();
+                if (acc || meta.status >= 400) finalize();
               } catch {}
               throw err;
             }
@@ -569,7 +581,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
             const origCancel = defaultReader.cancel.bind(defaultReader);
             defaultReader.cancel = (reason?: unknown) => {
               try {
-                if (acc) finalize();
+                if (acc || meta.status >= 400) finalize();
               } catch {}
               return origCancel(reason);
             };
@@ -640,13 +652,14 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     }
 
     const kind = classifyRpcKind(url);
+    const isQuotaHost = !kind && isQuotaCapableApiUrl(url);
     const isGen = kind === 'generate';
 
-    if (kind) {
-      const preDomTokens = isGen ? readTokenCountFromDom() : null;
-      const preModel = isGen ? capturePreModel(url, reqBodyText) : null;
+    if (kind || isQuotaHost) {
+      const preDomTokens = isGen || isQuotaHost ? readTokenCountFromDom() : null;
+      const preModel = isGen || isQuotaHost ? capturePreModel(url, reqBodyText) : null;
       const chatId = getCurrentChatId();
-      const chatTitle = isGen ? getCurrentChatTitle() : '';
+      const chatTitle = isGen || isQuotaHost ? getCurrentChatTitle() : '';
 
       const snapshotChunk = () => {
         const chunkText = extractXhrTextSync(this);
@@ -660,6 +673,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
         this.__asumDone = true;
         try {
           const status = this.status;
+          if (!kind && status !== 429) return;
           const rt = this.responseType || '';
           if (rt === 'blob' && this.response && typeof (this.response as Blob).text === 'function') {
             void (async () => {
@@ -675,6 +689,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
                   chatId,
                   chatTitle,
                   transport: 'xhr.blob',
+                  forceKind: kind ?? 'generate',
                 });
               } catch (err) {
                 reportHookError('xhr.blob', url, err);
@@ -693,16 +708,19 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
             chatId,
             chatTitle,
             transport: rt ? `xhr.${rt}` : 'xhr',
+            forceKind: kind ?? 'generate',
           });
         } catch (err) {
           reportHookError('xhr', url, err);
         }
       };
 
-      this.addEventListener('progress', snapshotChunk);
-      this.addEventListener('readystatechange', () => {
-        if (this.readyState >= 3) snapshotChunk();
-      });
+      if (kind) {
+        this.addEventListener('progress', snapshotChunk);
+        this.addEventListener('readystatechange', () => {
+          if (this.readyState >= 3) snapshotChunk();
+        });
+      }
       this.addEventListener('loadend', finishXhr);
     }
 

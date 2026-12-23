@@ -1,9 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  dismissQuotaModal,
   getLastResponseText,
+  listAvailableModels,
+  rerunLastTurn,
   setPromptText,
+  switchModel,
   waitForStreamComplete,
 } from '../../src/adapters/aistudio/actions';
+import {
+  extractResetCountdownText,
+  findLockoutAlertSignals,
+  inspectTurnError,
+  readModelForMeter,
+} from '../../src/adapters/aistudio/selectors';
 
 describe('AI Studio Adapter Actions', () => {
   it('writes Angular-safe prompt text and dispatches input + change events', async () => {
@@ -41,5 +51,109 @@ describe('AI Studio Adapter Actions', () => {
     ac.abort();
     const res = await waitForStreamComplete({ signal: ac.signal });
     expect(res.completed).toBe(false);
+  });
+
+  it('reads unnumbered Gemini codenames, detects all 4 lockout signals, and extracts reset countdowns', () => {
+    document.body.textContent = '';
+
+    const sel = document.createElement('ms-model-selector');
+    sel.textContent = 'Gemini Helium';
+    document.body.appendChild(sel);
+    expect(readModelForMeter('unknown')).toBe('gemini-helium');
+
+    expect(
+      extractResetCountdownText(
+        'Quota exceeded: you have reached the daily limit of requests for this model (resets in 16 hours, 56 minutes).'
+      )
+    ).toBe('16h 56m');
+
+    const modal = document.createElement('mat-dialog-container');
+    modal.textContent =
+      "You've reached your Google AI Pro limit. Upgrade to Google AI Ultra or use your own paid API key to continue.";
+    const turn = document.createElement('ms-chat-turn');
+    turn.setAttribute('data-turn-role', 'Model');
+    const err = document.createElement('div');
+    err.className = 'model-error';
+    err.textContent = "You've reached your rate limit. Please try again later.";
+    turn.appendChild(err);
+    document.body.append(modal, turn);
+
+    const signals = findLockoutAlertSignals();
+    expect(signals.some((s) => s.surface === 'modal' && s.kind === 'daily')).toBe(true);
+    expect(signals.some((s) => s.surface === 'turn_error' && s.kind === 'rate')).toBe(true);
+    expect(inspectTurnError(turn)).toMatchObject({
+      isError: true,
+      kind: 'rate',
+      surface: 'turn_error',
+    });
+  });
+
+  it('lists models, switches model cleanly, dismisses quota modal, and clicks Rerun this turn', async () => {
+    document.body.textContent = '';
+
+    const modelWrap = document.createElement('ms-model-selector');
+    const triggerBtn = document.createElement('button');
+    triggerBtn.textContent = 'Gemini 4 Neon';
+    modelWrap.appendChild(triggerBtn);
+
+    const overlay = document.createElement('div');
+    overlay.className = 'cdk-overlay-container';
+    document.body.append(modelWrap, overlay);
+
+    const openMenu = () => {
+      overlay.textContent = '';
+      const opt1 = document.createElement('mat-option');
+      opt1.textContent = 'Gemini 4 Neon';
+      opt1.addEventListener('click', () => {
+        triggerBtn.textContent = 'Gemini 4 Neon';
+        overlay.textContent = '';
+      });
+      const opt2 = document.createElement('mat-option');
+      opt2.textContent = 'Gemini Helium';
+      opt2.addEventListener('click', () => {
+        triggerBtn.textContent = 'Gemini Helium';
+        overlay.textContent = '';
+      });
+      overlay.append(opt1, opt2);
+    };
+    triggerBtn.addEventListener('click', openMenu);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') overlay.textContent = '';
+    });
+
+    const models = await listAvailableModels();
+    expect(models.map((m) => m.id)).toEqual(['gemini-4-neon', 'gemini-helium']);
+    // Menu must not remain stuck open
+    expect(overlay.children.length).toBe(0);
+
+    const switched = await switchModel('gemini-helium');
+    expect(switched).toBe(true);
+    expect(readModelForMeter('unknown')).toBe('gemini-helium');
+
+    // Dismiss quota modal
+    const modal = document.createElement('mat-dialog-container');
+    modal.textContent = "You've reached your Google AI Pro limit.";
+    const closeBtn = document.createElement('button');
+    closeBtn.setAttribute('aria-label', 'Close');
+    const closeSpy = vi.fn(() => modal.remove());
+    closeBtn.addEventListener('click', closeSpy);
+    modal.appendChild(closeBtn);
+    document.body.appendChild(modal);
+
+    expect(await dismissQuotaModal()).toBe(true);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    // Rerun this turn button
+    const turn = document.createElement('ms-chat-turn');
+    turn.setAttribute('data-turn-role', 'Model');
+    const rerunBtn = document.createElement('button');
+    rerunBtn.setAttribute('aria-label', 'Rerun this turn');
+    const rerunSpy = vi.fn();
+    rerunBtn.addEventListener('click', rerunSpy);
+    turn.appendChild(rerunBtn);
+    document.body.appendChild(turn);
+
+    expect(await rerunLastTurn({ turnEl: turn })).toBe(true);
+    expect(rerunSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -6,10 +6,15 @@ import {
 } from './extraction';
 import {
   extractCleanResponse,
+  extractModelIdFromText,
   findLeftSidebar,
+  findLockoutAlertSignals,
+  findModelSelectorControl,
   findModelTurns,
   findPromptBoxContainer,
   findPromptTextarea,
+  findQuotaModalDismissButton,
+  findRerunButtonForTurn,
   findRunButton,
   findRunSettingsPanel,
   findThinkingLevelControl,
@@ -19,17 +24,34 @@ import {
   getToggleState,
   isGenerating,
   isNewChatPath,
+  normalizeModelId,
+  readActiveModelLabel,
+  readModelForMeter,
   readThinkingLevel,
 } from './selectors';
 import type {
   AiStudioActions,
+  AvailableModelOption,
   CleanResponseOptions,
   NavigateNewChatOptions,
+  RerunLastTurnOptions,
   SetPromptTextOptions,
   StreamCompleteResult,
   SubmitPromptOptions,
   WaitForStreamOptions,
 } from './types';
+
+function notifyProgrammaticSubmit(source: 'programmatic' | 'rerun'): void {
+  try {
+    document.dispatchEvent(
+      new CustomEvent('aispp:submit-attempt', {
+        detail: { source, modelId: readModelForMeter('unknown') },
+      })
+    );
+  } catch {
+    // ignore in restricted environments
+  }
+}
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
@@ -141,6 +163,7 @@ export async function submitPrompt(opts: SubmitPromptOptions = {}): Promise<bool
     const canClick =
       runBtn && !runBtn.disabled && runBtn.getAttribute('aria-disabled') !== 'true';
     if (canClick) {
+      notifyProgrammaticSubmit('programmatic');
       runBtn.click();
       return true;
     }
@@ -149,6 +172,7 @@ export async function submitPrompt(opts: SubmitPromptOptions = {}): Promise<bool
 
   if (signal?.aborted) return false;
   ta.focus();
+  notifyProgrammaticSubmit('programmatic');
   ta.dispatchEvent(
     new KeyboardEvent('keydown', {
       key: 'Enter',
@@ -448,6 +472,228 @@ export function scrubPromptBoxOverlays(killClass: string): number {
   return hiddenCount;
 }
 
+const MODEL_OPTION_SELECTOR = [
+  '.cdk-overlay-container mat-option',
+  '.cdk-overlay-container [role="option"]',
+  '.cdk-overlay-container [role="menuitem"]',
+  '.cdk-overlay-container ms-model-carousel-row',
+  '.cdk-overlay-container button.model-option',
+  '.cdk-overlay-container [class*="model-option"]',
+  '.cdk-overlay-container [class*="model-card"]',
+  '.cdk-overlay-container [data-model-id]',
+  'mat-option[data-model-id]',
+].join(', ');
+
+function readOptionModelInfo(el: HTMLElement): AvailableModelOption | null {
+  if (el.closest('#aispp-shadow-host, [data-aispp-root="1"]')) return null;
+  const rawAttr =
+    el.getAttribute('data-model-id') ||
+    el.getAttribute('data-value') ||
+    el.getAttribute('value') ||
+    '';
+  const rawText = (el.textContent || '').replace(/\s+/g, ' ').trim();
+  const id =
+    (rawAttr ? extractModelIdFromText(rawAttr) || normalizeModelId(rawAttr) : null) ||
+    extractModelIdFromText(rawText);
+  if (!id || id === 'unknown') return null;
+
+  // Build a clean human-readable label (first line or concise prefix)
+  const firstLine =
+    (el.textContent || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean) || id;
+  const label = firstLine.length <= 64 ? firstLine : id;
+  return { id, label };
+}
+
+function queryOverlayModelOptionElements(): HTMLElement[] {
+  const raw = Array.from(document.querySelectorAll<HTMLElement>(MODEL_OPTION_SELECTOR)).filter(
+    (el) => !el.closest('#aispp-shadow-host, [data-aispp-root="1"]')
+  );
+  // Prefer innermost matching nodes when containers and buttons both match
+  return raw.filter((el) => !raw.some((other) => other !== el && el.contains(other)));
+}
+
+function closeOverlayMenuCleanly(ctrl?: HTMLElement | null): void {
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  const backdrop = document.querySelector<HTMLElement>('.cdk-overlay-backdrop-showing, .cdk-overlay-backdrop');
+  if (backdrop) {
+    backdrop.click();
+  } else if (ctrl && ctrl.getAttribute('aria-expanded') === 'true') {
+    ctrl.click();
+  }
+}
+
+export async function listAvailableModels(
+  opts: { signal?: AbortSignal } = {}
+): Promise<AvailableModelOption[]> {
+  const signal = opts.signal;
+  if (signal?.aborted) return [];
+
+  const ctrl = findModelSelectorControl();
+  if (!ctrl) return [];
+
+  const dedupe = (items: AvailableModelOption[]): AvailableModelOption[] => {
+    const map = new Map<string, AvailableModelOption>();
+    for (const item of items) {
+      if (!map.has(item.id)) map.set(item.id, item);
+    }
+    return Array.from(map.values());
+  };
+
+  if (ctrl.tagName === 'SELECT') {
+    const sel = ctrl as HTMLSelectElement;
+    const out: AvailableModelOption[] = [];
+    for (const opt of Array.from(sel.options)) {
+      const info = readOptionModelInfo(opt);
+      if (info) out.push(info);
+    }
+    return dedupe(out);
+  }
+
+  const alreadyOpen = queryOverlayModelOptionElements();
+  let openedByUs = false;
+  let optionEls = alreadyOpen;
+
+  if (optionEls.length === 0) {
+    ctrl.click();
+    openedByUs = true;
+    const start = Date.now();
+    while (Date.now() - start < 1200) {
+      if (signal?.aborted) break;
+      optionEls = queryOverlayModelOptionElements();
+      if (optionEls.length > 0) break;
+      await sleep(75, signal);
+    }
+  }
+
+  const found: AvailableModelOption[] = [];
+  for (const el of optionEls) {
+    const info = readOptionModelInfo(el);
+    if (info) found.push(info);
+  }
+
+  if (openedByUs) {
+    closeOverlayMenuCleanly(ctrl);
+    await sleep(60, signal);
+  }
+
+  return dedupe(found);
+}
+
+export async function switchModel(
+  targetModelId: string,
+  opts: { signal?: AbortSignal } = {}
+): Promise<boolean> {
+  const signal = opts.signal;
+  const target = normalizeModelId(targetModelId);
+  if (!target || target === 'unknown' || signal?.aborted) return false;
+
+  if (readModelForMeter('unknown') === target) return true;
+
+  const ctrl = findModelSelectorControl();
+  if (!ctrl) return false;
+
+  const matchesTarget = (opt: AvailableModelOption | null, el: HTMLElement): boolean => {
+    if (opt && opt.id === target) return true;
+    const txt = (el.textContent || '').toLowerCase();
+    const spaced = target.replace(/-/g, ' ');
+    return txt.includes(target) || txt.includes(spaced);
+  };
+
+  if (ctrl.tagName === 'SELECT') {
+    const sel = ctrl as HTMLSelectElement;
+    const matchOpt = Array.from(sel.options).find((o) => matchesTarget(readOptionModelInfo(o), o));
+    if (!matchOpt) return false;
+    sel.value = matchOpt.value;
+    sel.dispatchEvent(new Event('input', { bubbles: true }));
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(100, signal);
+    return readModelForMeter('unknown') === target || sel.value === matchOpt.value;
+  }
+
+  const prevLabel = readActiveModelLabel();
+  let optionEls = queryOverlayModelOptionElements();
+  if (optionEls.length === 0) {
+    ctrl.click();
+    const start = Date.now();
+    while (Date.now() - start < 1500) {
+      if (signal?.aborted) return false;
+      optionEls = queryOverlayModelOptionElements();
+      if (optionEls.length > 0) break;
+      await sleep(75, signal);
+    }
+  }
+
+  const matchEl = optionEls.find((el) => matchesTarget(readOptionModelInfo(el), el));
+  if (!matchEl) {
+    closeOverlayMenuCleanly(ctrl);
+    return false;
+  }
+
+  matchEl.click();
+
+  const verifyStart = Date.now();
+  while (Date.now() - verifyStart < 1500) {
+    if (signal?.aborted) return false;
+    const currentId = readModelForMeter('unknown');
+    if (currentId === target) return true;
+    const nextLabel = readActiveModelLabel();
+    if (nextLabel && nextLabel !== prevLabel) {
+      const parsedNext = extractModelIdFromText(nextLabel);
+      if (parsedNext === target) return true;
+    }
+    await sleep(80, signal);
+  }
+
+  return readModelForMeter('unknown') === target;
+}
+
+export async function dismissQuotaModal(): Promise<boolean> {
+  const hasModal = findLockoutAlertSignals().some((s) => s.surface === 'modal');
+  const closeBtn = findQuotaModalDismissButton();
+  if (closeBtn) {
+    closeBtn.click();
+    await sleep(120);
+    return true;
+  }
+  if (!hasModal) return false;
+
+  const backdrop = document.querySelector<HTMLElement>(
+    '.cdk-overlay-backdrop-showing, .cdk-overlay-backdrop'
+  );
+  if (backdrop) {
+    backdrop.click();
+    await sleep(120);
+    return true;
+  }
+
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await sleep(120);
+  return true;
+}
+
+export async function rerunLastTurn(opts: RerunLastTurnOptions = {}): Promise<boolean> {
+  const signal = opts.signal;
+  if (signal?.aborted) return false;
+
+  const rerunBtn = findRerunButtonForTurn(opts.turnEl ?? null);
+  if (rerunBtn) {
+    notifyProgrammaticSubmit('rerun');
+    rerunBtn.click();
+    return true;
+  }
+
+  if (opts.fallbackPromptText) {
+    const wrote = await setPromptText(opts.fallbackPromptText);
+    if (!wrote || signal?.aborted) return false;
+    return await submitPrompt({ signal });
+  }
+
+  return false;
+}
+
 export const aistudioActions: AiStudioActions = {
   readPromptText,
   setPromptText,
@@ -464,4 +710,8 @@ export const aistudioActions: AiStudioActions = {
   getLastResponseMarkdown,
   navigateToNewChat,
   scrubPromptBoxOverlays,
+  listAvailableModels,
+  switchModel,
+  dismissQuotaModal,
+  rerunLastTurn,
 };

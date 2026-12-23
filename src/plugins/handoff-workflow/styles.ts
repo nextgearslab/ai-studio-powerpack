@@ -405,10 +405,114 @@ dialog.aispp-handoff-dialog[open] {
   background: var(--aispp-accent);
 }
 
+.aispp-handoff-step-bar.is-error {
+  background: var(--aispp-red);
+}
+
 .aispp-handoff-progress-msg {
   font-size: 11.5px;
   color: var(--aispp-muted);
   line-height: 1.35;
+}
+
+.aispp-handoff-live-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--aispp-surface);
+  border: 1px solid var(--aispp-border-soft);
+}
+
+.aispp-handoff-live-toggle[hidden] {
+  display: none;
+}
+
+.aispp-handoff-live-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.aispp-handoff-live-toggle-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--aispp-text);
+  cursor: pointer;
+}
+
+.aispp-handoff-live-toggle-status {
+  font-size: 10.5px;
+  color: var(--aispp-muted);
+}
+
+.aispp-handoff-live-toggle-status.is-on {
+  color: var(--aispp-accent);
+}
+
+.aispp-handoff-limit-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: rgba(242, 139, 130, 0.08);
+  border: 1px solid rgba(242, 139, 130, 0.35);
+}
+
+.aispp-handoff-limit-box[hidden] {
+  display: none;
+}
+
+.aispp-handoff-limit-detail {
+  font-size: 11px;
+  color: var(--aispp-text);
+  line-height: 1.35;
+}
+
+.aispp-handoff-limit-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.aispp-handoff-limit-field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--aispp-muted);
+}
+
+.aispp-handoff-fallback-select {
+  width: 100%;
+  font-size: 11.5px;
+  padding: 5px 8px;
+}
+
+.aispp-handoff-limit-error {
+  font-size: 11px;
+  color: var(--aispp-amber);
+  line-height: 1.35;
+}
+
+.aispp-handoff-limit-error[hidden] {
+  display: none;
+}
+
+.aispp-handoff-limit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.aispp-handoff-progress .aispp-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  pointer-events: none;
 }
 
 .aispp-handoff-progress-actions {

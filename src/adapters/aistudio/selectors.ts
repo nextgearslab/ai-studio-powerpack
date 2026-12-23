@@ -10,8 +10,12 @@ import {
 import type {
   AiStudioSelectors,
   CleanResponseOptions,
+  LockoutAlertSignal,
+  LockoutSignalKind,
+  LockoutSignalSurface,
   MicSnapshot,
   RunSettingsSnapshot,
+  TurnErrorInfo,
 } from './types';
 
 export const TOOL_LABELS = [
@@ -353,13 +357,14 @@ export function isSubmitTriggerClick(target: EventTarget | null): boolean {
   if (findRunSettingsPanel()?.contains(btn)) return false;
 
   const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+  const title = (btn.getAttribute('title') || btn.getAttribute('mattooltip') || '').toLowerCase();
   const txt = (btn.textContent || '').trim().toLowerCase();
   return (
     txt === 'run' ||
     txt.startsWith('run ctrl') ||
     txt.startsWith('run ⌘') ||
     aria === 'run' ||
-    /\b(run|send|submit)\b/i.test(`${aria} ${txt}`)
+    /\b(run|rerun|re-run|send|submit)\b/i.test(`${aria} ${title} ${txt}`)
   );
 }
 
@@ -718,17 +723,110 @@ export function detectPlanFromDom(): 'FREE' | 'PRO' | 'ULTRA' | null {
   return null;
 }
 
-export function readModelForMeter(fallback = 'unknown'): string {
-  const selectors = [
-    'ms-model-selector',
-    'div.settings-model-selector',
-    '[data-test-model-selector]',
+export function extractModelIdFromText(txt: string): string | null {
+  if (!txt || typeof txt !== 'string') return null;
+
+  const slugMatch = txt.match(
+    /\b((?:gemini|gemma|learnlm|imagen|veo)-(?:[0-9][0-9a-z._-]*|(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|live|carbon|neon|argon|hydrogen|helium)[0-9a-z._-]*))\b/i
+  );
+  if (slugMatch) {
+    return normalizeModelId(slugMatch[1]);
+  }
+
+  const dispMatch = txt.match(
+    /\bgemini(?:\s+[0-9]+(?:\.[0-9]+)?)?(?:\s+(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|carbon|neon|argon|hydrogen|helium|[0-9]{2,4}))+/i
+  );
+  if (dispMatch) {
+    return normalizeModelId(dispMatch[0].replace(/\s+/g, '-'));
+  }
+
+  const gemmaMatch = txt.match(/\bgemma\s+[0-9]+(?:\.[0-9]+)?(?:\s+[0-9a-z]+)?/i);
+  if (gemmaMatch) {
+    return normalizeModelId(gemmaMatch[0].replace(/\s+/g, '-'));
+  }
+
+  return null;
+}
+
+const MODEL_SELECTOR_CANDIDATES = [
+  'ms-model-selector',
+  'ms-model-selector-v3',
+  'div.settings-model-selector',
+  '[data-test-model-selector]',
+  '[data-test-id*="model-selector"]',
+  'button.model-selector-card',
+  'ms-run-settings .model-selector',
+  'ms-run-settings',
+] as const;
+
+export function findModelSelectorControl(): HTMLElement | null {
+  const interactiveSelectors = [
+    'ms-model-selector button',
+    'ms-model-selector-v3 button',
+    'button.model-selector-card',
+    '[data-test-model-selector] button',
+    '[data-test-id*="model-selector"] button',
+    'ms-model-selector [role="combobox"]',
+    'ms-model-selector mat-select',
+    'ms-model-selector select',
+    'div.settings-model-selector button',
+    'div.settings-model-selector [role="combobox"]',
+    'ms-run-settings .model-selector button',
     'ms-run-settings .model-selector',
-    'ms-run-settings',
   ];
+
+  for (const sel of interactiveSelectors) {
+    const nodes = document.querySelectorAll<HTMLElement>(sel);
+    for (const node of nodes) {
+      if (isOwnUiNode(node)) continue;
+      return node;
+    }
+  }
+
+  for (const sel of MODEL_SELECTOR_CANDIDATES) {
+    const node = document.querySelector<HTMLElement>(sel);
+    if (!node || isOwnUiNode(node)) continue;
+    const inner = node.querySelector<HTMLElement>(
+      'button, select, mat-select, [role="combobox"], [role="button"]'
+    );
+    if (inner && !isOwnUiNode(inner)) return inner;
+    if (sel !== 'ms-run-settings') return node;
+  }
+
+  const panel = findRunSettingsPanel();
+  if (panel) {
+    const candidates = panel.querySelectorAll<HTMLElement>(
+      'button, select, mat-select, [role="combobox"], [role="button"]'
+    );
+    for (const el of candidates) {
+      if (isOwnUiNode(el)) continue;
+      if (extractModelIdFromText(el.textContent || '')) return el;
+    }
+  }
+
+  return null;
+}
+
+export function readActiveModelLabel(): string | null {
+  const ctrl = findModelSelectorControl();
+  if (ctrl) {
+    if (ctrl.tagName === 'SELECT') {
+      const sel = ctrl as HTMLSelectElement;
+      const opt = sel.options[sel.selectedIndex];
+      const txt = (opt?.textContent || '').replace(/\s+/g, ' ').trim();
+      if (txt) return txt;
+    }
+    const raw = (ctrl.textContent || '').replace(/\s+/g, ' ').trim();
+    if (raw && raw.length <= 120) return raw;
+  }
+  const fallback = readModelForMeter('unknown');
+  return fallback !== 'unknown' ? fallback : null;
+}
+
+export function readModelForMeter(fallback = 'unknown'): string {
   let displayFallback: string | null = null;
 
-  for (const sel of selectors) {
+  for (const sel of MODEL_SELECTOR_CANDIDATES) {
     const node = document.querySelector(sel);
     if (!node || isOwnUiNode(node) || !node.textContent) continue;
     const txt = node.textContent;
@@ -741,11 +839,9 @@ export function readModelForMeter(fallback = 'unknown'): string {
     }
 
     if (!displayFallback) {
-      const dispMatch = txt.match(
-        /\bgemini\s+[0-9]+(?:\.[0-9]+)?(?:\s+(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|carbon|neon|argon|hydrogen|helium|[0-9]{2,4}))+/i
-      );
-      if (dispMatch) {
-        displayFallback = normalizeModelId(dispMatch[0].replace(/\s+/g, '-'));
+      const parsed = extractModelIdFromText(txt);
+      if (parsed && parsed !== 'unknown') {
+        displayFallback = parsed;
       }
     }
   }
@@ -776,36 +872,270 @@ export function readTokenCountFromDom(): number | null {
   return null;
 }
 
-const LOCKOUT_ALERT_SELECTOR =
-  'mat-dialog-container, [role="dialog"], [role="alertdialog"], [role="alert"], .mat-mdc-snack-bar-container, ms-error-banner, .error-message';
+const TOAST_ALERT_SELECTOR =
+  '.mat-mdc-snack-bar-container, simple-snack-bar, .mat-mdc-snack-bar-label, [class*="snack-bar"], ms-toast, [class*="toast"], [aria-live="assertive"]';
+const MODAL_ALERT_SELECTOR = 'mat-dialog-container, [role="dialog"], [role="alertdialog"]';
+const BANNER_ALERT_SELECTOR =
+  '[role="alert"], ms-error-banner, ms-quota-banner, ms-upgrade-banner, ms-rate-limit-banner, ms-upsell-banner, [class*="upgrade-banner"], [class*="quota-banner"], [class*="limit-banner"], [class*="rate-limit"], [class*="error-banner"], [class*="upsell"], .error-message, [class*="banner"]';
+const TURN_ERROR_SELECTOR =
+  '[role="alert"], .error, .error-message, .model-error, [class*="error"], [class*="rate-limit"]';
 
-function isDailyLockoutText(txt: string): boolean {
+export function extractResetCountdownText(text: string): string | undefined {
+  if (!text) return undefined;
+  const m = text.match(
+    /resets?\s+in\s+((?:\d+\s*(?:hours?|hrs?|h)\s*,?\s*)?(?:\d+\s*(?:minutes?|mins?|m))?(?:\s*,?\s*\d+\s*(?:seconds?|secs?|s))?)/i
+  );
+  if (!m) return undefined;
+  const raw = m[1].trim().replace(/,\s*$/, '');
+  if (!raw) return undefined;
+  const hMatch = raw.match(/(\d+)\s*(?:hours?|hrs?|h)\b/i);
+  const mMatch = raw.match(/(\d+)\s*(?:minutes?|mins?|m)\b/i);
+  const sMatch = raw.match(/(\d+)\s*(?:seconds?|secs?|s)\b/i);
+  const parts: string[] = [];
+  if (hMatch) parts.push(`${hMatch[1]}h`);
+  if (mMatch) parts.push(`${mMatch[1]}m`);
+  if (sMatch && parts.length === 0) parts.push(`${sMatch[1]}s`);
+  return parts.length > 0 ? parts.join(' ') : raw;
+}
+
+export function isDailyLockoutText(txt: string): boolean {
   return (
-    /daily limit of tokens/i.test(txt) ||
+    /daily limit of (?:tokens|requests)/i.test(txt) ||
     /out of free generations/i.test(txt) ||
-    /reached (?:your|the)\s+(?:[\w\s]{0,40}\s+)?daily\s+(?:token\s+)?limit/i.test(txt) ||
+    /reached (?:your|the)\s+(?:[\w\s]{0,40}\s+)?daily\s+(?:(?:token|request)\s+)?limit/i.test(txt) ||
     /daily limit for this model/i.test(txt) ||
-    (/continue to upgrade/i.test(txt) && /(limit|quota|generations)/i.test(txt))
+    /reached your google ai (?:pro|ultra|free)?\s*limit/i.test(txt) ||
+    (/upgrade to google ai (?:ultra|pro)/i.test(txt) && /(?:limit|quota|api key)/i.test(txt)) ||
+    (/continue to upgrade/i.test(txt) && /(?:limit|quota|generations)/i.test(txt)) ||
+    (/quota exceeded/i.test(txt) &&
+      /(?:daily limit|try again tomorrow|resets in \d+\s*(?:hours?|hrs?|h))/i.test(txt))
   );
 }
 
-export function findLockoutAlertElements(): Element[] {
-  const dialogNodes = Array.from(document.querySelectorAll(LOCKOUT_ALERT_SELECTOR));
-  const matches: Element[] = [];
-  for (const node of dialogNodes) {
-    if (isOwnUiNode(node)) continue;
-    const txt = (node.textContent || '').trim();
-    if (!txt || !isDailyLockoutText(txt)) continue;
-    matches.push(node);
-  }
-  // Prefer the innermost matching node when wrappers and inner alerts both match.
-  return matches.filter(
-    (node) => !matches.some((other) => other !== node && node.contains(other))
+export function isRateLimitText(txt: string): boolean {
+  return (
+    /reached (?:your|the)\s+rate limit/i.test(txt) ||
+    /rate limit(?:\s+exceeded|\s+reached|\.\s*please try again)/i.test(txt) ||
+    /quota exceeded/i.test(txt) ||
+    /resource_exhausted/i.test(txt) ||
+    /too many requests/i.test(txt)
   );
+}
+
+function isHiddenAlertNode(el: Element): boolean {
+  if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return true;
+  if (el instanceof HTMLElement && el.style.display === 'none') return true;
+  return false;
+}
+
+function classifyAlertSurface(el: Element): LockoutSignalSurface {
+  if (el.closest('ms-chat-turn, [data-turn-role="Model"]')) return 'turn_error';
+  if (el.matches(MODAL_ALERT_SELECTOR) || el.closest(MODAL_ALERT_SELECTOR)) return 'modal';
+  if (el.matches(TOAST_ALERT_SELECTOR) || el.closest(TOAST_ALERT_SELECTOR)) return 'toast';
+  if (el.matches(BANNER_ALERT_SELECTOR)) return 'banner';
+  return 'alert';
+}
+
+function classifyLimitText(txt: string): LockoutSignalKind | null {
+  if (isDailyLockoutText(txt)) return 'daily';
+  if (isRateLimitText(txt)) return 'rate';
+  return null;
+}
+
+export function findLockoutAlertSignals(): LockoutAlertSignal[] {
+  const combinedSelector = [TOAST_ALERT_SELECTOR, MODAL_ALERT_SELECTOR, BANNER_ALERT_SELECTOR].join(
+    ', '
+  );
+  const candidates = new Set<Element>(Array.from(document.querySelectorAll(combinedSelector)));
+
+  // Also include inline error elements inside model chat turns
+  for (const turn of findModelTurns()) {
+    for (const errEl of turn.querySelectorAll(TURN_ERROR_SELECTOR)) {
+      candidates.add(errEl);
+    }
+  }
+
+  const matched: LockoutAlertSignal[] = [];
+
+  for (const node of candidates) {
+    if (isOwnUiNode(node) || isHiddenAlertNode(node)) continue;
+    const rawTxt = (node.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!rawTxt || rawTxt.length > 1200) continue;
+
+    // Never confuse ordinary chat response prose with a toast/modal/banner
+    const inChatTurn = Boolean(node.closest('ms-chat-turn, [data-turn-role="Model"]'));
+    if (inChatTurn && !node.matches(TURN_ERROR_SELECTOR)) continue;
+    if (inChatTurn && rawTxt.length > 400) continue;
+
+    const kind = classifyLimitText(rawTxt);
+    if (!kind) continue;
+
+    matched.push({
+      element: node,
+      kind,
+      surface: classifyAlertSurface(node),
+      text: rawTxt,
+      resetText: extractResetCountdownText(rawTxt),
+    });
+  }
+
+  // Prefer the innermost matching node when wrappers and inner alerts both match.
+  const innermost = matched.filter(
+    (sig) => !matched.some((other) => other.element !== sig.element && sig.element.contains(other.element))
+  );
+
+  // Order daily signals ahead of transient rate errors, and modal/toast/banner ahead of turn_error.
+  const surfaceRank: Record<LockoutSignalSurface, number> = {
+    toast: 0,
+    modal: 1,
+    banner: 2,
+    alert: 3,
+    turn_error: 4,
+  };
+  return innermost.sort((a, b) => {
+    const kindDiff = (a.kind === 'daily' ? 0 : 1) - (b.kind === 'daily' ? 0 : 1);
+    if (kindDiff !== 0) return kindDiff;
+    return surfaceRank[a.surface] - surfaceRank[b.surface];
+  });
+}
+
+export function findLockoutAlertElements(): Element[] {
+  return findLockoutAlertSignals()
+    .filter((s) => s.kind === 'daily')
+    .map((s) => s.element);
 }
 
 export function findLockoutAlertElement(): Element | null {
   return findLockoutAlertElements()[0] ?? null;
+}
+
+export function inspectTurnError(turnEl: Element | null): TurnErrorInfo | null {
+  if (!turnEl || isOwnUiNode(turnEl)) return null;
+
+  const errorNodes = Array.from(turnEl.querySelectorAll(TURN_ERROR_SELECTOR));
+  for (const node of errorNodes) {
+    if (isOwnUiNode(node) || isHiddenAlertNode(node)) continue;
+    const txt = (node.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!txt || txt.length > 500) continue;
+    const kind = classifyLimitText(txt);
+    if (kind) {
+      return {
+        isError: true,
+        kind,
+        message: txt,
+        resetText: extractResetCountdownText(txt),
+        surface: 'turn_error',
+      };
+    }
+    if (/failed to generate content|an internal error has occurred|something went wrong/i.test(txt)) {
+      return {
+        isError: true,
+        kind: 'unknown',
+        message: txt,
+        resetText: extractResetCountdownText(txt),
+        surface: 'turn_error',
+      };
+    }
+  }
+
+  // Fallback: error-only turn text without a dedicated error class
+  const cleaned = extractCleanResponse(turnEl, { raw: true }).replace(/\s+/g, ' ').trim();
+  if (cleaned && cleaned.length <= 350) {
+    const kind = classifyLimitText(cleaned);
+    if (kind) {
+      return {
+        isError: true,
+        kind,
+        message: cleaned,
+        resetText: extractResetCountdownText(cleaned),
+        surface: 'turn_error',
+      };
+    }
+  }
+
+  return null;
+}
+
+export function findRerunButtonForTurn(turnEl: Element | null): HTMLButtonElement | null {
+  const scopes: Element[] = [];
+  if (turnEl) {
+    const wrapper = turnEl.closest('ms-chat-turn') || turnEl;
+    scopes.push(wrapper);
+    if (wrapper.previousElementSibling) {
+      scopes.push(wrapper.previousElementSibling);
+    }
+  } else {
+    const turns = findModelTurns();
+    const last = turns[turns.length - 1];
+    if (last) {
+      const wrapper = last.closest('ms-chat-turn') || last;
+      scopes.push(wrapper);
+      if (wrapper.previousElementSibling) {
+        scopes.push(wrapper.previousElementSibling);
+      }
+    }
+  }
+
+  for (const scope of scopes) {
+    const buttons = Array.from(scope.querySelectorAll<HTMLButtonElement>('button')).filter(
+      (b) => !isOwnUiNode(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
+    );
+    const match = buttons.find((b) => {
+      const meta = [
+        b.getAttribute('aria-label'),
+        b.getAttribute('title'),
+        b.getAttribute('mattooltip'),
+        b.getAttribute('data-tooltip'),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      const txt = (b.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (/\b(rerun|re-run|retry|regenerate)\b/i.test(meta)) return true;
+      if (/\b(rerun|re-run|retry|regenerate)\b/i.test(txt)) return true;
+      return txt === 'refresh' || txt === 'replay';
+    });
+    if (match) return match;
+  }
+
+  return null;
+}
+
+export function findQuotaModalDismissButton(): HTMLButtonElement | null {
+  const dialogs = Array.from(document.querySelectorAll(MODAL_ALERT_SELECTOR));
+  for (const dlg of dialogs) {
+    if (isOwnUiNode(dlg) || isHiddenAlertNode(dlg)) continue;
+    const txt = (dlg.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!classifyLimitText(txt)) continue;
+    const buttons = Array.from(dlg.querySelectorAll<HTMLButtonElement>('button')).filter(
+      (b) => !isOwnUiNode(b) && !b.disabled
+    );
+    const closeBtn = buttons.find((b) => {
+      const meta = [
+        b.getAttribute('aria-label'),
+        b.getAttribute('title'),
+        b.textContent,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+        .trim();
+      return (
+        meta === 'close' ||
+        meta === '✕' ||
+        meta === '×' ||
+        meta === 'x' ||
+        meta.includes('close') ||
+        meta.includes('dismiss') ||
+        meta.includes('cancel') ||
+        meta.includes('not now') ||
+        meta.includes('maybe later') ||
+        meta.includes('got it')
+      );
+    });
+    if (closeBtn) return closeBtn;
+  }
+  return null;
 }
 
 export const aistudioSelectors: AiStudioSelectors = {
@@ -847,7 +1177,14 @@ export const aistudioSelectors: AiStudioSelectors = {
   getTurnSignature,
   detectPlanFromDom,
   readModelForMeter,
+  readActiveModelLabel,
+  findModelSelectorControl,
   readTokenCountFromDom,
+  extractResetCountdownText,
+  findLockoutAlertSignals,
   findLockoutAlertElements,
   findLockoutAlertElement,
+  inspectTurnError,
+  findRerunButtonForTurn,
+  findQuotaModalDismissButton,
 };

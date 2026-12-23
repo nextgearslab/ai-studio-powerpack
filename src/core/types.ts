@@ -44,6 +44,24 @@ export interface HookStatsSnapshot {
   errors: number;
 }
 
+export type QuotaLimitKind = 'daily' | 'rate' | 'unknown';
+
+export interface QuotaLimitHitEvent {
+  modelId: string;
+  kind: QuotaLimitKind;
+  message: string;
+  resetText?: string;
+  source: 'network' | 'dom';
+  chatId?: string;
+  ts: number;
+}
+
+export interface GenerationAttemptEvent {
+  chatId?: string;
+  modelId?: string;
+  source: 'user' | 'programmatic' | 'rerun';
+}
+
 export interface PowerpackEvents {
   'route:change': RouteChangeEvent;
   'config:model-changed': { model: string | null };
@@ -53,6 +71,8 @@ export interface PowerpackEvents {
   'net:drive-save': NetDriveSaveEvent;
   'net:hook-error': NetHookErrorEvent;
   'net:stats': HookStatsSnapshot;
+  'quota:limit-hit': QuotaLimitHitEvent;
+  'aistudio:generation-attempt': GenerationAttemptEvent;
   'ui:open-settings': { pluginId?: string };
   [customEvent: `custom:${string}`]: unknown;
 }

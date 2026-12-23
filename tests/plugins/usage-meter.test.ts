@@ -1307,3 +1307,317 @@ describe('Usage Meter cross-route model attribution & reconciliation', () => {
     expect(state.turns.find((t) => t.id === 'other-chat-unknown')?.model).toBe('unknown');
   });
 });
+
+describe('Usage Meter live lockout regression suite (2026-12-23)', () => {
+  let manager: PluginManager | null = null;
+  let storage: StorageManager;
+  let bus: EventBus;
+  let ui: ShadowUiHost & {
+    mountedPanels: Map<string, HTMLElement>;
+    mountedDialogs: Map<string, HTMLDialogElement>;
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.textContent = '';
+    storage = new StorageManager(createMemoryBackend());
+    bus = new EventBus();
+    ui = createMockUi();
+  });
+
+  afterEach(async () => {
+    if (manager) {
+      await manager.setEnabled('usage-meter', false);
+      manager = null;
+    }
+    document.body.textContent = '';
+    vi.useRealTimers();
+  });
+
+  async function bootUsageMeter(): Promise<void> {
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({
+      bus,
+      bridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+    });
+    manager.register(usageMeterPlugin);
+    await manager.boot();
+  }
+
+  async function readMeterState(): Promise<UsageMeterState> {
+    return await storage.get<UsageMeterState>(
+      STORAGE_KEYS.dataKey('usage-meter', 'state'),
+      createEmptyMeterState()
+    );
+  }
+
+  function getHudText(): string {
+    return ui.mountedPanels.get('usage-meter:hud')?.textContent || '';
+  }
+
+  it('parses HTTP 200 wrapped gRPC RESOURCE_EXHAUSTED and daily request limit payloads with resetText', () => {
+    const wrappedGrpcJson = JSON.stringify({
+      error: {
+        code: 8,
+        status: 'RESOURCE_EXHAUSTED',
+        message:
+          'Failed to generate content, Quota exceeded: you have reached the daily limit of requests for this model (resets in 16 hours, 56 minutes). Please select a different model, or try again tomorrow.',
+      },
+    });
+    const parsedJson = extractUsageAndContentFromResponse(wrappedGrpcJson);
+    expect(parsedJson.dailyLimitHit).toBe(true);
+    expect(parsedJson.rateLimitHit).toBe(true);
+    expect(parsedJson.resetText).toBe('16h 56m');
+
+    const wrappedProto = `)]}'\n${JSON.stringify([
+      8,
+      'Quota exceeded: you have reached the daily limit of requests for this model (resets in 16 hours, 56 minutes).',
+    ])}`;
+    const parsedProto = extractUsageAndContentFromResponse(wrappedProto);
+    expect(parsedProto.dailyLimitHit).toBe(true);
+    expect(parsedProto.rateLimitHit).toBe(true);
+    expect(parsedProto.resetText).toBe('16h 56m');
+  });
+
+  it('hydrates HUD immediately for active chat with prior turns today, arms programmatically, detects all 4 lockout signals, reclassifies 0-out update_prompt, and emits quota:limit-hit', async () => {
+    const now = Date.now();
+    const todayParts = getPacificParts(now, 'pacific');
+    const seed = createEmptyMeterState();
+    seed.settings.plan = 'PRO';
+    seed.turns.push({
+      id: 'existing-turn-59',
+      ts: now - 60_000,
+      pstDay: todayParts.dayStr,
+      isWeekend: todayParts.isWeekend,
+      model: 'gemini-4-neon',
+      chatId: 'neon-chat-1',
+      chatTitle: 'Long Neon Chat',
+      inTok: 3_500_000,
+      outTok: 200_000,
+      thinkTok: 56_000,
+      status: 'ok',
+      source: 'usage_metadata',
+      note: '',
+    });
+    await storage.set(STORAGE_KEYS.dataKey('usage-meter', 'state'), seed);
+
+    const quotaEvents: Array<{
+      modelId: string;
+      kind: string;
+      resetText?: string;
+      source: string;
+    }> = [];
+    bus.on('quota:limit-hit', (ev) => quotaEvents.push(ev));
+
+    await bootUsageMeter();
+
+    // Navigate to existing chat WITHOUT mounting a DOM model selector yet
+    bus.emit('route:change', {
+      url: 'https://aistudio.google.com/prompts/neon-chat-1',
+      pathname: '/prompts/neon-chat-1',
+      search: '',
+      prevUrl: 'https://aistudio.google.com/',
+      prevPathname: '/',
+      source: 'pushState',
+    });
+    await flushMutationsAndTimers(200);
+
+    // HUD must immediately hydrate gemini-4-neon from same-chat history instead of "Waiting for turn..."
+    expect(getHudText()).toContain('gemini-4-neon');
+    expect(getHudText()).not.toContain('Waiting for turn');
+
+    // Programmatic submit (like handoff-workflow) arms activeGenerationAttempt
+    bus.emit('aistudio:generation-attempt', {
+      chatId: 'neon-chat-1',
+      modelId: 'gemini-4-neon',
+      source: 'programmatic',
+    });
+
+    // UpdatePrompt arrives FIRST with 63,420 input and 0 out / 0 think (must NOT disarm attempt!)
+    const tsSec = Math.floor(Date.now() / 1000);
+    const makeChunk = (role: string, text: string, toks: number) => {
+      const ch: unknown[] = new Array(33).fill(null);
+      ch[0] = text;
+      ch[8] = role;
+      ch[18] = toks;
+      ch[19] = false;
+      ch[32] = [tsSec];
+      return ch;
+    };
+    const updateRoot: unknown[] = new Array(14).fill(null);
+    updateRoot[0] = 'prompts/neon-chat-1';
+    updateRoot[3] = [null, null, 'models/gemini-4-neon'];
+    updateRoot[4] = ['Long Neon Chat'];
+    updateRoot[13] = [[makeChunk('user', 'handoff prompt', 63_420), makeChunk('model', '', 0)]];
+
+    bus.emit('net:rpc-complete', {
+      kind: 'update_prompt',
+      url: 'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/UpdatePrompt',
+      reqBodyText: '',
+      status: 200,
+      resText: JSON.stringify(updateRoot),
+      preDomTokens: null,
+      preModel: null,
+      chatId: 'neon-chat-1',
+      chatTitle: 'Long Neon Chat',
+      transport: 'xhr',
+    });
+    await flushMutationsAndTimers(50);
+
+    // Now AI Studio renders all 4 lockout signals simultaneously
+    const toast = document.createElement('div');
+    toast.className = 'mat-mdc-snack-bar-container';
+    toast.textContent =
+      'Failed to generate content, Quota exceeded: you have reached the daily limit of requests for this model (resets in 16 hours, 56 minutes). Please select a different model, or try again tomorrow.';
+    const modal = document.createElement('mat-dialog-container');
+    modal.textContent =
+      "You've reached your Google AI Pro limit. Upgrade to Google AI Ultra or use your own paid API key to continue.";
+    const turn = document.createElement('ms-chat-turn');
+    turn.setAttribute('data-turn-role', 'Model');
+    const inlineErr = document.createElement('div');
+    inlineErr.className = 'model-error';
+    inlineErr.textContent = "You've reached your rate limit. Please try again later.";
+    turn.appendChild(inlineErr);
+    const bottomBanner = document.createElement('ms-upgrade-banner');
+    bottomBanner.textContent =
+      "Upgrade to go further with Gemini — You've reached your Google AI Pro daily limit for this model (resets in 16 hours, 56 minutes).";
+    document.body.append(toast, modal, turn, bottomBanner);
+
+    await flushMutationsAndTimers(450);
+
+    const state = await readMeterState();
+    // Lockout was detected and saved for gemini-4-neon!
+    expect(state.lockouts).toHaveLength(1);
+    expect(state.lockouts[0]).toMatchObject({
+      model: 'gemini-4-neon',
+      rawTok: 3_756_000, // NOT inflated by the failed 63,420 turn!
+      turns: 1,
+      attemptedInTok: 63_420,
+    });
+
+    // The 0-out/0-think update_prompt turn was reclassified as rate_limited (not ok)
+    const failedTurn = state.turns.find((t) => t.source === 'update_prompt');
+    expect(failedTurn).toBeDefined();
+    expect(failedTurn?.status).toBe('rate_limited');
+    expect(failedTurn?.note).toBe('quota');
+
+    // EventBus emitted typed quota:limit-hit with resetText
+    expect(quotaEvents.length).toBeGreaterThanOrEqual(1);
+    expect(quotaEvents[0]).toMatchObject({
+      modelId: 'gemini-4-neon',
+      kind: 'daily',
+      resetText: '16h 56m',
+      source: 'dom',
+    });
+
+    // Now simulate switching to Gemini Helium while toast & modal vanish,
+    // and inlineErr + bottomBanner stay mounted (stale DOM) — AND countdown ticks!
+    toast.remove();
+    modal.remove();
+    mountModelSelector('Gemini Helium');
+    await flushMutationsAndTimers(450);
+
+    // Tick stale banner countdown text and run a prompt on Gemini Helium
+    bottomBanner.textContent =
+      "Upgrade to go further with Gemini — You've reached your Google AI Pro daily limit for this model (resets in 16 hours, 55 minutes).";
+    bus.emit('aistudio:generation-attempt', {
+      chatId: 'neon-chat-1',
+      modelId: 'gemini-helium',
+      source: 'programmatic',
+    });
+    await flushMutationsAndTimers(450);
+
+    const stateAfterSwitch = await readMeterState();
+    expect(stateAfterSwitch.lockouts).toHaveLength(1);
+    expect(stateAfterSwitch.lockouts.some((l) => l.model === 'gemini-helium')).toBe(false);
+  });
+
+  it('detects a fresh lockout when Angular reuses the exact same snackbar container DOM node across turns', async () => {
+    const modelSel = mountModelSelector('gemini-4-neon');
+    const runBtn = mountRunButton();
+
+    // Persistent Angular snackbar container mounted in DOM
+    const snackbar = document.createElement('div');
+    snackbar.className = 'mat-mdc-snack-bar-container';
+    snackbar.textContent = '';
+    document.body.appendChild(snackbar);
+
+    await bootUsageMeter();
+
+    // Turn 1 on gemini-4-neon hits quota -> populates snackbar
+    runBtn.click();
+    snackbar.textContent =
+      'Quota exceeded: you have reached the daily limit of requests for this model (resets in 16 hours, 56 minutes).';
+    await flushMutationsAndTimers(450);
+
+    let state = await readMeterState();
+    expect(state.lockouts).toHaveLength(1);
+    expect(state.lockouts[0].model).toBe('gemini-4-neon');
+
+    // Snackbar dismisses (Angular empties text while keeping the SAME DOM node!)
+    snackbar.textContent = '';
+    modelSel.textContent = 'Gemini Helium';
+    await flushMutationsAndTimers(450);
+
+    // Turn 2 on gemini-helium ALSO hits quota -> Angular reuses the SAME snackbar element!
+    runBtn.click();
+    snackbar.textContent =
+      'Quota exceeded: you have reached the daily limit of requests for this model (resets in 16 hours, 55 minutes).';
+    await flushMutationsAndTimers(450);
+
+    state = await readMeterState();
+    expect(state.lockouts).toHaveLength(2);
+    expect(state.lockouts[1].model).toBe('gemini-helium');
+  });
+
+  it('emits quota:limit-hit on network HTTP 429 / RESOURCE_EXHAUSTED with status 200 wrapped error payload', async () => {
+    mountModelSelector('gemini-4-neon');
+    const quotaEvents: Array<{ modelId: string; kind: string; resetText?: string; source: string }> =
+      [];
+    bus.on('quota:limit-hit', (ev) => quotaEvents.push(ev));
+
+    await bootUsageMeter();
+
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: 'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent',
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'hi']]]),
+      status: 200,
+      resText: JSON.stringify({
+        error: {
+          code: 8,
+          status: 'RESOURCE_EXHAUSTED',
+          message:
+            'Quota exceeded: you have reached the daily limit of requests for this model (resets in 16 hours, 56 minutes).',
+        },
+      }),
+      preDomTokens: 63_420,
+      preModel: 'gemini-4-neon',
+      chatId: 'rpc-chat-1',
+      chatTitle: 'RPC Chat',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(200);
+
+    const state = await readMeterState();
+    expect(state.lockouts).toHaveLength(1);
+    expect(state.lockouts[0]).toMatchObject({
+      model: 'gemini-4-neon',
+      triggerSource: 'rpc_daily_limit',
+    });
+    expect(quotaEvents).toHaveLength(1);
+    expect(quotaEvents[0]).toMatchObject({
+      modelId: 'gemini-4-neon',
+      kind: 'daily',
+      resetText: '16h 56m',
+      source: 'network',
+    });
+  });
+});
