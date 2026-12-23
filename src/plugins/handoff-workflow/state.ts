@@ -5,9 +5,13 @@ import {
   type TemplateOverrides,
 } from './templates';
 
+export const DEFAULT_RENAME_PREFIX = '[TRANSFERRED] ';
+
 export interface HandoffWorkflowSettings extends Record<string, unknown> {
   defaultTemplate: HandoffTemplateId;
   autoSend: boolean;
+  renameCurrentChat: boolean;
+  renamePrefix: string;
   customTemplate: string;
   templateOverrides: TemplateOverrides;
   timeoutSeconds: number;
@@ -16,10 +20,30 @@ export interface HandoffWorkflowSettings extends Record<string, unknown> {
 export const DEFAULT_HANDOFF_SETTINGS: HandoffWorkflowSettings = {
   defaultTemplate: 'universal',
   autoSend: false,
+  renameCurrentChat: false,
+  renamePrefix: DEFAULT_RENAME_PREFIX,
   customTemplate: '',
   templateOverrides: {},
   timeoutSeconds: 180,
 };
+
+export function resolveEffectiveRenamePrefix(raw: unknown): {
+  prefix: string;
+  usedFallback: boolean;
+} {
+  if (typeof raw !== 'string') {
+    return { prefix: DEFAULT_RENAME_PREFIX, usedFallback: true };
+  }
+  if (raw.trim().length === 0) {
+    return { prefix: DEFAULT_RENAME_PREFIX, usedFallback: true };
+  }
+  const hasTrailingSpace = /\s$/.test(raw);
+  const trimmed = raw.trim();
+  return {
+    prefix: hasTrailingSpace ? `${trimmed} ` : trimmed,
+    usedFallback: false,
+  };
+}
 
 export interface PendingHandoff {
   text: string;
@@ -45,6 +69,8 @@ export const MIN_HANDOFF_LENGTH = 80;
 export const DRAFT_GUARD_SETTLE_MS = 1050;
 /** Max time to wait for AI Studio's Drive autosave (UpdatePrompt) before navigating anyway. */
 export const SAVE_WAIT_TIMEOUT_MS = 5000;
+/** Max time to wait for the rename's own UpdatePrompt save before navigating anyway. */
+export const RENAME_SAVE_WAIT_TIMEOUT_MS = 2500;
 /** Brief settle window after UpdatePrompt completes so Drive state flushes cleanly. */
 export const SAVE_SETTLE_MS = 300;
 

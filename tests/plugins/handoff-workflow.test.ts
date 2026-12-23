@@ -13,10 +13,12 @@ import type { MainBridgeClient, PowerpackPlugin, ShadowUiHost } from '../../src/
 import { plugin as handoffPlugin } from '../../src/plugins/handoff-workflow';
 import {
   DEFAULT_HANDOFF_SETTINGS,
+  DEFAULT_RENAME_PREFIX,
   MAX_HANDOFF_HISTORY,
   MIN_HANDOFF_LENGTH,
   PENDING_HANDOFF_KEY,
   PENDING_HANDOFF_TTL_MS,
+  RENAME_SAVE_WAIT_TIMEOUT_MS,
   SAVE_SETTLE_MS,
   SAVE_WAIT_TIMEOUT_MS,
   appendHandoffHistory,
@@ -24,6 +26,7 @@ import {
   isPendingHandoffValid,
   loadHandoffHistory,
   resetTemplateOverride,
+  resolveEffectiveRenamePrefix,
   saveTemplateOverride,
   validateHandoffBrief,
   type HandoffWorkflowSettings,
@@ -1656,6 +1659,450 @@ describe('handoff-workflow quota limit-hit recovery, fallback picker, and live a
       const pending = await scoped.getData<PendingHandoff | null>(PENDING_HANDOFF_KEY, null);
       expect(pending).not.toBeNull();
       expect(pending?.autoSend).toBe(true);
+    } finally {
+      await h.manager.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('handoff-workflow optional rename current chat on handoff', () => {
+  function createRenameHarness(opts: {
+    renameCurrentChat?: boolean;
+    renamePrefix?: string;
+    briefText?: string;
+    renameResult?:
+      | { status: 'renamed'; previousTitle: string; newTitle: string }
+      | { status: 'skipped'; reason: 'no-title-button' | 'already-prefixed' | 'empty-title' }
+      | { status: 'failed'; reason: 'save-disabled' | 'dialog-timeout' };
+    emitLimitHit?: boolean;
+    backend?: StorageBackend;
+  }) {
+    const backend = opts.backend ?? createMemoryBackend();
+    const storage = new StorageManager(backend);
+    const bus = new EventBus();
+    const mountedPanels = new Map<string, HTMLElement>();
+    const mountedDialogs = new Map<string, HTMLDialogElement>();
+    const registeredQuickActions: Array<{
+      id: string;
+      label: string;
+      onClick: () => void | Promise<void>;
+    }> = [];
+    const brief = opts.briefText ?? 'R'.repeat(MIN_HANDOFF_LENGTH + 40);
+    const toastSpy = vi.fn();
+    const navigateSpy = vi.fn(async () => true);
+    const renameSpy = vi.fn(async (prefix: string) => {
+      return (
+        opts.renameResult ?? {
+          status: 'renamed' as const,
+          previousTitle: 'Example Project Chat',
+          newTitle: `${prefix}Example Project Chat`,
+        }
+      );
+    });
+
+    const ui: ShadowUiHost = {
+      toast: toastSpy,
+      mountFloatingPanel: vi.fn((id, el) => {
+        mountedPanels.set(id, el);
+      }),
+      unmountFloatingPanel: vi.fn((id) => {
+        mountedPanels.delete(id);
+      }),
+      registerToolbarButton: vi.fn(),
+      unregisterToolbarButton: vi.fn(),
+      registerQuickAction: vi.fn((def) => {
+        registeredQuickActions.push(def);
+      }),
+      unregisterQuickAction: vi.fn(),
+      mountDialog: vi.fn((id, el) => {
+        Object.assign(el, {
+          showModal: () => el.setAttribute('open', ''),
+          close: () => el.removeAttribute('open'),
+        });
+        mountedDialogs.set(id, el);
+      }),
+      unmountDialog: vi.fn((id) => {
+        mountedDialogs.delete(id);
+      }),
+      addStyleSheet: vi.fn(),
+      removeStyleSheet: vi.fn(),
+      openSettingsDrawer: vi.fn(),
+      closeSettingsDrawer: vi.fn(),
+      resetLauncherPosition: vi.fn(async () => {}),
+      isOwnNode: () => false,
+    };
+
+    const manager = new PluginManager({
+      bus,
+      bridge: { setFlag: vi.fn(), setFlags: vi.fn(), requestStats: vi.fn() },
+      storage,
+      ui,
+      adapter: {
+        selectors: {
+          getCurrentChatTitle: () => 'Example Project Chat',
+          getCurrentChatId: () => 'chat-example-1',
+          isNewChatPath: () => false,
+          readModelForMeter: () => 'gemini-4-neon',
+          extractMarkdownFromRpcPayload: () => brief,
+          hasCodeBlockCopyButton: () => true,
+          findLockoutAlertSignals: () => [],
+          inspectTurnError: () => null,
+        } as never,
+        actions: {
+          setPromptText: vi.fn(async () => true),
+          submitPrompt: vi.fn(async () => true),
+          waitForStreamComplete: vi.fn(async ({ signal }: { signal?: AbortSignal } = {}) => {
+            if (opts.emitLimitHit) {
+              return await new Promise<{ completed: boolean; turnEl: Element | null; text: string }>(
+                (resolve) => {
+                  signal?.addEventListener(
+                    'abort',
+                    () => resolve({ completed: false, turnEl: null, text: '' }),
+                    { once: true }
+                  );
+                  setTimeout(() => {
+                    bus.emit('quota:limit-hit', {
+                      modelId: 'gemini-4-neon',
+                      kind: 'daily',
+                      message: 'Daily limit reached.',
+                      source: 'dom',
+                      chatId: 'chat-example-1',
+                      ts: Date.now(),
+                    });
+                  }, 15);
+                }
+              );
+            }
+            bus.emit('net:rpc-complete', {
+              kind: 'generate',
+              url: 'https://clients6.google.com/v1/GenerateContent',
+              reqBodyText: '',
+              status: 200,
+              resText: 'mock',
+              preDomTokens: null,
+              preModel: 'gemini-4-neon',
+              chatId: 'chat-example-1',
+              chatTitle: 'Example Project Chat',
+              transport: 'fetch',
+            });
+            return { completed: true, turnEl: null, text: brief };
+          }),
+          getLastResponseMarkdown: vi.fn(() => brief),
+          getModelTurns: vi.fn(() => []),
+          navigateToNewChat: navigateSpy,
+          renameCurrentChat: renameSpy,
+          listAvailableModels: vi.fn(async () => [{ id: 'gemini-helium', label: 'Gemini Helium' }]),
+        } as never,
+      },
+    });
+
+    manager.register(handoffPlugin);
+
+    const openModal = async () => {
+      await registeredQuickActions.find((a) => a.label === 'Continue in New Chat')!.onClick();
+      await vi.advanceTimersByTimeAsync(0);
+      return Array.from(mountedDialogs.values())[0];
+    };
+
+    const seedSettings = async () => {
+      const scoped = storage.createScoped<HandoffWorkflowSettings>(
+        'handoff-workflow',
+        DEFAULT_HANDOFF_SETTINGS
+      );
+      const partial: Partial<HandoffWorkflowSettings> = {};
+      if (opts.renameCurrentChat !== undefined) partial.renameCurrentChat = opts.renameCurrentChat;
+      if (opts.renamePrefix !== undefined) partial.renamePrefix = opts.renamePrefix;
+      if (Object.keys(partial).length > 0) {
+        await scoped.setSettings(partial);
+      }
+      return scoped;
+    };
+
+    const emitUpdatePrompt = () => {
+      bus.emit('net:rpc-complete', {
+        kind: 'update_prompt',
+        url: 'https://clients6.google.com/v1/UpdatePrompt',
+        reqBodyText: '',
+        status: 200,
+        resText: '{}',
+        preDomTokens: null,
+        preModel: null,
+        chatId: 'chat-example-1',
+        chatTitle: 'Example Project Chat',
+        transport: 'fetch',
+      });
+    };
+
+    return {
+      backend,
+      storage,
+      bus,
+      manager,
+      mountedPanels,
+      toastSpy,
+      navigateSpy,
+      renameSpy,
+      openModal,
+      seedSettings,
+      emitUpdatePrompt,
+    };
+  }
+
+  it('defaults renameCurrentChat to false and renamePrefix to "[TRANSFERRED] "', () => {
+    expect(DEFAULT_HANDOFF_SETTINGS.renameCurrentChat).toBe(false);
+    expect(DEFAULT_HANDOFF_SETTINGS.renamePrefix).toBe('[TRANSFERRED] ');
+    expect(DEFAULT_RENAME_PREFIX).toBe('[TRANSFERRED] ');
+    expect(resolveEffectiveRenamePrefix('')).toEqual({
+      prefix: '[TRANSFERRED] ',
+      usedFallback: true,
+    });
+    expect(resolveEffectiveRenamePrefix('[MOVED]   ')).toEqual({
+      prefix: '[MOVED] ',
+      usedFallback: false,
+    });
+  });
+
+  it('does NOT call renameCurrentChat when disabled (default OFF)', async () => {
+    vi.useFakeTimers();
+    const h = createRenameHarness({});
+    await h.manager.boot();
+
+    try {
+      const dialog = await h.openModal();
+      const submitBtn = Array.from(dialog.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Continue in New Chat'
+      )!;
+      submitBtn.click();
+      await vi.advanceTimersByTimeAsync(10);
+
+      h.emitUpdatePrompt();
+      await vi.advanceTimersByTimeAsync(SAVE_SETTLE_MS + 50);
+
+      expect(h.renameSpy).not.toHaveBeenCalled();
+      expect(h.navigateSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await h.manager.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+
+  it('calls renameCurrentChat after handoff save wait when enabled and waits for rename UpdatePrompt', async () => {
+    vi.useFakeTimers();
+    const h = createRenameHarness({
+      renameCurrentChat: true,
+      renamePrefix: '[MOVED] ',
+    });
+    await h.manager.boot();
+
+    try {
+      await h.seedSettings();
+      const dialog = await h.openModal();
+      const submitBtn = Array.from(dialog.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Continue in New Chat'
+      )!;
+      submitBtn.click();
+      await vi.advanceTimersByTimeAsync(10);
+
+      // Step 4: handoff turn save completes
+      h.emitUpdatePrompt();
+      await vi.advanceTimersByTimeAsync(SAVE_SETTLE_MS + 20);
+
+      expect(h.renameSpy).toHaveBeenCalledWith('[MOVED] ', expect.any(AbortSignal));
+      expect(h.navigateSpy).not.toHaveBeenCalled();
+
+      const panel = h.mountedPanels.get('handoff-workflow:progress');
+      expect(panel?.textContent).toContain('Renaming current chat…');
+
+      // Rename's own UpdatePrompt settles -> navigates
+      h.emitUpdatePrompt();
+      await vi.advanceTimersByTimeAsync(SAVE_SETTLE_MS - 50);
+      expect(h.navigateSpy).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(100);
+      expect(h.navigateSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await h.manager.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does NOT rename on failed extraction or limit-hit run', async () => {
+    vi.useFakeTimers();
+
+    // Case 1: failed extraction
+    const h1 = createRenameHarness({
+      renameCurrentChat: true,
+      briefText: '4:19 PM-42.2s',
+    });
+    await h1.manager.boot();
+    try {
+      await h1.seedSettings();
+      const dialog = await h1.openModal();
+      const submitBtn = Array.from(dialog.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Continue in New Chat'
+      )!;
+      submitBtn.click();
+      await vi.advanceTimersByTimeAsync(900);
+      expect(h1.renameSpy).not.toHaveBeenCalled();
+      expect(h1.navigateSpy).not.toHaveBeenCalled();
+    } finally {
+      await h1.manager.disposeAll();
+    }
+
+    // Case 2: quota limit hit
+    const h2 = createRenameHarness({
+      renameCurrentChat: true,
+      emitLimitHit: true,
+    });
+    await h2.manager.boot();
+    try {
+      await h2.seedSettings();
+      const dialog = await h2.openModal();
+      const submitBtn = Array.from(dialog.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Continue in New Chat'
+      )!;
+      submitBtn.click();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(h2.renameSpy).not.toHaveBeenCalled();
+      expect(h2.navigateSpy).not.toHaveBeenCalled();
+    } finally {
+      await h2.manager.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+
+  it('continues handoff gracefully when rename fails or skips', async () => {
+    vi.useFakeTimers();
+    const h = createRenameHarness({
+      renameCurrentChat: true,
+      renameResult: { status: 'failed', reason: 'save-disabled' },
+    });
+    await h.manager.boot();
+
+    try {
+      const scoped = await h.seedSettings();
+      const dialog = await h.openModal();
+      const submitBtn = Array.from(dialog.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Continue in New Chat'
+      )!;
+      submitBtn.click();
+      await vi.advanceTimersByTimeAsync(10);
+
+      h.emitUpdatePrompt();
+      await vi.advanceTimersByTimeAsync(SAVE_SETTLE_MS + 50);
+
+      expect(h.renameSpy).toHaveBeenCalledTimes(1);
+      expect(h.navigateSpy).toHaveBeenCalledTimes(1);
+      expect(h.toastSpy).toHaveBeenCalledWith(
+        'Could not rename current chat — continuing handoff',
+        expect.objectContaining({ level: 'warn' })
+      );
+      expect(await scoped.getData(PENDING_HANDOFF_KEY, null)).not.toBeNull();
+    } finally {
+      await h.manager.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+
+  it('persists modal toggle and custom prefix across reloads and falls back when cleared blank', async () => {
+    vi.useFakeTimers();
+    const backend = createMemoryBackend();
+
+    const s1 = createRenameHarness({ backend });
+    await s1.manager.boot();
+    try {
+      const dialog = await s1.openModal();
+      const toggle = dialog.querySelector('#aispp-handoff-rename-current') as HTMLInputElement;
+      const detail = dialog.querySelector('.aispp-handoff-rename-detail') as HTMLDivElement;
+      const prefixInput = dialog.querySelector('#aispp-handoff-rename-prefix') as HTMLInputElement;
+      const preview = dialog.querySelector('.aispp-handoff-rename-preview') as HTMLDivElement;
+
+      expect(toggle.checked).toBe(false);
+      expect(detail.hidden).toBe(true);
+      expect(prefixInput.value).toBe('[TRANSFERRED] ');
+      expect(preview.textContent).toBe('Preview: [TRANSFERRED] Current Chat');
+
+      // Toggle ON shows inline prefix input
+      toggle.checked = true;
+      toggle.dispatchEvent(new Event('change'));
+      expect(detail.hidden).toBe(false);
+
+      // Edit prefix updates preview and persists on change
+      prefixInput.value = '[MOVED] ';
+      prefixInput.dispatchEvent(new Event('input'));
+      expect(preview.textContent).toBe('Preview: [MOVED] Current Chat');
+      prefixInput.dispatchEvent(new Event('change'));
+      await vi.advanceTimersByTimeAsync(20);
+
+      const scoped = s1.storage.createScoped<HandoffWorkflowSettings>(
+        'handoff-workflow',
+        DEFAULT_HANDOFF_SETTINGS
+      );
+      expect(await scoped.getSettings()).toMatchObject({
+        renameCurrentChat: true,
+        renamePrefix: '[MOVED] ',
+      });
+
+      // Clearing blank warns while typing, falls back cleanly on blur
+      prefixInput.value = '   ';
+      prefixInput.dispatchEvent(new Event('input'));
+      expect(preview.textContent).toContain('Blank prefix');
+      prefixInput.dispatchEvent(new Event('blur'));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(prefixInput.value).toBe('[TRANSFERRED] ');
+      expect((await scoped.getSettings()).renamePrefix).toBe('[TRANSFERRED] ');
+
+      // Set custom prefix again to verify reload persistence
+      prefixInput.value = '[DONE] ';
+      prefixInput.dispatchEvent(new Event('change'));
+      await vi.advanceTimersByTimeAsync(20);
+    } finally {
+      await s1.manager.disposeAll();
+    }
+
+    const s2 = createRenameHarness({ backend });
+    await s2.manager.boot();
+    try {
+      const dialog = await s2.openModal();
+      const toggle = dialog.querySelector('#aispp-handoff-rename-current') as HTMLInputElement;
+      const detail = dialog.querySelector('.aispp-handoff-rename-detail') as HTMLDivElement;
+      const prefixInput = dialog.querySelector('#aispp-handoff-rename-prefix') as HTMLInputElement;
+      const preview = dialog.querySelector('.aispp-handoff-rename-preview') as HTMLDivElement;
+
+      expect(toggle.checked).toBe(true);
+      expect(detail.hidden).toBe(false);
+      expect(prefixInput.value).toBe('[DONE] ');
+      expect(preview.textContent).toBe('Preview: [DONE] Current Chat');
+    } finally {
+      await s2.manager.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+
+  it('respects Navigate Now skip during Step 4 and still navigates without waiting for rename', async () => {
+    vi.useFakeTimers();
+    const h = createRenameHarness({ renameCurrentChat: true });
+    await h.manager.boot();
+
+    try {
+      await h.seedSettings();
+      const dialog = await h.openModal();
+      const submitBtn = Array.from(dialog.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Continue in New Chat'
+      )!;
+      submitBtn.click();
+      await vi.advanceTimersByTimeAsync(10);
+
+      const panel = h.mountedPanels.get('handoff-workflow:progress')!;
+      const navNowBtn = Array.from(panel.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Navigate Now'
+      ) as HTMLButtonElement;
+      navNowBtn.click();
+      await vi.advanceTimersByTimeAsync(RENAME_SAVE_WAIT_TIMEOUT_MS + 50);
+
+      expect(h.renameSpy).not.toHaveBeenCalled();
+      expect(h.navigateSpy).toHaveBeenCalledTimes(1);
     } finally {
       await h.manager.disposeAll();
       vi.useRealTimers();

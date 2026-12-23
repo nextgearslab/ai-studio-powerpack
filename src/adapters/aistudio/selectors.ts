@@ -1379,6 +1379,204 @@ export function findQuotaModalDismissButton(): HTMLButtonElement | null {
   return null;
 }
 
+const HEADER_CONTAINER_SELECTOR = [
+  'ms-prompt-header',
+  'ms-header',
+  'header',
+  '.prompt-header',
+  '[class*="prompt-header"]',
+  '[class*="title-container"]',
+].join(', ');
+
+const EDIT_BUTTON_EXCLUDED_ANCESTOR_SELECTOR = [
+  'mat-dialog-container',
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+  '.cdk-overlay-container',
+  'ms-chat-turn',
+  'ms-run-settings',
+  'ms-prompt-box',
+  'ms-system-instructions',
+  'nav',
+  'aside',
+  'ms-navbar',
+].join(', ');
+
+function isEditTitleButtonCandidate(btn: HTMLButtonElement): boolean {
+  if (isOwnUiNode(btn) || isHiddenAlertNode(btn)) return false;
+  if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+  if (btn.closest(EDIT_BUTTON_EXCLUDED_ANCESTOR_SELECTOR)) return false;
+
+  const meta = [
+    btn.getAttribute('aria-label'),
+    btn.getAttribute('title'),
+    btn.getAttribute('mattooltip'),
+    btn.getAttribute('data-tooltip'),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+
+  if (/\b(system instruction|code|message|turn|image|prompt box)\b/.test(meta)) {
+    return false;
+  }
+
+  if (/\b(edit|rename)\b/.test(meta)) {
+    return true;
+  }
+
+  const iconTxt = (btn.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  return (
+    iconTxt === 'edit' ||
+    iconTxt === 'mode_edit' ||
+    iconTxt === 'edit_outline' ||
+    iconTxt === 'drive_file_rename_outline'
+  );
+}
+
+export function findChatTitleEditButton(): HTMLButtonElement | null {
+  // 1. Check buttons inside explicit prompt header containers first
+  const headers = Array.from(document.querySelectorAll<HTMLElement>(HEADER_CONTAINER_SELECTOR));
+  for (const header of headers) {
+    if (isOwnUiNode(header) || header.closest(EDIT_BUTTON_EXCLUDED_ANCESTOR_SELECTOR)) continue;
+    const buttons = Array.from(header.querySelectorAll<HTMLButtonElement>('button'));
+    const match = buttons.find(isEditTitleButtonCandidate);
+    if (match) return match;
+  }
+
+  // 2. Check buttons adjacent to the prompt title heading/element
+  const titleNodes = Array.from(
+    document.querySelectorAll<HTMLElement>(
+      '[data-test-id="prompt-title"], [class*="prompt-title"], h1'
+    )
+  );
+  for (const titleEl of titleNodes) {
+    if (isOwnUiNode(titleEl) || titleEl.closest(EDIT_BUTTON_EXCLUDED_ANCESTOR_SELECTOR)) continue;
+    let cur: HTMLElement | null = titleEl.parentElement;
+    for (let depth = 0; depth < 3 && cur && cur !== document.body; depth++) {
+      if (cur.closest(EDIT_BUTTON_EXCLUDED_ANCESTOR_SELECTOR)) break;
+      const buttons = Array.from(cur.querySelectorAll<HTMLButtonElement>('button'));
+      const match = buttons.find(isEditTitleButtonCandidate);
+      if (match) return match;
+      cur = cur.parentElement;
+    }
+  }
+
+  return null;
+}
+
+export function findSavePromptDialog(): HTMLElement | null {
+  const dialogs = Array.from(document.querySelectorAll<HTMLElement>(MODAL_ALERT_SELECTOR)).filter(
+    (d) => !isOwnUiNode(d) && !isHiddenAlertNode(d)
+  );
+
+  // Prefer innermost matching dialog container
+  const matches = dialogs.filter((dlg) => {
+    const heading = dlg.querySelector('h1, h2, h3, [mat-dialog-title], .mat-mdc-dialog-title');
+    const headingTxt = (heading?.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (headingTxt === 'save prompt' || headingTxt.includes('save prompt')) {
+      return true;
+    }
+    const labels = Array.from(dlg.querySelectorAll('label'));
+    if (labels.some((l) => /prompt\s+name/i.test(l.textContent || ''))) {
+      return true;
+    }
+    const fullTxt = (dlg.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    return fullTxt.includes('save prompt') && fullTxt.includes('prompt name');
+  });
+
+  if (matches.length === 0) return null;
+  const innermost = matches.filter(
+    (dlg) => !matches.some((other) => other !== dlg && dlg.contains(other))
+  );
+  return innermost[0] ?? matches[0];
+}
+
+export function findSavePromptNameInput(dialog: HTMLElement): HTMLInputElement | null {
+  if (!dialog || isOwnUiNode(dialog)) return null;
+
+  // 1. Explicit label -> input association
+  const labels = Array.from(dialog.querySelectorAll<HTMLLabelElement>('label'));
+  for (const label of labels) {
+    const txt = (label.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!txt.includes('prompt name')) continue;
+    const forId = label.getAttribute('for');
+    if (forId) {
+      const byId = document.getElementById(forId);
+      const target =
+        byId && byId.tagName === 'INPUT' && dialog.contains(byId)
+          ? (byId as HTMLInputElement)
+          : Array.from(dialog.querySelectorAll<HTMLInputElement>('input')).find(
+              (el) => el.id === forId
+            ) ?? null;
+      if (target) {
+        return target;
+      }
+    }
+    const container = label.closest('mat-form-field, .mat-mdc-form-field, .form-field') ?? label.parentElement;
+    const nested = container?.querySelector<HTMLInputElement>('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
+    if (nested) return nested;
+  }
+
+  // 2. Direct attribute match
+  const attrMatch = dialog.querySelector<HTMLInputElement>(
+    'input[aria-label*="prompt name" i], input[placeholder*="prompt name" i], input[name*="name" i], input[name*="title" i]'
+  );
+  if (attrMatch && !isOwnUiNode(attrMatch)) return attrMatch;
+
+  // 3. First text-like input inside the dialog
+  const inputs = Array.from(dialog.querySelectorAll<HTMLInputElement>('input')).filter((el) => {
+    if (isOwnUiNode(el)) return false;
+    const t = (el.type || 'text').toLowerCase();
+    return t === 'text' || t === '';
+  });
+  return inputs[0] ?? null;
+}
+
+export function findSavePromptActionButton(
+  dialog: HTMLElement,
+  action: 'save' | 'cancel'
+): HTMLButtonElement | null {
+  if (!dialog || isOwnUiNode(dialog)) return null;
+  const buttons = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button')).filter(
+    (b) => !isOwnUiNode(b) && !isHiddenAlertNode(b)
+  );
+  const target = action.toLowerCase();
+  return (
+    buttons.find((b) => {
+      const txt = (b.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      return txt === target;
+    }) ??
+    buttons.find((b) => {
+      const aria = (b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      return aria === target;
+    }) ??
+    null
+  );
+}
+
+export function formatPrefixedChatTitle(
+  title: string,
+  prefix: string
+): { nextTitle: string; alreadyPrefixed: boolean } {
+  const trimmedTitle = (title ?? '').trim();
+  const trimmedPrefix = (prefix ?? '').trim();
+  if (!trimmedPrefix) {
+    return { nextTitle: trimmedTitle, alreadyPrefixed: false };
+  }
+  if (trimmedTitle.toLowerCase().startsWith(trimmedPrefix.toLowerCase())) {
+    return { nextTitle: trimmedTitle, alreadyPrefixed: true };
+  }
+  const hasTrailingSpace = /\s$/.test(prefix);
+  const normalizedPrefix = hasTrailingSpace ? `${trimmedPrefix} ` : trimmedPrefix;
+  return {
+    nextTitle: `${normalizedPrefix}${trimmedTitle}`,
+    alreadyPrefixed: false,
+  };
+}
+
 export const aistudioSelectors: AiStudioSelectors = {
   TOOL_LABELS,
   isNewChatPath,
@@ -1430,4 +1628,9 @@ export const aistudioSelectors: AiStudioSelectors = {
   inspectTurnError,
   findRerunButtonForTurn,
   findQuotaModalDismissButton,
+  findChatTitleEditButton,
+  findSavePromptDialog,
+  findSavePromptNameInput,
+  findSavePromptActionButton,
+  formatPrefixedChatTitle,
 };

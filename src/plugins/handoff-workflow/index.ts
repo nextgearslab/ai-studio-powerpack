@@ -1,4 +1,7 @@
-import { normalizeModelId } from '../../adapters/aistudio/selectors';
+import {
+  formatPrefixedChatTitle,
+  normalizeModelId,
+} from '../../adapters/aistudio/selectors';
 import type {
   PluginContext,
   PowerpackPlugin,
@@ -8,8 +11,10 @@ import type {
 import { clearChildren, h } from '../../core/ui/dom';
 import {
   DEFAULT_HANDOFF_SETTINGS,
+  DEFAULT_RENAME_PREFIX,
   DRAFT_GUARD_SETTLE_MS,
   PENDING_HANDOFF_KEY,
+  RENAME_SAVE_WAIT_TIMEOUT_MS,
   SAVE_SETTLE_MS,
   SAVE_WAIT_TIMEOUT_MS,
   appendHandoffHistory,
@@ -17,6 +22,7 @@ import {
   isPendingHandoffValid,
   loadHandoffHistory,
   resetTemplateOverride,
+  resolveEffectiveRenamePrefix,
   saveTemplateOverride,
   validateHandoffBrief,
   type HandoffHistoryEntry,
@@ -168,11 +174,17 @@ class HandoffWorkflowController {
   private noteEl: HTMLTextAreaElement | null = null;
   private autoSendEl: HTMLInputElement | null = null;
   private autoSendHintEl: HTMLDivElement | null = null;
+  private renameToggleEl: HTMLInputElement | null = null;
+  private renameHintEl: HTMLDivElement | null = null;
+  private renameDetailEl: HTMLDivElement | null = null;
+  private renamePrefixInputEl: HTMLInputElement | null = null;
+  private renamePreviewEl: HTMLDivElement | null = null;
   private segButtons = new Map<HandoffTemplateId, HTMLButtonElement>();
   private selectedTemplate: HandoffTemplateId = 'universal';
 
   private activeAbort: AbortController | null = null;
   private stepAbort: AbortController | null = null;
+  private renameAbort: AbortController | null = null;
   private activeRun: ActiveHandoffRun | null = null;
   private preExistingAlertSigs = new WeakMap<Element, string>();
   private consumeAbort: AbortController | null = null;
@@ -202,6 +214,8 @@ class HandoffWorkflowController {
   private saveWaitActive = false;
   private sawSaveAfterGenerate = false;
   private waitingForSave = false;
+  private renameSaveWaitActive = false;
+  private sawSaveAfterRename = false;
   private saveWaitResolve: ((reason: 'saved' | 'skip' | 'timeout' | 'aborted') => void) | null =
     null;
   private isConsumingPending = false;
@@ -225,6 +239,8 @@ class HandoffWorkflowController {
     this.saveWaitActive = false;
     this.sawSaveAfterGenerate = false;
     this.waitingForSave = false;
+    this.renameSaveWaitActive = false;
+    this.sawSaveAfterRename = false;
     this.saveWaitResolve = null;
     this.isConsumingPending = false;
     this.consumeAbort = ctx.timers.createAbortController();
@@ -255,9 +271,16 @@ class HandoffWorkflowController {
         return;
       }
 
-      if (ev.kind === 'update_prompt' && this.saveWaitActive && ev.status >= 200 && ev.status < 400) {
-        this.sawSaveAfterGenerate = true;
-        this.saveWaitResolve?.('saved');
+      if (ev.kind === 'update_prompt' && ev.status >= 200 && ev.status < 400) {
+        if (this.renameSaveWaitActive) {
+          this.sawSaveAfterRename = true;
+          this.saveWaitResolve?.('saved');
+          return;
+        }
+        if (this.saveWaitActive) {
+          this.sawSaveAfterGenerate = true;
+          this.saveWaitResolve?.('saved');
+        }
       }
     });
 
@@ -309,6 +332,7 @@ class HandoffWorkflowController {
       this.autoSendEl.setAttribute('aria-checked', String(autoSend));
     }
     this.syncAutoSendHint(Boolean(next.autoSend));
+    this.syncRenameControls(Boolean(next.renameCurrentChat), next.renamePrefix);
     if (this.activeRun) {
       this.activeRun.autoSend = Boolean(next.autoSend);
     }
@@ -352,6 +376,11 @@ class HandoffWorkflowController {
     this.noteEl = null;
     this.autoSendEl = null;
     this.autoSendHintEl = null;
+    this.renameToggleEl = null;
+    this.renameHintEl = null;
+    this.renameDetailEl = null;
+    this.renamePrefixInputEl = null;
+    this.renamePreviewEl = null;
     this.segButtons.clear();
     this.progressTitleEl = null;
     this.progressStepEl = null;
@@ -371,6 +400,7 @@ class HandoffWorkflowController {
     this.progressBars = [];
     this.activeRun = null;
     this.stepAbort = null;
+    this.renameAbort = null;
     this.preExistingAlertSigs = new WeakMap<Element, string>();
     this.limitActionBusy = false;
     this.rpcCaptureActive = false;
@@ -378,6 +408,8 @@ class HandoffWorkflowController {
     this.saveWaitActive = false;
     this.sawSaveAfterGenerate = false;
     this.waitingForSave = false;
+    this.renameSaveWaitActive = false;
+    this.sawSaveAfterRename = false;
     this.saveWaitResolve = null;
     this.isConsumingPending = false;
     this.ctx = null;
@@ -403,6 +435,7 @@ class HandoffWorkflowController {
       this.autoSendEl.setAttribute('aria-checked', String(autoSend));
     }
     this.syncAutoSendHint(Boolean(this.settings.autoSend));
+    this.syncRenameControls(Boolean(this.settings.renameCurrentChat), this.settings.renamePrefix);
     await this.renderHistoryList();
 
     if (!this.dialogEl.open) {
@@ -577,6 +610,86 @@ class HandoffWorkflowController {
     });
     this.syncAutoSendHint(Boolean(this.settings.autoSend));
 
+    const renameToggleId = 'aispp-handoff-rename-current';
+    const renamePrefixId = 'aispp-handoff-rename-prefix';
+    this.renameHintEl = h('div', { className: 'aispp-handoff-hint' });
+    this.renamePreviewEl = h('div', { className: 'aispp-handoff-rename-preview' });
+    this.renamePrefixInputEl = h('input', {
+      id: renamePrefixId,
+      type: 'text',
+      className: 'aispp-handoff-rename-input',
+      placeholder: DEFAULT_RENAME_PREFIX,
+      value: this.settings.renamePrefix,
+      'aria-label': 'Title prefix',
+    });
+
+    const persistRenamePrefix = (normalizeEmpty: boolean) => {
+      const raw = this.renamePrefixInputEl?.value ?? '';
+      if (raw.trim().length === 0) {
+        if (normalizeEmpty) {
+          if (this.renamePrefixInputEl) {
+            this.renamePrefixInputEl.value = DEFAULT_RENAME_PREFIX;
+          }
+          this.settings = { ...this.settings, renamePrefix: DEFAULT_RENAME_PREFIX };
+          this.syncRenamePreview(DEFAULT_RENAME_PREFIX);
+          void ctx.storage.setSettings({ renamePrefix: DEFAULT_RENAME_PREFIX }).then((saved) => {
+            if (this.ctx === ctx) this.settings = saved;
+          });
+        } else {
+          this.syncRenamePreview(raw);
+        }
+        return;
+      }
+      this.settings = { ...this.settings, renamePrefix: raw };
+      this.syncRenamePreview(raw);
+      void ctx.storage.setSettings({ renamePrefix: raw }).then((saved) => {
+        if (this.ctx === ctx) this.settings = saved;
+      });
+    };
+
+    ctx.timers.addEventListener(this.renamePrefixInputEl, 'input', () => {
+      this.syncRenamePreview(this.renamePrefixInputEl?.value ?? '');
+    });
+    ctx.timers.addEventListener(this.renamePrefixInputEl, 'change', () => {
+      persistRenamePrefix(true);
+    });
+    ctx.timers.addEventListener(this.renamePrefixInputEl, 'blur', () => {
+      persistRenamePrefix(true);
+    });
+
+    this.renameDetailEl = h(
+      'div',
+      {
+        className: 'aispp-handoff-rename-detail',
+        hidden: !this.settings.renameCurrentChat,
+      },
+      h(
+        'div',
+        { className: 'aispp-handoff-rename-row' },
+        h('label', { className: 'aispp-handoff-rename-label', for: renamePrefixId }, 'Title prefix'),
+        this.renamePrefixInputEl
+      ),
+      this.renamePreviewEl
+    );
+
+    this.renameToggleEl = h('input', {
+      id: renameToggleId,
+      type: 'checkbox',
+      role: 'switch',
+      className: 'aispp-switch',
+      checked: Boolean(this.settings.renameCurrentChat),
+      'aria-checked': String(Boolean(this.settings.renameCurrentChat)),
+      onChange: (e: Event) => {
+        const checked = (e.target as HTMLInputElement).checked;
+        this.settings = { ...this.settings, renameCurrentChat: checked };
+        this.syncRenameControls(checked, this.renamePrefixInputEl?.value ?? this.settings.renamePrefix);
+        void ctx.storage.setSettings({ renameCurrentChat: checked }).then((saved) => {
+          if (this.ctx === ctx) this.settings = saved;
+        });
+      },
+    });
+    this.syncRenameControls(Boolean(this.settings.renameCurrentChat), this.settings.renamePrefix);
+
     this.historyListEl = h('div', { className: 'aispp-handoff-history-list' });
 
     const body = h(
@@ -611,6 +724,26 @@ class HandoffWorkflowController {
           this.autoSendHintEl
         ),
         this.autoSendEl
+      ),
+      h(
+        'div',
+        { className: 'aispp-handoff-rename-card' },
+        h(
+          'div',
+          { className: 'aispp-handoff-rename-head' },
+          h(
+            'div',
+            { className: 'aispp-handoff-toggle-copy' },
+            h(
+              'label',
+              { className: 'aispp-handoff-toggle-title', for: renameToggleId },
+              'Rename current chat on handoff'
+            ),
+            this.renameHintEl
+          ),
+          this.renameToggleEl
+        ),
+        this.renameDetailEl
       ),
       h(
         'div',
@@ -818,6 +951,38 @@ class HandoffWorkflowController {
     this.autoSendHintEl.textContent = enabled
       ? 'On — will automatically submit in the new chat.'
       : 'Off — paste only so you can review before sending.';
+  }
+
+  private syncRenameControls(enabled: boolean, prefixValue: string): void {
+    if (this.renameToggleEl) {
+      this.renameToggleEl.checked = enabled;
+      this.renameToggleEl.setAttribute('aria-checked', String(enabled));
+    }
+    if (this.renameHintEl) {
+      this.renameHintEl.textContent = enabled
+        ? 'On — prefixes this chat’s title before opening the new chat.'
+        : 'Off — leaves the current chat title unchanged.';
+    }
+    if (this.renameDetailEl) {
+      this.renameDetailEl.hidden = !enabled;
+    }
+    if (this.renamePrefixInputEl && document.activeElement !== this.renamePrefixInputEl) {
+      this.renamePrefixInputEl.value = prefixValue;
+    }
+    this.syncRenamePreview(prefixValue);
+  }
+
+  private syncRenamePreview(rawPrefix: string): void {
+    if (!this.renamePreviewEl) return;
+    const sampleTitle = 'Current Chat';
+    if (!rawPrefix || rawPrefix.trim().length === 0) {
+      this.renamePreviewEl.classList.add('is-warn');
+      this.renamePreviewEl.textContent = `Blank prefix — will fall back to "${DEFAULT_RENAME_PREFIX}${sampleTitle}"`;
+      return;
+    }
+    this.renamePreviewEl.classList.remove('is-warn');
+    const { nextTitle } = formatPrefixedChatTitle(sampleTitle, rawPrefix);
+    this.renamePreviewEl.textContent = `Preview: ${nextTitle}`;
   }
 
   private syncLiveAutoSendControl(enabled: boolean): void {
@@ -1309,6 +1474,7 @@ class HandoffWorkflowController {
           className: 'aispp-btn aispp-btn-sm',
           hidden: true,
           onClick: () => {
+            this.renameAbort?.abort();
             this.saveWaitResolve?.('skip');
           },
         },
@@ -1714,6 +1880,8 @@ class HandoffWorkflowController {
     const hadActive = Boolean(this.activeAbort && !this.activeAbort.signal.aborted);
     this.stepAbort?.abort();
     this.stepAbort = null;
+    this.renameAbort?.abort();
+    this.renameAbort = null;
     this.activeAbort?.abort();
     this.activeAbort = null;
     this.activeRun = null;
@@ -1721,6 +1889,8 @@ class HandoffWorkflowController {
     this.rpcCaptureActive = false;
     this.saveWaitActive = false;
     this.waitingForSave = false;
+    this.renameSaveWaitActive = false;
+    this.sawSaveAfterRename = false;
     this.saveWaitResolve?.('aborted');
     this.saveWaitResolve = null;
     this.hideProgressPanel();
@@ -1729,63 +1899,171 @@ class HandoffWorkflowController {
     }
   }
 
+  private async waitForSaveSignal(
+    ctx: PluginContext<HandoffWorkflowSettings>,
+    signal: AbortSignal,
+    opts: { timeoutMs: number; alreadySaved: () => boolean }
+  ): Promise<'saved' | 'skip' | 'timeout' | 'aborted'> {
+    if (signal.aborted) return 'aborted';
+    if (opts.alreadySaved()) {
+      return 'saved';
+    }
+    return await new Promise<'saved' | 'skip' | 'timeout' | 'aborted'>((resolve) => {
+      let finished = false;
+      const done = (reason: 'saved' | 'skip' | 'timeout' | 'aborted') => {
+        if (finished) return;
+        finished = true;
+        ctx.timers.clearTimeout(timeoutId);
+        signal.removeEventListener('abort', onAbort);
+        if (this.saveWaitResolve === done) {
+          this.saveWaitResolve = null;
+        }
+        resolve(reason);
+      };
+      const onAbort = () => done('aborted');
+      const timeoutId = ctx.timers.setTimeout(() => done('timeout'), opts.timeoutMs);
+      this.saveWaitResolve = done;
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  private async waitForSaveSettle(
+    ctx: PluginContext<HandoffWorkflowSettings>,
+    signal: AbortSignal
+  ): Promise<'saved' | 'skip' | 'timeout' | 'aborted'> {
+    if (signal.aborted) return 'aborted';
+    return await new Promise<'saved' | 'skip' | 'timeout' | 'aborted'>((resolve) => {
+      let finished = false;
+      const done = (reason: 'saved' | 'skip' | 'timeout' | 'aborted') => {
+        if (finished) return;
+        finished = true;
+        ctx.timers.clearTimeout(timerId);
+        signal.removeEventListener('abort', onAbort);
+        if (this.saveWaitResolve === done) {
+          this.saveWaitResolve = null;
+        }
+        resolve(reason);
+      };
+      const onAbort = () => done('aborted');
+      const timerId = ctx.timers.setTimeout(() => done('timeout'), SAVE_SETTLE_MS);
+      this.saveWaitResolve = done;
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
   private async waitForChatSave(
     ctx: PluginContext<HandoffWorkflowSettings>,
     signal: AbortSignal
-  ): Promise<boolean> {
-    if (signal.aborted) return false;
+  ): Promise<'saved' | 'skip' | 'timeout' | 'aborted'> {
+    if (signal.aborted) return 'aborted';
     this.waitingForSave = true;
     this.showProgressPanel(4);
 
-    let settledReason: 'saved' | 'skip' | 'timeout' | 'aborted';
     try {
-      if (this.sawSaveAfterGenerate) {
-        settledReason = 'saved';
-      } else {
-        settledReason = await new Promise<'saved' | 'skip' | 'timeout' | 'aborted'>((resolve) => {
-          let finished = false;
-          const done = (reason: 'saved' | 'skip' | 'timeout' | 'aborted') => {
-            if (finished) return;
-            finished = true;
-            ctx.timers.clearTimeout(timeoutId);
-            signal.removeEventListener('abort', onAbort);
-            if (this.saveWaitResolve === done) {
-              this.saveWaitResolve = null;
-            }
-            resolve(reason);
-          };
-          const onAbort = () => done('aborted');
-          const timeoutId = ctx.timers.setTimeout(() => done('timeout'), SAVE_WAIT_TIMEOUT_MS);
-          this.saveWaitResolve = done;
-          signal.addEventListener('abort', onAbort, { once: true });
-        });
-      }
+      const settledReason = await this.waitForSaveSignal(ctx, signal, {
+        timeoutMs: SAVE_WAIT_TIMEOUT_MS,
+        alreadySaved: () => this.sawSaveAfterGenerate,
+      });
 
-      if (settledReason === 'aborted' || signal.aborted) return false;
+      if (settledReason === 'aborted' || signal.aborted) return 'aborted';
 
       if (settledReason === 'saved') {
-        const settleOk = await new Promise<boolean>((resolve) => {
-          let finished = false;
-          const done = (reason: 'saved' | 'skip' | 'timeout' | 'aborted') => {
-            if (finished) return;
-            finished = true;
-            ctx.timers.clearTimeout(timerId);
-            signal.removeEventListener('abort', onAbort);
-            if (this.saveWaitResolve === done) {
-              this.saveWaitResolve = null;
-            }
-            resolve(reason !== 'aborted' && !signal.aborted);
-          };
-          const onAbort = () => done('aborted');
-          const timerId = ctx.timers.setTimeout(() => done('timeout'), SAVE_SETTLE_MS);
-          this.saveWaitResolve = done;
-          signal.addEventListener('abort', onAbort, { once: true });
-        });
-        return settleOk;
+        const settleRes = await this.waitForSaveSettle(ctx, signal);
+        return settleRes === 'aborted' || signal.aborted ? 'aborted' : settleRes === 'skip' ? 'skip' : 'saved';
       }
 
-      return !signal.aborted;
+      return settledReason;
     } finally {
+      this.waitingForSave = false;
+      this.saveWaitResolve = null;
+      if (this.progressNavNowBtn) {
+        this.progressNavNowBtn.hidden = true;
+      }
+    }
+  }
+
+  private async maybeRenameCurrentChat(
+    ctx: PluginContext<HandoffWorkflowSettings>,
+    signal: AbortSignal
+  ): Promise<void> {
+    if (signal.aborted || !this.settings.renameCurrentChat) return;
+    if (typeof ctx.adapter.actions.renameCurrentChat !== 'function') return;
+
+    const { prefix, usedFallback } = resolveEffectiveRenamePrefix(this.settings.renamePrefix);
+    if (usedFallback) {
+      ctx.ui.toast(`Empty rename prefix — using "${DEFAULT_RENAME_PREFIX.trim()}"`, {
+        level: 'warn',
+        durationMs: 2600,
+      });
+    }
+
+    const renameAc = ctx.timers.createAbortController();
+    this.renameAbort = renameAc;
+    const forwardAbort = () => renameAc.abort();
+    signal.addEventListener('abort', forwardAbort, { once: true });
+
+    this.waitingForSave = true;
+    this.renameSaveWaitActive = true;
+    this.sawSaveAfterRename = false;
+    this.showProgressPanel(4, 'Renaming current chat…');
+
+    try {
+      const result = await ctx.adapter.actions.renameCurrentChat(prefix, renameAc.signal);
+      if (signal.aborted || renameAc.signal.aborted) return;
+
+      if (result.status === 'renamed') {
+        const renameSaveReason = await this.waitForSaveSignal(ctx, renameAc.signal, {
+          timeoutMs: RENAME_SAVE_WAIT_TIMEOUT_MS,
+          alreadySaved: () => this.sawSaveAfterRename,
+        });
+        if (signal.aborted || renameAc.signal.aborted || renameSaveReason === 'skip') return;
+        if (renameSaveReason === 'saved') {
+          await this.waitForSaveSettle(ctx, renameAc.signal);
+        }
+        return;
+      }
+
+      if (result.status === 'skipped') {
+        if (result.reason === 'already-prefixed') {
+          ctx.ui.toast('Chat title already prefixed — kept as-is', {
+            level: 'info',
+            durationMs: 2200,
+          });
+        } else if (result.reason === 'no-title-button') {
+          ctx.ui.toast('Skipped chat rename (no editable title found)', {
+            level: 'info',
+            durationMs: 2200,
+          });
+        } else if (result.reason === 'empty-title') {
+          ctx.ui.toast('Skipped chat rename (empty title)', {
+            level: 'info',
+            durationMs: 2200,
+          });
+        }
+        return;
+      }
+
+      // Failed rename must NEVER block or break the handoff
+      ctx.logger.warn('Current chat rename failed during handoff:', result);
+      ctx.ui.toast('Could not rename current chat — continuing handoff', {
+        level: 'warn',
+        durationMs: 2800,
+      });
+    } catch (err) {
+      if (!signal.aborted && !renameAc.signal.aborted) {
+        ctx.logger.warn('Current chat rename threw during handoff:', err);
+        ctx.ui.toast('Could not rename current chat — continuing handoff', {
+          level: 'warn',
+          durationMs: 2800,
+        });
+      }
+    } finally {
+      signal.removeEventListener('abort', forwardAbort);
+      if (this.renameAbort === renameAc) {
+        this.renameAbort = null;
+      }
+      this.renameSaveWaitActive = false;
+      this.sawSaveAfterRename = false;
       this.waitingForSave = false;
       this.saveWaitResolve = null;
       if (this.progressNavNowBtn) {
@@ -1889,9 +2167,13 @@ class HandoffWorkflowController {
   private cleanupFinishedRun(ac: AbortController, keepPanelVisible: boolean): void {
     this.stepAbort?.abort();
     this.stepAbort = null;
+    this.renameAbort?.abort();
+    this.renameAbort = null;
     this.rpcCaptureActive = false;
     this.saveWaitActive = false;
     this.waitingForSave = false;
+    this.renameSaveWaitActive = false;
+    this.sawSaveAfterRename = false;
     this.saveWaitResolve = null;
     if (this.activeAbort === ac) {
       if (!keepPanelVisible) {
@@ -2037,8 +2319,14 @@ class HandoffWorkflowController {
       if (signal.aborted) return;
 
       // Step 4: Wait for AI Studio Drive autosave (UpdatePrompt) before navigating away
-      const saveOk = await this.waitForChatSave(ctx, signal);
-      if (!saveOk || signal.aborted) return;
+      const saveReason = await this.waitForChatSave(ctx, signal);
+      if (saveReason === 'aborted' || signal.aborted) return;
+
+      // Optional: prefix current chat title before leaving (non-blocking, skipped on Navigate Now)
+      if (saveReason !== 'skip' && this.settings.renameCurrentChat) {
+        await this.maybeRenameCurrentChat(ctx, signal);
+        if (signal.aborted) return;
+      }
 
       this.showProgressPanel(
         5,
@@ -2176,6 +2464,19 @@ export const plugin: PowerpackPlugin<HandoffWorkflowSettings> = {
       key: 'autoSend',
       label: 'Auto-send in new chat',
       description: 'Automatically submit the pasted handoff brief in the new chat (off = paste only).',
+    },
+    {
+      type: 'boolean',
+      key: 'renameCurrentChat',
+      label: 'Rename current chat on handoff',
+      description: 'Prefix the current chat title right before opening the new chat (off by default).',
+    },
+    {
+      type: 'string',
+      key: 'renamePrefix',
+      label: 'Current chat title prefix',
+      description: 'Prefix added when renaming on handoff (e.g. "[TRANSFERRED] ", "[MOVED] ", "✅ ").',
+      placeholder: DEFAULT_RENAME_PREFIX,
     },
     {
       type: 'number',

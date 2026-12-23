@@ -3,6 +3,7 @@ import {
   dismissQuotaModal,
   getLastResponseText,
   listAvailableModels,
+  renameCurrentChat,
   rerunLastTurn,
   setPromptText,
   switchModel,
@@ -11,6 +12,7 @@ import {
 import {
   extractResetCountdownText,
   findLockoutAlertSignals,
+  formatPrefixedChatTitle,
   inspectTurnError,
   normalizeModelId,
   readModelForMeter,
@@ -206,5 +208,173 @@ describe('AI Studio Adapter Actions', () => {
     expect(normalizeModelId('gemini-argon')).toBe('gemini-4-argon');
     expect(normalizeModelId('Gemini Helium')).toBe('gemini-helium');
     expect(normalizeModelId('gemini-3-neon')).toBe('gemini-3-neon');
+  });
+});
+
+describe('AI Studio Adapter renameCurrentChat', () => {
+  function setupRenameDom(opts: {
+    initialTitle?: string;
+    includeEditButton?: boolean;
+    saveDisabled?: boolean;
+  }) {
+    document.body.textContent = '';
+
+    const header = document.createElement('ms-prompt-header');
+    const titleEl = document.createElement('h1');
+    titleEl.textContent = opts.initialTitle ?? 'Example Project Chat';
+    header.appendChild(titleEl);
+
+    let cancelSpy = vi.fn();
+    let saveSpy = vi.fn();
+    let inputSpy = vi.fn();
+    let changeSpy = vi.fn();
+    let currentInput: HTMLInputElement | null = null;
+    let currentSaveBtn: HTMLButtonElement | null = null;
+    let currentCancelBtn: HTMLButtonElement | null = null;
+
+    if (opts.includeEditButton !== false) {
+      const editBtn = document.createElement('button');
+      editBtn.setAttribute('aria-label', 'Edit prompt title');
+      editBtn.textContent = 'edit';
+      editBtn.addEventListener('click', () => {
+        const dialog = document.createElement('mat-dialog-container');
+        const heading = document.createElement('h2');
+        heading.textContent = 'Save prompt';
+
+        const label = document.createElement('label');
+        label.htmlFor = 'prompt-name-input';
+        label.textContent = 'Prompt name';
+
+        const input = document.createElement('input');
+        input.id = 'prompt-name-input';
+        input.type = 'text';
+        input.value = opts.initialTitle ?? 'Example Project Chat';
+        input.addEventListener('input', inputSpy);
+        input.addEventListener('change', changeSpy);
+        currentInput = input;
+
+        const descLabel = document.createElement('label');
+        descLabel.htmlFor = 'prompt-desc-input';
+        descLabel.textContent = 'Description';
+        const desc = document.createElement('textarea');
+        desc.id = 'prompt-desc-input';
+        desc.placeholder = 'Optional';
+
+        const cancelBtn = document.createElement('button');
+        cancelBtn.textContent = 'Cancel';
+        cancelSpy = vi.fn(() => dialog.remove());
+        cancelBtn.addEventListener('click', cancelSpy);
+        currentCancelBtn = cancelBtn;
+
+        const saveBtn = document.createElement('button');
+        saveBtn.textContent = 'Save';
+        if (opts.saveDisabled) {
+          saveBtn.disabled = true;
+        }
+        saveSpy = vi.fn(() => {
+          titleEl.textContent = input.value;
+          dialog.remove();
+        });
+        saveBtn.addEventListener('click', saveSpy);
+        currentSaveBtn = saveBtn;
+
+        dialog.append(heading, label, input, descLabel, desc, cancelBtn, saveBtn);
+        document.body.appendChild(dialog);
+      });
+      header.appendChild(editBtn);
+    }
+
+    document.body.appendChild(header);
+
+    return {
+      titleEl,
+      getInput: () => currentInput,
+      getSaveBtn: () => currentSaveBtn,
+      getCancelBtn: () => currentCancelBtn,
+      getSaveSpy: () => saveSpy,
+      getCancelSpy: () => cancelSpy,
+      inputSpy,
+      changeSpy,
+    };
+  }
+
+  it('opens Save prompt, prefixes title with Angular-safe events, clicks Save, and waits for dialog close', async () => {
+    const dom = setupRenameDom({ initialTitle: 'Example Project Chat' });
+
+    const res = await renameCurrentChat('[TRANSFERRED] ');
+    expect(res).toEqual({
+      status: 'renamed',
+      previousTitle: 'Example Project Chat',
+      newTitle: '[TRANSFERRED] Example Project Chat',
+    });
+    expect(dom.inputSpy).toHaveBeenCalledTimes(1);
+    expect(dom.changeSpy).toHaveBeenCalledTimes(1);
+    expect(dom.getSaveSpy()).toHaveBeenCalledTimes(1);
+    expect(dom.titleEl.textContent).toBe('[TRANSFERRED] Example Project Chat');
+    expect(document.querySelector('mat-dialog-container')).toBeNull();
+  });
+
+  it('formats custom prefixes cleanly without double spaces', async () => {
+    expect(formatPrefixedChatTitle('Example Project Chat', '[MOVED] ')).toEqual({
+      nextTitle: '[MOVED] Example Project Chat',
+      alreadyPrefixed: false,
+    });
+    expect(formatPrefixedChatTitle('Example Project Chat', '  [MOVED]   ')).toEqual({
+      nextTitle: '[MOVED] Example Project Chat',
+      alreadyPrefixed: false,
+    });
+    expect(formatPrefixedChatTitle('  Example Project Chat  ', '✅ ')).toEqual({
+      nextTitle: '✅ Example Project Chat',
+      alreadyPrefixed: false,
+    });
+
+    const dom = setupRenameDom({ initialTitle: 'Example Project Chat' });
+    const res = await renameCurrentChat('[MOVED]   ');
+    expect(res).toEqual({
+      status: 'renamed',
+      previousTitle: 'Example Project Chat',
+      newTitle: '[MOVED] Example Project Chat',
+    });
+    expect(dom.titleEl.textContent).toBe('[MOVED] Example Project Chat');
+  });
+
+  it('skips idempotently (case-insensitive) when title is already prefixed and closes via Cancel', async () => {
+    const dom = setupRenameDom({ initialTitle: '[transferred] Example Project Chat' });
+
+    const res = await renameCurrentChat('[TRANSFERRED] ');
+    expect(res).toEqual({
+      status: 'skipped',
+      reason: 'already-prefixed',
+      previousTitle: '[transferred] Example Project Chat',
+    });
+    expect(dom.getSaveSpy()).not.toHaveBeenCalled();
+    expect(dom.getCancelSpy()).toHaveBeenCalledTimes(1);
+    expect(dom.titleEl.textContent).toBe('[transferred] Example Project Chat');
+    expect(document.querySelector('mat-dialog-container')).toBeNull();
+  });
+
+  it('skips gracefully when edit button is missing or Save is disabled', async () => {
+    setupRenameDom({ includeEditButton: false });
+    const noBtnRes = await renameCurrentChat('[TRANSFERRED] ');
+    expect(noBtnRes).toEqual({ status: 'skipped', reason: 'no-title-button' });
+
+    const disabledDom = setupRenameDom({
+      initialTitle: 'Example Project Chat',
+      saveDisabled: true,
+    });
+    const disabledRes = await renameCurrentChat('[TRANSFERRED] ');
+    expect(disabledRes).toEqual({ status: 'failed', reason: 'save-disabled' });
+    expect(disabledDom.getCancelSpy()).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('mat-dialog-container')).toBeNull();
+  });
+
+  it('returns aborted immediately when AbortSignal is already aborted', async () => {
+    setupRenameDom({ initialTitle: 'Example Project Chat' });
+    const ac = new AbortController();
+    ac.abort();
+
+    const res = await renameCurrentChat('[TRANSFERRED] ', ac.signal);
+    expect(res).toEqual({ status: 'skipped', reason: 'aborted' });
+    expect(document.querySelector('mat-dialog-container')).toBeNull();
   });
 });

@@ -278,6 +278,80 @@ dialog.aispp-handoff-dialog[open] {
   color: var(--aispp-text);
 }
 
+.aispp-handoff-rename-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--aispp-surface);
+  border: 1px solid var(--aispp-border-soft);
+}
+
+.aispp-handoff-rename-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.aispp-handoff-rename-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 8px;
+  border-top: 1px solid var(--aispp-border-soft);
+}
+
+.aispp-handoff-rename-detail[hidden] {
+  display: none;
+}
+
+.aispp-handoff-rename-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.aispp-handoff-rename-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--aispp-text);
+  white-space: nowrap;
+}
+
+.aispp-handoff-rename-input {
+  flex: 1;
+  min-width: 0;
+  max-width: 220px;
+  background: #131417;
+  color: var(--aispp-text);
+  border: 1px solid var(--aispp-border);
+  border-radius: 7px;
+  padding: 5px 8px;
+  font-family: var(--aispp-mono);
+  font-size: 11.5px;
+}
+
+.aispp-handoff-rename-input:focus-visible {
+  outline: 2px solid var(--aispp-accent);
+  outline-offset: 1px;
+}
+
+.aispp-handoff-rename-preview {
+  font-size: 11px;
+  color: var(--aispp-muted);
+  font-family: var(--aispp-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aispp-handoff-rename-preview.is-warn {
+  color: var(--aispp-amber);
+}
+
 .aispp-handoff-foot {
   flex-shrink: 0;
   display: flex;

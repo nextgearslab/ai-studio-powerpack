@@ -107,6 +107,35 @@ export interface RerunLastTurnOptions {
   signal?: AbortSignal;
 }
 
+export type RenameChatResult =
+  | { status: 'renamed'; previousTitle: string; newTitle: string }
+  | {
+      status: 'skipped';
+      reason:
+        | 'aborted'
+        | 'empty-prefix'
+        | 'no-title-button'
+        | 'empty-title'
+        | 'already-prefixed';
+      previousTitle?: string;
+    }
+  | {
+      status: 'failed';
+      reason:
+        | 'dialog-timeout'
+        | 'input-not-found'
+        | 'save-disabled'
+        | 'save-timeout'
+        | 'error';
+      detail?: string;
+    };
+
+export interface RenameCurrentChatOptions {
+  dialogTimeoutMs?: number;
+  saveTimeoutMs?: number;
+  settleMs?: number;
+}
+
 export interface AiStudioSelectors {
   readonly TOOL_LABELS: readonly string[];
   isNewChatPath(pathname?: string): boolean;
@@ -158,6 +187,11 @@ export interface AiStudioSelectors {
   inspectTurnError(turnEl: Element | null): TurnErrorInfo | null;
   findRerunButtonForTurn(turnEl: Element | null): HTMLButtonElement | null;
   findQuotaModalDismissButton(): HTMLButtonElement | null;
+  findChatTitleEditButton(): HTMLButtonElement | null;
+  findSavePromptDialog(): HTMLElement | null;
+  findSavePromptNameInput(dialog: HTMLElement): HTMLInputElement | null;
+  findSavePromptActionButton(dialog: HTMLElement, action: 'save' | 'cancel'): HTMLButtonElement | null;
+  formatPrefixedChatTitle(title: string, prefix: string): { nextTitle: string; alreadyPrefixed: boolean };
 }
 
 export interface AiStudioActions {
@@ -180,6 +214,11 @@ export interface AiStudioActions {
   switchModel(targetModelId: string, opts?: { signal?: AbortSignal }): Promise<boolean>;
   dismissQuotaModal(): Promise<boolean>;
   rerunLastTurn(opts?: RerunLastTurnOptions): Promise<boolean>;
+  renameCurrentChat(
+    prefix: string,
+    signal?: AbortSignal,
+    opts?: RenameCurrentChatOptions
+  ): Promise<RenameChatResult>;
   mountModelTurnActionButtons(opts: TurnActionMountOptions): TurnActionMountHandle;
 }
 

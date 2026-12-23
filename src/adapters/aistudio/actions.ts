@@ -8,6 +8,7 @@ import {
   extractCleanResponse,
   extractModelIdFromElement,
   extractModelIdFromText,
+  findChatTitleEditButton,
   findLeftSidebar,
   findLockoutAlertSignals,
   findModelSelectorControl,
@@ -19,8 +20,12 @@ import {
   findRerunButtonForTurn,
   findRunButton,
   findRunSettingsPanel,
+  findSavePromptActionButton,
+  findSavePromptDialog,
+  findSavePromptNameInput,
   findThinkingLevelControl,
   findToolToggleMap,
+  formatPrefixedChatTitle,
   getCleanSidebarLabel,
   getSidebarItemCandidates,
   getToggleState,
@@ -36,6 +41,8 @@ import type {
   AvailableModelOption,
   CleanResponseOptions,
   NavigateNewChatOptions,
+  RenameChatResult,
+  RenameCurrentChatOptions,
   RerunLastTurnOptions,
   SetPromptTextOptions,
   StreamCompleteResult,
@@ -698,6 +705,156 @@ export async function rerunLastTurn(opts: RerunLastTurnOptions = {}): Promise<bo
   return false;
 }
 
+function writeInputValueSync(input: HTMLInputElement, value: string): void {
+  const nativeSetter = Object.getOwnPropertyDescriptor(
+    window.HTMLInputElement.prototype,
+    'value'
+  )?.set;
+  if (nativeSetter) {
+    nativeSetter.call(input, value);
+  } else {
+    input.value = value;
+  }
+
+  try {
+    input.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        cancelable: true,
+        inputType: 'insertText',
+        data: value,
+      })
+    );
+  } catch {
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+function closeSavePromptDialogSafely(): void {
+  try {
+    const dlg = findSavePromptDialog();
+    if (!dlg) return;
+    const cancelBtn = findSavePromptActionButton(dlg, 'cancel');
+    if (cancelBtn && !cancelBtn.disabled && cancelBtn.getAttribute('aria-disabled') !== 'true') {
+      cancelBtn.click();
+      return;
+    }
+    dlg.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  } catch {
+    // Best effort close
+  }
+}
+
+export async function renameCurrentChat(
+  prefix: string,
+  signal?: AbortSignal,
+  opts: RenameCurrentChatOptions = {}
+): Promise<RenameChatResult> {
+  if (signal?.aborted) return { status: 'skipped', reason: 'aborted' };
+
+  if (!prefix || !prefix.trim()) {
+    return { status: 'skipped', reason: 'empty-prefix' };
+  }
+
+  const editBtn = findChatTitleEditButton();
+  if (!editBtn) {
+    return { status: 'skipped', reason: 'no-title-button' };
+  }
+
+  const dialogTimeoutMs = opts.dialogTimeoutMs ?? 2500;
+  const saveTimeoutMs = opts.saveTimeoutMs ?? 3000;
+  const settleMs = opts.settleMs ?? 0;
+
+  try {
+    if (!findSavePromptDialog()) {
+      editBtn.click();
+    }
+
+    const waitStart = Date.now();
+    let dialog: HTMLElement | null = null;
+    while (Date.now() - waitStart < dialogTimeoutMs) {
+      if (signal?.aborted) {
+        closeSavePromptDialogSafely();
+        return { status: 'skipped', reason: 'aborted' };
+      }
+      dialog = findSavePromptDialog();
+      if (dialog && findSavePromptNameInput(dialog)) break;
+      await sleep(50, signal);
+    }
+
+    if (signal?.aborted) {
+      closeSavePromptDialogSafely();
+      return { status: 'skipped', reason: 'aborted' };
+    }
+
+    dialog = findSavePromptDialog();
+    if (!dialog) {
+      return { status: 'failed', reason: 'dialog-timeout' };
+    }
+
+    const input = findSavePromptNameInput(dialog);
+    if (!input) {
+      closeSavePromptDialogSafely();
+      return { status: 'failed', reason: 'input-not-found' };
+    }
+
+    const previousTitle = (input.value || '').trim();
+    if (!previousTitle) {
+      closeSavePromptDialogSafely();
+      return { status: 'skipped', reason: 'empty-title' };
+    }
+
+    const { nextTitle, alreadyPrefixed } = formatPrefixedChatTitle(previousTitle, prefix);
+    if (alreadyPrefixed) {
+      closeSavePromptDialogSafely();
+      return { status: 'skipped', reason: 'already-prefixed', previousTitle };
+    }
+
+    writeInputValueSync(input, nextTitle);
+
+    // Yield briefly so Angular reactive form validation enables/updates Save button
+    await sleep(30, signal);
+    if (signal?.aborted) {
+      closeSavePromptDialogSafely();
+      return { status: 'skipped', reason: 'aborted' };
+    }
+
+    const liveDialog = findSavePromptDialog() ?? dialog;
+    const saveBtn = findSavePromptActionButton(liveDialog, 'save');
+    if (!saveBtn || saveBtn.disabled || saveBtn.getAttribute('aria-disabled') === 'true') {
+      closeSavePromptDialogSafely();
+      return { status: 'failed', reason: 'save-disabled' };
+    }
+
+    saveBtn.click();
+
+    const saveStart = Date.now();
+    while (Date.now() - saveStart < saveTimeoutMs) {
+      if (signal?.aborted) {
+        return { status: 'skipped', reason: 'aborted' };
+      }
+      if (!findSavePromptDialog()) {
+        if (settleMs > 0) {
+          await sleep(settleMs, signal);
+        }
+        return { status: 'renamed', previousTitle, newTitle: nextTitle };
+      }
+      await sleep(50, signal);
+    }
+
+    closeSavePromptDialogSafely();
+    return { status: 'failed', reason: 'save-timeout' };
+  } catch (err) {
+    closeSavePromptDialogSafely();
+    return {
+      status: 'failed',
+      reason: 'error',
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const TURN_ACTION_STYLE_CSS = `
@@ -1083,5 +1240,6 @@ export const aistudioActions: AiStudioActions = {
   switchModel,
   dismissQuotaModal,
   rerunLastTurn,
+  renameCurrentChat,
   mountModelTurnActionButtons,
 };
