@@ -12,6 +12,7 @@ import {
   computeAnalytics,
   newBucket,
   recomputeLearnedCapsFromLockouts,
+  upsertSameDayLockout,
 } from './analytics';
 import { UsageMeterDashboard, type MutateStateOptions } from './dashboard';
 import { exportDailyCsv } from './exporter';
@@ -1183,7 +1184,17 @@ class UsageMeterController {
     const chatId = opts.chatId || this.getActiveChatId();
     const todayStr = getResetCountdown(this.appState.settings.timezoneMode).todayStr;
     const debounceKey = `${m}::${todayStr}`;
-    const bypassDebounce = Boolean(opts.forceSave || opts.triggerSource === 'manual');
+    const currentAnalytics = computeAnalytics(this.appState);
+    const currentRawTok = currentAnalytics.todayByModel[m]?.rawTok ?? 0;
+    const existingSameDay = this.appState.lockouts.find(
+      (lo) => !lo.ignored && lo.pstDay === todayStr && normalizeModel(lo.model) === m
+    );
+    const usageIncreasedSinceLockout = Boolean(
+      existingSameDay && currentRawTok > existingSameDay.rawTok
+    );
+    const bypassDebounce = Boolean(
+      opts.forceSave || opts.triggerSource === 'manual' || usageIncreasedSinceLockout
+    );
     if (
       !bypassDebounce &&
       this.lastLockoutNoticeByModel[debounceKey] &&
@@ -1194,6 +1205,7 @@ class UsageMeterController {
     this.lastLockoutNoticeByModel[debounceKey] = now;
 
     let createdLockout: LockoutRecord | null = null;
+    let replacedLockouts: LockoutRecord[] = [];
     let promptRawTok = 0;
     let promptAttemptedIn = Math.round(opts.attemptedInTok || 0);
     let shouldPromptConfirm = false;
@@ -1257,9 +1269,11 @@ class UsageMeterController {
           ignored: false,
         };
 
-        st.lockouts.push(lockout);
+        const { replaced } = upsertSameDayLockout(st, lockout);
+        replacedLockouts = replaced;
+        const replacedHadPositive = replaced.some((lo) => lo.rawTok > 0);
         // Never pollute learned token caps with a 0-token lockout sample
-        if (lockout.rawTok > 0) {
+        if (lockout.rawTok > 0 || replacedHadPositive) {
           recomputeLearnedCapsFromLockouts(st);
         }
         createdLockout = lockout;
@@ -1305,10 +1319,12 @@ class UsageMeterController {
     }
 
     const savedLockout: LockoutRecord = createdLockout;
+    const prevSameDay = replacedLockouts;
     const dayTag = savedLockout.isWeekend ? 'Weekend' : 'Weekday';
+    const actionVerb = prevSameDay.length > 0 ? 'updated' : 'saved';
     const msg =
       savedLockout.rawTok > 0
-        ? `🔒 Daily limit saved for ${m} (${savedLockout.plan} ${dayTag}): ${fmtM(savedLockout.rawTok)} raw / ${fmtM(savedLockout.w5Tok)} 5x`
+        ? `🔒 Daily limit ${actionVerb} for ${m} (${savedLockout.plan} ${dayTag}): ${fmtM(savedLockout.rawTok)} raw / ${fmtM(savedLockout.w5Tok)} 5x`
         : `🔒 Daily lockout noted for ${m} (${savedLockout.plan} ${dayTag}) — 0 tokens tracked today (learned cap unchanged)`;
 
     ctx.ui.toast(msg, {
@@ -1320,15 +1336,27 @@ class UsageMeterController {
           onClick: async () => {
             const undoRes = await this.mutateStateDetailed(
               (st) => {
-                st.lockouts = st.lockouts.filter((x) => x.id !== savedLockout.id);
-                if (savedLockout.rawTok > 0) {
+                const idx = st.lockouts.findIndex((x) => x.id === savedLockout.id);
+                if (idx >= 0) {
+                  if (prevSameDay.length > 0) {
+                    st.lockouts.splice(idx, 1, ...prevSameDay);
+                  } else {
+                    st.lockouts.splice(idx, 1);
+                  }
+                }
+                if (savedLockout.rawTok > 0 || prevSameDay.some((lo) => lo.rawTok > 0)) {
                   recomputeLearnedCapsFromLockouts(st);
                 }
               },
               { immediateRender: true }
             );
             if (undoRes.persisted) {
-              ctx.ui.toast(`Removed lockout record for ${m}`, { level: 'info', durationMs: 3000 });
+              ctx.ui.toast(
+                prevSameDay.length > 0
+                  ? `Restored previous lockout record for ${m}`
+                  : `Removed lockout record for ${m}`,
+                { level: 'info', durationMs: 3000 }
+              );
             }
           },
         },

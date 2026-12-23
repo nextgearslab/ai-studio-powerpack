@@ -1,5 +1,10 @@
 import { clearChildren, h } from '../../core/ui/dom';
-import { computeAnalytics, newBucket, resolveCapForModel } from './analytics';
+import {
+  computeAnalytics,
+  computeModelMeterDisplay,
+  newBucket,
+  resolveCapForModel,
+} from './analytics';
 import { normalizeModel } from './pricing';
 import { fmtM } from './timezone';
 import type { UsageMeterState } from './types';
@@ -68,11 +73,9 @@ export class UsageMeterHud {
     const bucket = an.todayByModel[displayModel] || newBucket();
     const cap = resolveCapForModel(state, settings.plan, displayModel, an.reset.isWeekend);
     const useW5 = settings.primaryMetric === 'w5';
-    const used = useW5 ? bucket.w5Tok : bucket.rawTok;
-    const limit = useW5 ? cap.weighted : cap.raw;
-    const pct = limit > 0 ? (used / limit) * 100 : 0;
     const isLocked = an.lockedToday.has(displayModel);
-    const colors = statusColorsForPct(pct, isLocked);
+    const meter = computeModelMeterDisplay(bucket, cap, settings.primaryMetric, isLocked);
+    const colors = statusColorsForPct(meter.displayPct, isLocked);
 
     clearChildren(hudNode);
     hudNode.className = settings.hudCollapsed ? 'asum-hud asum-collapsed' : 'asum-hud';
@@ -87,7 +90,14 @@ export class UsageMeterHud {
           onClick: () => this.cb.openDashboard('live'),
         },
         h('span', { className: `asum-dot ${colors.dot}` }),
-        h('span', { className: 'asum-mono', style: { fontWeight: '600' } }, `${pct.toFixed(0)}%`),
+        h(
+          'span',
+          {
+            className: 'asum-mono',
+            style: isLocked ? { fontWeight: '600', color: '#f28b82' } : { fontWeight: '600' },
+          },
+          isLocked ? 'LOCKED' : `${meter.displayPct.toFixed(0)}%`
+        ),
         h('span', { className: 'asum-muted' }, fmtM(an.todayCombined.rawTok)),
         h(
           'button',
@@ -169,20 +179,33 @@ export class UsageMeterHud {
           (isLocked ? '🔒 ' : '') +
             (displayModel === 'unknown' ? 'Waiting for turn…' : displayModel)
         ),
-        h('span', { className: 'asum-mono', style: { fontWeight: '600' } }, `${pct.toFixed(1)}%`)
+        h(
+          'span',
+          {
+            className: 'asum-mono',
+            style: isLocked ? { fontWeight: '600', color: '#f28b82' } : { fontWeight: '600' },
+          },
+          isLocked ? '100% · LOCKED' : `${meter.displayPct.toFixed(1)}%`
+        )
       ),
       h(
         'div',
         { className: 'asum-bar-track' },
         h('div', {
           className: `asum-bar-fill ${colors.fill}`,
-          style: { width: `${Math.min(pct, 100)}%` },
+          style: { width: `${meter.barWidthPct}%` },
         })
       ),
       h(
         'div',
         { className: 'asum-hud-row asum-muted asum-mono', style: { marginBottom: '2px' } },
-        h('span', {}, `${fmtM(used)} / ${fmtM(limit)} ${useW5 ? '5x' : 'raw'}`),
+        h(
+          'span',
+          {},
+          isLocked
+            ? `Locked at ${fmtM(meter.used)} ${useW5 ? '5x' : 'raw'} • 0 left`
+            : `${fmtM(meter.used)} / ${fmtM(meter.limit)} ${useW5 ? '5x' : 'raw'}`
+        ),
         h('span', {}, `${bucket.turns} turns`)
       ),
       h(

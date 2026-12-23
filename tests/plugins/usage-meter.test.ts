@@ -2341,4 +2341,345 @@ describe('Usage Meter state safety, 0-token lockouts & corruption recovery', () 
     // Strictly idempotent on subsequent runs
     expect(canonicalizeMeterStateAliases(cleaned)).toBe(false);
   });
+
+  it('displays LOCKED at 100% with 0 left on HUD (expanded & collapsed) and Dashboard (raw & 5x) when locked below estimated cap', async () => {
+    const storage = new StorageManager(createMemoryBackend());
+    const meterKey = STORAGE_KEYS.dataKey('usage-meter', 'state');
+    const now = Date.now();
+    const todayParts = getPacificParts(now, 'pacific');
+    const isWeekend = todayParts.isWeekend;
+
+    const seed = createEmptyMeterState();
+    seed.settings.plan = 'PRO';
+    seed.settings.primaryMetric = 'raw';
+    // Prior lockouts produce a learned cap higher than today's locked total (e.g., 4.25M raw / 5.45M 5x)
+    seed.lockouts.push(
+      {
+        id: 'lo-prev-1',
+        ts: now - 86400_000 * 3,
+        pstDay: '2026-12-18',
+        dayOfWeek: 'Fri',
+        isWeekend,
+        plan: 'PRO',
+        model: 'gemini-4-neon',
+        chats: 2,
+        turns: 50,
+        safetyBlocks: 0,
+        crashes: 0,
+        inTok: 3_950_000,
+        outTok: 300_000,
+        thinkTok: 0,
+        rawTok: 4_250_000,
+        w5Tok: 5_450_000,
+        attemptedInTok: 0,
+        triggerSource: 'rpc_daily_limit',
+        reasonText: '',
+        ignored: false,
+      },
+      {
+        id: 'lo-today-below-cap',
+        ts: now - 5_000,
+        pstDay: todayParts.dayStr,
+        dayOfWeek: 'Wed',
+        isWeekend,
+        plan: 'PRO',
+        model: 'gemini-4-neon',
+        chats: 1,
+        turns: 42,
+        safetyBlocks: 0,
+        crashes: 0,
+        inTok: 3_670_000,
+        outTok: 300_000,
+        thinkTok: 0,
+        rawTok: 3_970_000,
+        w5Tok: 5_170_000,
+        attemptedInTok: 0,
+        triggerSource: 'rpc_daily_limit',
+        reasonText: 'Daily limit reached',
+        ignored: false,
+      }
+    );
+    seed.turns.push({
+      id: 't-today-below-cap',
+      ts: now - 10_000,
+      pstDay: todayParts.dayStr,
+      isWeekend,
+      model: 'gemini-4-neon',
+      chatId: 'chat-locked',
+      chatTitle: 'Locked Chat',
+      inTok: 3_670_000,
+      outTok: 300_000,
+      thinkTok: 0,
+      status: 'ok',
+      source: 'usage_metadata',
+      note: '',
+    });
+    recomputeLearnedCapsFromLockouts(seed);
+    // Learned median of 4.25M and 3.97M = 4.11M raw (3.97M / 4.11M = 96.6%, below cap!)
+    await storage.set(meterKey, seed);
+
+    mountModelSelector('gemini-4-neon');
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager.register(usageMeterPlugin);
+    await manager.boot();
+    await flushMutationsAndTimers(100);
+
+    // 1. Expanded HUD pill: shows 100% · LOCKED, 100% red bar, 0 left, never 96.6% or positive left
+    const hud = ui.mountedPanels.get('usage-meter:hud')!;
+    const hudBar = hud.querySelector('.asum-bar-fill') as HTMLElement | null;
+    expect(hudBar?.style.width).toBe('100%');
+    expect(hudBar?.className).toContain('asum-fill-crit');
+    expect(hud.textContent).toContain('100% · LOCKED');
+    expect(hud.textContent).toContain('Locked at 3.97M raw • 0 left');
+    expect(hud.textContent).not.toContain('96.6%');
+    expect(hud.textContent).not.toMatch(/~\d.*left/);
+
+    // 2. Dashboard model card (Raw view): 100% · LOCKED, 100% bar, honest subtext with 0 left until reset
+    const dialog = ui.mountedDialogs.get('usage-meter:dashboard')!;
+    patchDialogForJsdom(dialog);
+    (hud.querySelector('.asum-hud-body') as HTMLElement | null)?.click();
+
+    const card = dialog.querySelector('.asum-meter-item') as HTMLElement | null;
+    expect(card).not.toBeNull();
+    const cardBar = card?.querySelector('.asum-bar-fill') as HTMLElement | null;
+    expect(cardBar?.style.width).toBe('100%');
+    expect(cardBar?.className).toContain('asum-fill-crit');
+    expect(card?.textContent).toContain('100% · LOCKED');
+    expect(card?.textContent).toContain('Locked at 3.97M raw (est. avg 4.11M) • 0 left until reset');
+    expect(card?.textContent).toContain('5x: 5.17M (est. avg 5.31M)');
+    expect(card?.textContent).not.toContain('96.6%');
+    expect(card?.textContent).not.toMatch(/~\d.*left/);
+
+    // 3. Switch dashboard to 5x Weighted view: still 100% · LOCKED with 5x honest subtext and 0 left
+    const toggleMetricBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Switch to 5x')
+    );
+    expect(toggleMetricBtn).toBeDefined();
+    toggleMetricBtn?.click();
+    await flushMutationsAndTimers(100);
+
+    const cardW5 = dialog.querySelector('.asum-meter-item') as HTMLElement | null;
+    const cardW5Bar = cardW5?.querySelector('.asum-bar-fill') as HTMLElement | null;
+    expect(cardW5Bar?.style.width).toBe('100%');
+    expect(cardW5?.textContent).toContain('100% · LOCKED');
+    expect(cardW5?.textContent).toContain('Locked at 5.17M 5x (est. avg 5.31M) • 0 left until reset');
+    expect(cardW5?.textContent).toContain('Raw: 3.97M (est. avg 4.11M)');
+    expect(cardW5?.textContent).not.toMatch(/~\d.*left/);
+
+    // 4. Collapsed mini HUD pill: shows LOCKED instead of partial percentage
+    const minimizeBtn = hud.querySelector('button[title="Minimize"]') as HTMLButtonElement | null;
+    expect(minimizeBtn).not.toBeNull();
+    minimizeBtn?.click();
+    await flushMutationsAndTimers(150);
+
+    expect(hud.className).toContain('asum-collapsed');
+    expect(hud.textContent).toContain('LOCKED');
+    expect(hud.textContent).not.toContain('97%');
+    expect(hud.textContent).not.toContain('96%');
+  });
+
+  it('deduplicates multiple same-day lockouts for the same model so n is not double-weighted in learned caps', async () => {
+    const storage = new StorageManager(createMemoryBackend());
+    const meterKey = STORAGE_KEYS.dataKey('usage-meter', 'state');
+    const now = Date.now();
+    const todayParts = getPacificParts(now, 'pacific');
+    const dayKey = todayParts.isWeekend ? 'wkend' : 'wkday';
+
+    // Unit-level check on recomputeLearnedCapsFromLockouts with legacy duplicate same-day records
+    const dupState = createEmptyMeterState();
+    dupState.settings.plan = 'PRO';
+    dupState.lockouts = [
+      {
+        id: 'lo-day1',
+        ts: now - 86400_000 * 2,
+        pstDay: '2026-12-21',
+        dayOfWeek: 'Mon',
+        isWeekend: todayParts.isWeekend,
+        plan: 'PRO',
+        model: 'gemini-4-neon',
+        chats: 1,
+        turns: 40,
+        safetyBlocks: 0,
+        crashes: 0,
+        inTok: 3_700_000,
+        outTok: 300_000,
+        thinkTok: 0,
+        rawTok: 4_000_000,
+        w5Tok: 5_200_000,
+        attemptedInTok: 0,
+        triggerSource: 'rpc_daily_limit',
+        reasonText: '',
+        ignored: false,
+      },
+      {
+        id: 'lo-day2-first',
+        ts: now - 120_000,
+        pstDay: todayParts.dayStr,
+        dayOfWeek: 'Wed',
+        isWeekend: todayParts.isWeekend,
+        plan: 'PRO',
+        model: 'gemini-4-neon',
+        chats: 1,
+        turns: 41,
+        safetyBlocks: 0,
+        crashes: 0,
+        inTok: 3_500_000,
+        outTok: 300_000,
+        thinkTok: 0,
+        rawTok: 3_800_000,
+        w5Tok: 5_000_000,
+        attemptedInTok: 0,
+        triggerSource: 'rpc_daily_limit',
+        reasonText: '',
+        ignored: false,
+      },
+      {
+        id: 'lo-day2-grace',
+        ts: now - 30_000,
+        pstDay: todayParts.dayStr,
+        dayOfWeek: 'Wed',
+        isWeekend: todayParts.isWeekend,
+        plan: 'PRO',
+        model: 'gemini-4-neon',
+        chats: 1,
+        turns: 42,
+        safetyBlocks: 0,
+        crashes: 0,
+        inTok: 3_670_000,
+        outTok: 300_000,
+        thinkTok: 0,
+        rawTok: 3_970_000,
+        w5Tok: 5_170_000,
+        attemptedInTok: 0,
+        triggerSource: 'rpc_daily_limit',
+        reasonText: '',
+        ignored: false,
+      },
+    ];
+    recomputeLearnedCapsFromLockouts(dupState);
+    // Must dedupe the two same-day entries into 1 sample (3.97M) + prior day (4.00M) => n=2, median=3.985M
+    expect(dupState.learnedCaps[`PRO::gemini-4-neon::${dayKey}`]).toMatchObject({
+      samples: 2,
+      raw: 3_985_000,
+      weighted: 5_185_000,
+    });
+
+    // End-to-end check: two live lockouts on the same Pacific day (after a grace-buffer turn slips through)
+    // replace the same-day lockout record in place rather than appending a second entry.
+    const seed = createEmptyMeterState();
+    seed.settings.plan = 'PRO';
+    seed.turns.push({
+      id: 'turn-initial',
+      ts: now - 60_000,
+      pstDay: todayParts.dayStr,
+      isWeekend: todayParts.isWeekend,
+      model: 'gemini-4-neon',
+      chatId: 'chat-grace',
+      chatTitle: 'Grace Chat',
+      inTok: 3_500_000,
+      outTok: 300_000,
+      thinkTok: 0,
+      status: 'ok',
+      source: 'usage_metadata',
+      note: '',
+    });
+    await storage.set(meterKey, seed);
+
+    mountModelSelector('gemini-4-neon');
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager.register(usageMeterPlugin);
+    await manager.boot();
+    await flushMutationsAndTimers(100);
+
+    // First lockout at 3.80M raw
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: 'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent',
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'first limit']]]),
+      status: 429,
+      resText: JSON.stringify({
+        error: { message: 'You have reached your daily limit of requests for this model.' },
+      }),
+      preDomTokens: 3_800_000,
+      preModel: 'gemini-4-neon',
+      chatId: 'chat-grace',
+      chatTitle: 'Grace Chat',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(150);
+
+    let persisted = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
+    expect(persisted.lockouts).toHaveLength(1);
+    expect(persisted.lockouts[0]).toMatchObject({
+      model: 'gemini-4-neon',
+      pstDay: todayParts.dayStr,
+      rawTok: 3_800_000,
+    });
+    expect(persisted.learnedCaps[`PRO::gemini-4-neon::${dayKey}`]).toMatchObject({
+      samples: 1,
+      raw: 3_800_000,
+    });
+
+    // Grace-buffer turn slips through (+170K => 3.97M raw)
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: 'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent',
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'short grace turn']]]),
+      status: 200,
+      resText: JSON.stringify({
+        usageMetadata: {
+          promptTokenCount: 150_000,
+          candidatesTokenCount: 20_000,
+          totalTokenCount: 170_000,
+        },
+      }),
+      preDomTokens: 150_000,
+      preModel: 'gemini-4-neon',
+      chatId: 'chat-grace',
+      chatTitle: 'Grace Chat',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(150);
+
+    // Second daily lockout hits on the same Pacific day
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: 'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent',
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'second limit']]]),
+      status: 429,
+      resText: JSON.stringify({
+        error: { message: 'You have reached your daily limit of requests for this model.' },
+      }),
+      preDomTokens: 170_000,
+      preModel: 'gemini-4-neon',
+      chatId: 'chat-grace',
+      chatTitle: 'Grace Chat',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(150);
+
+    persisted = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
+    // Still ONLY 1 lockout entry for today, updated to 3.97M raw, with n = 1!
+    expect(persisted.lockouts).toHaveLength(1);
+    expect(persisted.lockouts[0]).toMatchObject({
+      model: 'gemini-4-neon',
+      pstDay: todayParts.dayStr,
+      rawTok: 3_970_000,
+      turns: 2,
+    });
+    expect(persisted.learnedCaps[`PRO::gemini-4-neon::${dayKey}`]).toMatchObject({
+      samples: 1,
+      raw: 3_970_000,
+    });
+  });
 });

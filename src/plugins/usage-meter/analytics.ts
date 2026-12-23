@@ -85,11 +85,104 @@ export function resolveCapForModel(
   };
 }
 
+export interface ModelMeterDisplay {
+  used: number;
+  limit: number;
+  rawPct: number;
+  w5Pct: number;
+  displayPct: number;
+  barWidthPct: number;
+  remRaw: number;
+  remW5: number;
+  isLocked: boolean;
+}
+
+export function computeModelMeterDisplay(
+  bucket: UsageBucket,
+  cap: ResolvedCap,
+  primaryMetric: 'raw' | 'w5',
+  isLocked: boolean
+): ModelMeterDisplay {
+  const useW5 = primaryMetric === 'w5';
+  const used = useW5 ? bucket.w5Tok : bucket.rawTok;
+  const limit = useW5 ? cap.weighted : cap.raw;
+  const rawPct = cap.raw > 0 ? (bucket.rawTok / cap.raw) * 100 : 0;
+  const w5Pct = cap.weighted > 0 ? (bucket.w5Tok / cap.weighted) * 100 : 0;
+  const rawDisplayPct = limit > 0 ? (used / limit) * 100 : 0;
+  const displayPct = isLocked ? 100 : rawDisplayPct;
+  const barWidthPct = isLocked ? 100 : Math.min(rawDisplayPct, 100);
+  const remRaw = isLocked ? 0 : Math.max(cap.raw - bucket.rawTok, 0);
+  const remW5 = isLocked ? 0 : Math.max(cap.weighted - bucket.w5Tok, 0);
+
+  return {
+    used,
+    limit,
+    rawPct,
+    w5Pct,
+    displayPct,
+    barWidthPct,
+    remRaw,
+    remW5,
+    isLocked,
+  };
+}
+
+export function upsertSameDayLockout(
+  state: UsageMeterState,
+  lockout: LockoutRecord
+): { replaced: LockoutRecord[] } {
+  const targetModel = normalizeModel(lockout.model);
+  const replaced: LockoutRecord[] = [];
+  let insertIndex = -1;
+  const next: LockoutRecord[] = [];
+
+  for (let i = 0; i < state.lockouts.length; i++) {
+    const existing = state.lockouts[i];
+    if (
+      !existing.ignored &&
+      existing.pstDay === lockout.pstDay &&
+      normalizeModel(existing.model) === targetModel
+    ) {
+      replaced.push(existing);
+      if (insertIndex === -1) {
+        insertIndex = next.length;
+        next.push(lockout);
+      }
+      continue;
+    }
+    next.push(existing);
+  }
+
+  if (insertIndex === -1) {
+    next.push(lockout);
+  }
+
+  state.lockouts = next;
+  return { replaced };
+}
+
 export function recomputeLearnedCapsFromLockouts(state: UsageMeterState): void {
-  const groups: Record<string, LockoutRecord[]> = {};
+  // Deduplicate active lockouts to at most 1 sample per (plan, model, Pacific day)
+  // so multiple lockouts on the same day never double-weight n in learned caps.
+  const latestByDay = new Map<string, LockoutRecord>();
   for (const lo of state.lockouts) {
     if (lo.ignored) continue;
     if (!Number.isFinite(lo.rawTok) || lo.rawTok <= 0) continue;
+    const plan = lo.plan.toUpperCase();
+    const model = normalizeModel(lo.model);
+    const dayKey = `${plan}::${model}::${lo.pstDay}`;
+    const prev = latestByDay.get(dayKey);
+    if (
+      !prev ||
+      (lo.ts || 0) > (prev.ts || 0) ||
+      ((lo.ts || 0) === (prev.ts || 0) && lo.rawTok >= prev.rawTok)
+    ) {
+      latestByDay.set(dayKey, lo);
+    }
+  }
+
+  const groups: Record<string, LockoutRecord[]> = {};
+  for (const lo of latestByDay.values()) {
     const dayType = lo.isWeekend ? 'wkend' : 'wkday';
     const key = `${lo.plan.toUpperCase()}::${normalizeModel(lo.model)}::${dayType}`;
     if (!groups[key]) groups[key] = [];
@@ -98,6 +191,7 @@ export function recomputeLearnedCapsFromLockouts(state: UsageMeterState): void {
 
   const nextLearned: Record<string, LearnedCapEntry> = {};
   for (const [key, items] of Object.entries(groups)) {
+    items.sort((a, b) => (a.ts || 0) - (b.ts || 0));
     const raws = items.map((x) => x.rawTok).sort((a, b) => a - b);
     const w5s = items.map((x) => x.w5Tok).sort((a, b) => a - b);
     const mid = Math.floor(raws.length / 2);

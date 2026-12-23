@@ -2,6 +2,7 @@ import type { ToastOptions } from '../../core/types';
 import { clearChildren, h } from '../../core/ui/dom';
 import {
   computeAnalytics,
+  computeModelMeterDisplay,
   newBucket,
   recomputeLearnedCapsFromLockouts,
   resolveCapForModel,
@@ -304,20 +305,27 @@ export class UsageMeterDashboard {
       for (const m of models) {
         const s = an.todayByModel[m] ?? newBucket();
         const cap = resolveCapForModel(state, settings.plan, m, an.reset.isWeekend);
-        const used = useW5 ? s.w5Tok : s.rawTok;
-        const limit = useW5 ? cap.weighted : cap.raw;
-        const pct = limit > 0 ? (used / limit) * 100 : 0;
-        const remRaw = Math.max(cap.raw - s.rawTok, 0);
-        const w5Pct = cap.weighted > 0 ? (s.w5Tok / cap.weighted) * 100 : 0;
-        const rawPct = cap.raw > 0 ? (s.rawTok / cap.raw) * 100 : 0;
         const isLocked = an.lockedToday.has(m);
-        const colors = statusColorsForPct(pct, isLocked);
+        const meter = computeModelMeterDisplay(s, cap, settings.primaryMetric, isLocked);
+        const colors = statusColorsForPct(meter.displayPct, isLocked);
 
         const capBadgeClass = cap.source.startsWith('Learned')
           ? 'asum-badge asum-badge-green'
           : cap.source === 'Custom'
             ? 'asum-badge asum-badge-amber'
             : 'asum-badge';
+
+        const subtextLeft = isLocked
+          ? useW5
+            ? `Locked at ${fmtM(s.w5Tok)} 5x (est. avg ${fmtM(cap.weighted)}) • 0 left until reset`
+            : `Locked at ${fmtM(s.rawTok)} raw (est. avg ${fmtM(cap.raw)}) • 0 left until reset`
+          : `Raw: ${fmtM(s.rawTok)} / ${fmtM(cap.raw)} (${meter.rawPct.toFixed(1)}%) • ~${fmtM(meter.remRaw)} left`;
+
+        const subtextRight = isLocked
+          ? useW5
+            ? `Raw: ${fmtM(s.rawTok)} (est. avg ${fmtM(cap.raw)})`
+            : `5x: ${fmtM(s.w5Tok)} (est. avg ${fmtM(cap.weighted)})`
+          : `5x: ${fmtM(s.w5Tok)} / ${fmtM(cap.weighted)} (${meter.w5Pct.toFixed(1)}%)`;
 
         metersCard.appendChild(
           h(
@@ -338,8 +346,13 @@ export class UsageMeterDashboard {
                 { className: 'asum-flex' },
                 h(
                   'span',
-                  { className: 'asum-mono', style: { fontWeight: '600', fontSize: '13px' } },
-                  `${pct.toFixed(1)}%`
+                  {
+                    className: 'asum-mono',
+                    style: isLocked
+                      ? { fontWeight: '600', fontSize: '13px', color: '#f28b82' }
+                      : { fontWeight: '600', fontSize: '13px' },
+                  },
+                  isLocked ? '100% · LOCKED' : `${meter.displayPct.toFixed(1)}%`
                 ),
                 isLocked
                   ? h(
@@ -380,7 +393,7 @@ export class UsageMeterDashboard {
               { className: 'asum-bar-track', style: { height: '9px' } },
               h('div', {
                 className: `asum-bar-fill ${colors.fill}`,
-                style: { width: `${Math.min(pct, 100)}%` },
+                style: { width: `${meter.barWidthPct}%` },
               })
             ),
             h(
@@ -389,12 +402,8 @@ export class UsageMeterDashboard {
                 className: 'asum-flex asum-muted asum-mono',
                 style: { justifyContent: 'space-between', marginTop: '4px' },
               },
-              h(
-                'span',
-                {},
-                `Raw: ${fmtM(s.rawTok)} / ${fmtM(cap.raw)} (${rawPct.toFixed(1)}%) • ~${fmtM(remRaw)} left`
-              ),
-              h('span', {}, `5x: ${fmtM(s.w5Tok)} / ${fmtM(cap.weighted)} (${w5Pct.toFixed(1)}%)`)
+              h('span', {}, subtextLeft),
+              h('span', {}, subtextRight)
             ),
             h(
               'div',
