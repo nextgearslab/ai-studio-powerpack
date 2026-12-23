@@ -26,6 +26,7 @@ export interface ReadableTurnTextResult {
   text: string;
   hasCodeBlocks: boolean;
   skippedCodeBlockCount: number;
+  rawLength?: number;
 }
 
 export interface TurnActionButtonState {

@@ -860,6 +860,8 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const TURN_ACTION_STYLE_CSS = `
 .aispp-turn-action-btn {
   position: static;
+  inset: auto;
+  float: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -872,6 +874,7 @@ const TURN_ACTION_STYLE_CSS = `
   border: none;
   border-radius: 9999px;
   background: transparent;
+  box-shadow: none;
   color: inherit;
   opacity: 0.72;
   cursor: pointer;
@@ -913,15 +916,6 @@ html.dark-theme .aispp-turn-action-btn.is-active,
   height: 18px;
   display: block;
   pointer-events: none;
-}
-.aispp-turn-fallback-bar {
-  position: static;
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 4px;
-  margin-top: 8px;
-  padding: 2px 0;
 }
 `;
 
@@ -988,6 +982,9 @@ function applyTurnActionButtonState(
   btn.classList.toggle('is-paused', Boolean(state.active && state.paused));
 }
 
+const TRAILING_TIMESTAMP_RE =
+  /^\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?(?:\s*[·•\-–—|]\s*\d+(?:\.\d+)?\s*(?:h|hr|hrs|m|min|mins|s|sec|secs)(?:\s+\d+(?:\.\d+)?\s*(?:m|min|mins|s|sec|secs))*)?$/i;
+
 function findTrailingTimestampChild(bar: HTMLElement): Element | null {
   const children = Array.from(bar.children);
   for (let i = children.length - 1; i >= 0; i--) {
@@ -996,11 +993,8 @@ function findTrailingTimestampChild(bar: HTMLElement): Element | null {
     if (child.tagName === 'TIME' || child.matches('[class*="timestamp"]')) {
       return child;
     }
-    const txt = (child.textContent || '').trim();
-    if (
-      child.querySelector('button') === null &&
-      /^\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?$/i.test(txt)
-    ) {
+    const txt = (child.textContent || '').replace(/\s+/g, ' ').trim();
+    if (child.querySelector('button') === null && TRAILING_TIMESTAMP_RE.test(txt)) {
       return child;
     }
     break;
@@ -1030,10 +1024,31 @@ function isOwnTurnMutationNode(node: Node, actionId: string): boolean {
   return false;
 }
 
+function resolveOuterModelTurn(el: Element): Element {
+  for (const selector of [
+    'ms-chat-turn',
+    '[data-turn-role="Model"]',
+    '.chat-turn-container.model, .model-prompt-container',
+  ]) {
+    const match = el.closest(selector);
+    if (match) {
+      let top: Element = match;
+      let parent = top.parentElement?.closest(selector) ?? null;
+      while (parent) {
+        top = parent;
+        parent = top.parentElement?.closest(selector) ?? null;
+      }
+      return top;
+    }
+  }
+  return el;
+}
+
 /**
  * Observes AI Studio model turns and injects/updates a single deduplicated,
- * native-matching icon button on every model turn's action bar.
- * Returns a handle with `refresh()` and clean `dispose()`.
+ * native-matching inline icon button inside each canonical model turn's real
+ * bottom footer action bar (never headers, Thought blocks, code blocks, or
+ * floating side-margin bars). Returns a handle with `refresh()` and `dispose()`.
  */
 export function mountModelTurnActionButtons(
   opts: TurnActionMountOptions
@@ -1044,6 +1059,7 @@ export function mountModelTurnActionButtons(
   let syncTimerId = -1;
   let domReadyListener: (() => void) | null = null;
   let styleEl: HTMLStyleElement | null = null;
+  const ownedBtns = new WeakSet<HTMLButtonElement>();
 
   const ensureStyle = () => {
     if (disposed) return;
@@ -1067,50 +1083,39 @@ export function mountModelTurnActionButtons(
     if (disposed) return;
     ensureStyle();
 
+    // Always remove any stale legacy fallback bars so nothing ever floats mid-turn
+    document
+      .querySelectorAll(`[data-aispp-turn-fallback-bar="${actionId}"]`)
+      .forEach((el) => el.remove());
+
     const turns = findModelTurns();
+    const validBtns = new Set<HTMLButtonElement>();
+
     for (const turn of turns) {
-      const turnRoot = turn.closest('ms-chat-turn') || turn;
+      const turnRoot = resolveOuterModelTurn(turn);
       const existingBtns = Array.from(
         turnRoot.querySelectorAll<HTMLButtonElement>(`button[data-aispp-turn-action="${actionId}"]`)
       );
 
-      let btn: HTMLButtonElement | null = existingBtns[0] ?? null;
-      // Remove any stray duplicates created by Angular template cloning/rehydration
-      for (let i = 1; i < existingBtns.length; i++) {
-        existingBtns[i].remove();
+      const nativeBar = findModelTurnActionBar(turnRoot);
+      if (!nativeBar) {
+        // Never attach to headers, Thought blocks, code blocks, or synthetic floating bars
+        for (const stale of existingBtns) {
+          stale.remove();
+        }
+        continue;
       }
 
-      const nativeBar = findModelTurnActionBar(turn);
-      let targetBar: HTMLElement | null = nativeBar;
-
-      if (nativeBar) {
-        // Remove any previously injected fallback bar now that the native bar exists
-        const staleFallback = turnRoot.querySelector<HTMLElement>(
-          `[data-aispp-turn-fallback-bar="${actionId}"]`
-        );
-        if (staleFallback) {
-          if (btn && staleFallback.contains(btn)) {
-            nativeBar.appendChild(btn);
-          }
-          staleFallback.remove();
+      // Only reuse a button created by this live mount instance (with a bound click handler);
+      // discard stale/cloned nodes left behind by reloads or Angular template cloning.
+      let btn: HTMLButtonElement | null = null;
+      for (const candidate of existingBtns) {
+        if (!btn && ownedBtns.has(candidate)) {
+          btn = candidate;
+        } else {
+          candidate.remove();
         }
-      } else {
-        // Only mount a subtle fallback bar if the turn has actual rendered text
-        const hasText = (turn.textContent || '').trim().length > 0;
-        if (!hasText) continue;
-        let fallback = turnRoot.querySelector<HTMLElement>(
-          `[data-aispp-turn-fallback-bar="${actionId}"]`
-        );
-        if (!fallback) {
-          fallback = document.createElement('div');
-          fallback.className = 'aispp-turn-fallback-bar';
-          fallback.setAttribute('data-aispp-turn-fallback-bar', actionId);
-          turnRoot.appendChild(fallback);
-        }
-        targetBar = fallback;
       }
-
-      if (!targetBar) continue;
 
       if (!btn) {
         btn = document.createElement('button');
@@ -1119,15 +1124,25 @@ export function mountModelTurnActionButtons(
         btn.setAttribute('data-aispp-turn-action', actionId);
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
-          const liveTurn = btn!.closest('ms-chat-turn') || turnRoot;
+          const liveTurn = resolveOuterModelTurn(btn!);
           onClick(liveTurn, btn!);
         });
+        ownedBtns.add(btn);
       }
 
-      insertActionButtonIntoBar(targetBar, btn);
-
+      insertActionButtonIntoBar(nativeBar, btn);
+      validBtns.add(btn);
       applyTurnActionButtonState(btn, getState(turnRoot));
     }
+
+    // Remove any orphaned / stale buttons outside canonical model turn footer bars
+    document
+      .querySelectorAll<HTMLButtonElement>(`button[data-aispp-turn-action="${actionId}"]`)
+      .forEach((btn) => {
+        if (!validBtns.has(btn)) {
+          btn.remove();
+        }
+      });
   };
 
   const scheduleSync = () => {

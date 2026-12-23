@@ -633,6 +633,10 @@ export function isMicActive(
   return fallbackKnown;
 }
 
+function filterOutermost(elements: Element[]): Element[] {
+  return elements.filter((el) => !elements.some((other) => other !== el && other.contains(el)));
+}
+
 export function findModelTurns(): Element[] {
   let turns = Array.from(document.querySelectorAll('ms-chat-turn')).filter((t) => {
     if (isOwnUiNode(t)) return false;
@@ -641,16 +645,18 @@ export function findModelTurns(): Element[] {
         (t.getAttribute('data-turn-role') || '').toLowerCase() === 'model'
     );
   });
-  if (turns.length > 0) return turns;
+  if (turns.length > 0) return filterOutermost(turns);
 
   turns = Array.from(document.querySelectorAll('[data-turn-role="Model"]')).filter(
     (t) => !isOwnUiNode(t)
   );
-  if (turns.length > 0) return turns;
+  if (turns.length > 0) return filterOutermost(turns);
 
-  return Array.from(
-    document.querySelectorAll('.chat-turn-container.model, .model-prompt-container')
-  ).filter((t) => !isOwnUiNode(t));
+  return filterOutermost(
+    Array.from(
+      document.querySelectorAll('.chat-turn-container.model, .model-prompt-container')
+    ).filter((t) => !isOwnUiNode(t))
+  );
 }
 
 const BOTTOM_ACTION_BAR_SELECTORS = [
@@ -661,12 +667,30 @@ const BOTTOM_ACTION_BAR_SELECTORS = [
   '.turn-footer',
   '[class*="footer-actions"]',
   '[class*="bottom-actions"]',
-  '[class*="turn-actions"]',
-  '[class*="actions-container"]',
 ] as const;
 
 const FLOATING_SIDE_BAR_SELECTOR =
   'ms-chat-turn-options, [class*="turn-options"], [class*="hover-actions"], [class*="floating-actions"], [class*="side-actions"]';
+
+const TURN_HEADER_SELECTOR =
+  '.author-label, [class*="turn-header"], [class*="author-info"], [class*="role-label"]';
+
+const FEEDBACK_BUTTON_RE =
+  /(?:^|[^a-z])(good[\s_-]*response|bad[\s_-]*response|thumbs?[\s_-]*(?:up|down)(?:_[a-z]+)*|upvote|downvote|helpful|unhelpful)(?:[^a-z]|$)/i;
+
+const FOOTER_NON_FEEDBACK_RE =
+  /(?:^|[^a-z])(more[\s_-]*options|more_vert|more_horiz|content_copy|copy|rerun|re-run|regenerate|edit)(?:[^a-z]|$)/i;
+
+const FOOTER_PROSE_OR_CODE_SELECTOR =
+  'p, ul, ol, h1, h2, h3, h4, h5, h6, table, blockquote, ms-text-chunk, ms-cmark-node, ms-thought-chunk, ms-code-block, pre';
+
+const NEGATED_OR_STATE_CLASS_PREFIX_RE = /(?:^|[\s_-])(?:has|with|no|show|hide|is)-/i;
+
+function hasStructuralClass(el: Element, pattern: RegExp): boolean {
+  const cls = typeof el.className === 'string' ? el.className : '';
+  if (!cls) return false;
+  return cls.split(/\s+/).some((token) => pattern.test(token) && !NEGATED_OR_STATE_CLASS_PREFIX_RE.test(token));
+}
 
 function isInsideCodeOrThought(el: Element, turnRoot: Element): boolean {
   let cur: Element | null = el;
@@ -675,8 +699,7 @@ function isInsideCodeOrThought(el: Element, turnRoot: Element): boolean {
     if (tag === 'MS-CODE-BLOCK' || tag === 'PRE' || tag === 'MS-THOUGHT-CHUNK') {
       return true;
     }
-    const cls = typeof cur.className === 'string' ? cur.className : '';
-    if (/\bcode-block\b|\bthought-(?:chunk|container|panel)\b/i.test(cls)) {
+    if (hasStructuralClass(cur, /^(?:code-block|thought-(?:chunk|container|panel))$/i)) {
       return true;
     }
     if (tag === 'MAT-EXPANSION-PANEL') {
@@ -691,12 +714,38 @@ function isInsideCodeOrThought(el: Element, turnRoot: Element): boolean {
   return false;
 }
 
+function isInsideTurnHeader(el: Element, turnRoot: Element): boolean {
+  let cur: Element | null = el;
+  while (cur && cur !== turnRoot) {
+    if (cur.matches(TURN_HEADER_SELECTOR) && !hasFeedbackButtons(cur)) {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function containsProseOrCode(el: Element): boolean {
+  return Boolean(el.querySelector(FOOTER_PROSE_OR_CODE_SELECTOR));
+}
+
 function getButtonActionMeta(btn: HTMLButtonElement): string {
+  const iconParts = Array.from(
+    btn.querySelectorAll('mat-icon, .material-symbols-outlined, .material-symbols-rounded, .material-icons')
+  )
+    .map((n) => n.textContent || '')
+    .filter(Boolean);
+
   return [
     btn.getAttribute('aria-label'),
     btn.getAttribute('title'),
     btn.getAttribute('mattooltip'),
     btn.getAttribute('data-tooltip'),
+    btn.getAttribute('data-test-id'),
+    btn.getAttribute('data-testid'),
+    btn.getAttribute('name'),
+    typeof btn.className === 'string' ? btn.className : '',
+    ...iconParts,
     btn.textContent,
   ]
     .filter(Boolean)
@@ -706,9 +755,19 @@ function getButtonActionMeta(btn: HTMLButtonElement): string {
     .toLowerCase();
 }
 
+function isFeedbackButton(btn: HTMLButtonElement): boolean {
+  return FEEDBACK_BUTTON_RE.test(getButtonActionMeta(btn));
+}
+
 function hasFeedbackButtons(container: Element): boolean {
   return Array.from(container.querySelectorAll<HTMLButtonElement>('button')).some((btn) =>
-    /\b(good response|bad response|thumb_up|thumb_down)\b/.test(getButtonActionMeta(btn))
+    isFeedbackButton(btn)
+  );
+}
+
+function hasFooterCompanionAction(container: Element): boolean {
+  return Array.from(container.querySelectorAll<HTMLButtonElement>('button')).some(
+    (btn) => !isOwnUiNode(btn) && !btn.hasAttribute('data-aispp-turn-action') && FOOTER_NON_FEEDBACK_RE.test(getButtonActionMeta(btn))
   );
 }
 
@@ -718,7 +777,11 @@ function isFloatingSideOptionsBar(el: Element, turnRoot: Element): boolean {
     if (cur.matches(FLOATING_SIDE_BAR_SELECTOR) && !hasFeedbackButtons(cur)) {
       return true;
     }
-    if (cur instanceof HTMLElement && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    if (
+      cur instanceof HTMLElement &&
+      typeof window !== 'undefined' &&
+      typeof window.getComputedStyle === 'function'
+    ) {
       const pos = window.getComputedStyle(cur).position;
       if ((pos === 'absolute' || pos === 'fixed') && !hasFeedbackButtons(cur)) {
         return true;
@@ -729,95 +792,106 @@ function isFloatingSideOptionsBar(el: Element, turnRoot: Element): boolean {
   return false;
 }
 
+function getNativeButtonsIn(el: Element): HTMLButtonElement[] {
+  return Array.from(el.querySelectorAll<HTMLButtonElement>('button')).filter(
+    (b) => !isOwnUiNode(b) && !b.hasAttribute('data-aispp-turn-action')
+  );
+}
+
 function resolveBottomActionRow(btn: HTMLButtonElement, root: Element): HTMLElement | null {
   const explicitFooter = btn.closest<HTMLElement>(BOTTOM_ACTION_BAR_SELECTORS.join(', '));
   let cur: HTMLElement | null = btn.parentElement;
+  let bestCandidate: HTMLElement | null = null;
 
-  // Walk out of single-button wrappers (e.g. <ms-icon-button> or tooltip <span>) to the shared action row
-  for (let depth = 0; depth < 3 && cur && cur !== root && root.contains(cur); depth++) {
-    if (cur === explicitFooter) return cur;
-    const siblingNativeBtns = Array.from(cur.querySelectorAll<HTMLButtonElement>('button')).filter(
-      (b) => !isOwnUiNode(b) && !b.hasAttribute('data-aispp-turn-action')
-    );
+  // Walk out of single-button or feedback-only wrappers (e.g. <ms-icon-button>, <ms-feedback>)
+  // to the inline bottom action bar row containing Edit/Rerun/Copy/More/ThumbsUp/ThumbsDown.
+  for (let depth = 0; depth < 6 && cur && cur !== root && root.contains(cur); depth++) {
+    if (containsProseOrCode(cur) || isInsideCodeOrThought(cur, root) || isInsideTurnHeader(cur, root)) {
+      break;
+    }
+    if (isFloatingSideOptionsBar(cur, root)) {
+      break;
+    }
+
+    const nativeBtns = getNativeButtonsIn(cur);
     const hasTimestamp = Boolean(cur.querySelector('time, [class*="timestamp"]'));
-    if (siblingNativeBtns.length >= 2 || hasTimestamp) {
-      if (!isFloatingSideOptionsBar(cur, root)) return cur;
-      break;
+    const hasFeedback = hasFeedbackButtons(cur);
+    const hasCompanion = hasFooterCompanionAction(cur);
+
+    if (cur === explicitFooter) {
+      return cur;
     }
-    if (cur.parentElement && root.contains(cur.parentElement) && cur.parentElement !== root) {
-      cur = cur.parentElement;
-    } else {
-      break;
+
+    if (nativeBtns.length >= 2 || hasTimestamp) {
+      if (hasFeedback && hasCompanion) {
+        return cur;
+      }
+      if (!bestCandidate) {
+        bestCandidate = cur;
+      }
     }
+
+    cur = cur.parentElement;
   }
 
   if (
     explicitFooter &&
     root.contains(explicitFooter) &&
+    !containsProseOrCode(explicitFooter) &&
     !isInsideCodeOrThought(explicitFooter, root) &&
+    !isInsideTurnHeader(explicitFooter, root) &&
     !isFloatingSideOptionsBar(explicitFooter, root)
   ) {
     return explicitFooter;
   }
 
-  if (
-    btn.parentElement &&
-    root.contains(btn.parentElement) &&
-    btn.parentElement !== root &&
-    !isFloatingSideOptionsBar(btn.parentElement, root)
-  ) {
-    return btn.parentElement;
-  }
-
-  return null;
+  return bestCandidate;
 }
 
 export function findModelTurnActionBar(turnEl: Element | null): HTMLElement | null {
   if (!turnEl || isOwnUiNode(turnEl)) return null;
-  const root = turnEl.closest('ms-chat-turn') || turnEl;
+  const outer = turnEl.closest('ms-chat-turn');
+  const root = outer || turnEl;
 
   const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('button')).filter((btn) => {
     if (isOwnUiNode(btn)) return false;
     if (btn.hasAttribute('data-aispp-turn-action')) return false;
     if (isInsideCodeOrThought(btn, root)) return false;
+    if (isInsideTurnHeader(btn, root)) return false;
     return true;
   });
 
-  // 1. Highest priority: bottom feedback controls (Good/Bad response, thumb_up/thumb_down)
-  // Scanning backwards ensures we target the turn's bottom action bar, never a side hover menu.
+  // 1. Highest priority: real bottom feedback controls (thumb_up/thumb_down, Thumbs up/down, Good/Bad response)
+  // Scanning backwards ensures we target the turn's bottom footer bar, never a header or side hover menu.
   for (let i = buttons.length - 1; i >= 0; i--) {
-    const meta = getButtonActionMeta(buttons[i]);
-    if (/\b(good response|bad response|thumb_up|thumb_down)\b/.test(meta)) {
+    if (isFeedbackButton(buttons[i])) {
       const row = resolveBottomActionRow(buttons[i], root);
       if (row) return row;
     }
   }
 
-  // 2. Explicit bottom footer containers (skipping floating right-margin ms-chat-turn-options)
+  // 2. Explicit bottom footer containers only (never generic .actions-container / turn-options)
   for (const sel of BOTTOM_ACTION_BAR_SELECTORS) {
     const candidates = Array.from(root.querySelectorAll<HTMLElement>(sel));
     for (let i = candidates.length - 1; i >= 0; i--) {
       const el = candidates[i];
       if (isOwnUiNode(el) || el.hasAttribute('data-aispp-turn-fallback-bar')) continue;
-      if (isInsideCodeOrThought(el, root)) continue;
+      if (containsProseOrCode(el) || isInsideCodeOrThought(el, root) || isInsideTurnHeader(el, root)) {
+        continue;
+      }
       if (isFloatingSideOptionsBar(el, root)) continue;
       return el;
     }
   }
 
-  // 3. Bottom-most non-floating Copy / More / Rerun button (excluding side hover option bars)
+  // 3. Bottom-most non-floating, non-header Copy / More / Rerun / Edit row with at least 2 native buttons
   for (let i = buttons.length - 1; i >= 0; i--) {
     const btn = buttons[i];
     if (isFloatingSideOptionsBar(btn, root)) continue;
     const meta = getButtonActionMeta(btn);
-    if (
-      /\b(more options|more_vert|more_horiz|copy|content_copy|rerun|re-run|regenerate)\b/.test(
-        meta
-      ) ||
-      meta === '⋮'
-    ) {
+    if (FOOTER_NON_FEEDBACK_RE.test(meta) || meta === '⋮') {
       const row = resolveBottomActionRow(btn, root);
-      if (row) return row;
+      if (row && getNativeButtonsIn(row).length >= 2) return row;
     }
   }
 

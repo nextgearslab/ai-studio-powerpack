@@ -214,6 +214,12 @@ function isCodeBlockContainer(el: Element): boolean {
   );
 }
 
+function isTurnWrapper(el: Element): boolean {
+  return Boolean(
+    el.querySelector('ms-code-block, ms-turn-footer, [class*="turn-footer"], .chat-turn-footer, .turn-footer')
+  );
+}
+
 /**
  * Removes thought panels, grounding/source bars, and UI chrome WITHOUT deleting
  * reply prose or collapsible code-block cards (AI Studio wraps `ms-code-block`
@@ -250,15 +256,55 @@ export function stripResponseJunk(root: Element): void {
   root.querySelectorAll(EXPLICIT_JUNK_SELECTORS.join(',')).forEach((el) => {
     if (!root.contains(el)) return;
     if (isCodeBlockContainer(el)) return;
+
+    const tag = el.tagName;
+    const isExplicitThoughtTag = tag === 'MS-THOUGHT-CHUNK';
+    const isExplicitGroundingTag =
+      tag === 'MS-GROUNDING-SOURCES' ||
+      tag === 'MS-SEARCH-ENTRY-POINT' ||
+      tag === 'MS-SEARCH-SUGGESTIONS' ||
+      tag === 'MS-GROUNDING-ATTRIBUTIONS' ||
+      tag === 'MS-WEB-SEARCH-RESULTS' ||
+      tag === 'MS-SOURCE-CHIPS' ||
+      tag === 'MS-GROUNDING-CHUNK';
+
+    // Guard class/attribute-based thought selectors against accidentally matching whole-turn wrappers
+    if (
+      !isExplicitThoughtTag &&
+      el.matches('[class*="thought-chunk"], [class*="thought-container"], [class*="thought-panel"], [data-test-id*="thought" i]')
+    ) {
+      if (isTurnWrapper(el)) return;
+      el.remove();
+      return;
+    }
+
+    // Guard class-based grounding/source selectors against deleting containers that wrap prose or code
+    if (
+      !isExplicitGroundingTag &&
+      el.matches(
+        '[class*="grounding-source"], [class*="grounding-attribution"], [class*="grounding-chip"], [class*="grounding-carousel"], [class*="grounding-card"], [class*="search-entry-point"], [class*="search-suggestion"], [class*="search-chip"], [class*="source-chip"], [class*="sources-container"], [class*="sources-list"], [class*="web-search-queries"], [class*="citation-chip"], [class*="citation-pill"], [class*="citation-badge"], [class*="citation-number"], [class*="citation-link"], [class*="citation-list"], [class*="citation-source"]'
+      )
+    ) {
+      if (containsSubstantiveProseOrCode(el)) return;
+      el.remove();
+      return;
+    }
+
     el.remove();
   });
 
-  // 4. Remove generic thought elements ONLY if they do not wrap prose or code blocks
+  // 4. Remove generic thought elements ONLY if they do not wrap a full turn / code blocks / footer
   Array.from(root.querySelectorAll('[class*="thought"]')).forEach((el) => {
     if (!root.contains(el)) return;
+    if (el.tagName === 'MS-THOUGHT-CHUNK') {
+      el.remove();
+      return;
+    }
+    if (isTurnWrapper(el)) return;
     if (
-      el.tagName === 'MS-THOUGHT-CHUNK' ||
-      el.matches('[class*="thought-chunk"], [class*="thought-container"], [class*="thought-panel"], [data-test-id*="thought" i]')
+      el.matches(
+        '[class*="thought-chunk"], [class*="thought-container"], [class*="thought-panel"], [data-test-id*="thought" i]'
+      )
     ) {
       el.remove();
       return;
@@ -765,9 +811,43 @@ export function extractMarkdownFromRpcPayload(rawText: string): string {
   return unwrapSingleFencedBlock(protoChunks.join(''));
 }
 
-export function extractResponseMarkdown(turnEl: Element | null): string {
-  if (!turnEl) return '';
-  const clone = turnEl.cloneNode(true) as Element;
+const FENCED_CODE_BLOCK_RE =
+  /(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n(?:([\s\S]*?)\n)?[ \t]*\2[ \t]*(?=\n|$)/g;
+
+function resolveCanonicalTurnRoot(turnEl: Element): Element {
+  for (const selector of [
+    'ms-chat-turn',
+    '[data-turn-role="Model"]',
+    '.chat-turn-container.model, .model-prompt-container',
+  ]) {
+    const match = turnEl.closest(selector);
+    if (match) {
+      let top: Element = match;
+      let parent = top.parentElement?.closest(selector) ?? null;
+      while (parent) {
+        top = parent;
+        parent = top.parentElement?.closest(selector) ?? null;
+      }
+      return top;
+    }
+  }
+  return turnEl;
+}
+
+interface CleanTurnMarkdownResult {
+  markdown: string;
+  hasCodeBlocks: boolean;
+  codeBlockCount: number;
+  singleCodeBlockUnwrapped: string | null;
+}
+
+/**
+ * Shared full-turn extraction pipeline used by both `extractResponseMarkdown`
+ * (handoff-workflow) and `extractReadableTurnText` (read-aloud).
+ */
+function serializeCleanTurnMarkdown(turnEl: Element): CleanTurnMarkdownResult {
+  const rootEl = resolveCanonicalTurnRoot(turnEl);
+  const clone = rootEl.cloneNode(true) as Element;
 
   // Capture code-block header language hints BEFORE stripping header chrome
   const preHints = new Map<Element, string>();
@@ -780,8 +860,10 @@ export function extractResponseMarkdown(turnEl: Element | null): string {
   // while preserving collapsible code-block cards (mat-expansion-panel wrapping pre/code).
   stripResponseJunk(clone);
 
-  // Fast path: single prominent fenced code block with NO non-chrome content outside it
   const codeBlocks = collectOutermostCodeBlocks(clone);
+  const hasCodeBlocks = codeBlocks.length > 0;
+  let singleCodeBlockUnwrapped: string | null = null;
+
   if (codeBlocks.length === 1) {
     const blockEl = codeBlocks[0];
     const blockText = readCodeElementText(blockEl).trim();
@@ -798,83 +880,99 @@ export function extractResponseMarkdown(turnEl: Element | null): string {
       const outsideClean = stripLeadingTrailingChromeLines(outsideRaw);
 
       if (outsideClean.length === 0 || isTimestampOrChromeOnly(outsideClean)) {
-        return unwrapSingleFencedBlock(blockText);
+        singleCodeBlockUnwrapped = unwrapSingleFencedBlock(blockText);
       }
     }
   }
 
-  // Fallback: serialize full cleaned response body in order (preserves sibling prose/blocks)
+  // Serialize full cleaned response body in order (preserves sibling prose, inline code & fenced blocks)
   const serialized = Array.from(clone.childNodes)
     .map((child) => serializeBlock(child, preHints))
     .join('');
   const collapsed = serialized.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   const scrubbed = stripLeadingTrailingChromeLines(collapsed);
-  if (!scrubbed || isTimestampOrChromeOnly(scrubbed)) return '';
-  return unwrapSingleFencedBlock(scrubbed);
+
+  return {
+    markdown: !scrubbed || isTimestampOrChromeOnly(scrubbed) ? '' : scrubbed,
+    hasCodeBlocks,
+    codeBlockCount: codeBlocks.length,
+    singleCodeBlockUnwrapped,
+  };
+}
+
+export function extractResponseMarkdown(turnEl: Element | null): string {
+  if (!turnEl) return '';
+  const result = serializeCleanTurnMarkdown(turnEl);
+  if (result.singleCodeBlockUnwrapped !== null) {
+    return result.singleCodeBlockUnwrapped;
+  }
+  return result.markdown ? unwrapSingleFencedBlock(result.markdown) : '';
 }
 
 /**
- * Extracts clean, readable structured text from a specific model turn element,
- * explicitly excluding Thought/reasoning panels, timestamps, UI badges,
- * action bars, and code-block copy headers.
+ * Extracts clean, readable structured text from a canonical model turn element
+ * by reusing the exact same `serializeCleanTurnMarkdown` pipeline as `handoff-workflow`.
+ * When `skipCodeBlocks` is true, strips ONLY fenced code blocks — never inline `` `code` ``,
+ * sibling paragraphs, or the turn container.
  */
 export function extractReadableTurnText(
   turnEl: Element | null,
   opts: ReadableTurnTextOptions = {}
 ): ReadableTurnTextResult {
   if (!turnEl) {
-    return { text: '', hasCodeBlocks: false, skippedCodeBlockCount: 0 };
+    return { text: '', hasCodeBlocks: false, skippedCodeBlockCount: 0, rawLength: 0 };
   }
 
   const skipCodeBlocks = opts.skipCodeBlocks ?? true;
   const announceSkippedCode = opts.announceSkippedCode ?? false;
 
-  // Always scope to the full model turn root so we never extract an empty sub-container
-  const rootEl = turnEl.closest('ms-chat-turn') || turnEl;
-  const clone = rootEl.cloneNode(true) as Element;
+  const extracted = serializeCleanTurnMarkdown(turnEl);
+  const rawMarkdown = extracted.markdown;
+  const rawLength = rawMarkdown.length;
 
-  // Strip thought panels, grounding/source rows, timestamps, badges, buttons, icons, and code block chrome headers
-  stripResponseJunk(clone);
-
-  const codeBlocks = collectOutermostCodeBlocks(clone);
-  const hasCodeBlocks = codeBlocks.length > 0;
-  let skippedCodeBlockCount = 0;
-
-  for (const block of codeBlocks) {
-    if (skipCodeBlocks) {
-      skippedCodeBlockCount++;
-      if (announceSkippedCode) {
-        const notice = document.createElement('p');
-        notice.textContent = 'Code block skipped.';
-        block.replaceWith(notice);
-      } else {
-        block.remove();
-      }
-    } else {
-      const codeBody = readCodeElementText(block).trim();
-      if (codeBody) {
-        const para = document.createElement('p');
-        para.textContent = codeBody;
-        block.replaceWith(para);
-      } else {
-        block.remove();
-      }
-    }
+  if (!rawMarkdown) {
+    return {
+      text: '',
+      hasCodeBlocks: extracted.hasCodeBlocks,
+      skippedCodeBlockCount: 0,
+      rawLength: 0,
+    };
   }
 
-  const serialized = Array.from(clone.childNodes)
-    .map((child) => serializeBlock(child))
-    .join('');
-  const collapsed = serialized.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  let fencedCount = 0;
+  const processed = rawMarkdown.replace(
+    FENCED_CODE_BLOCK_RE,
+    (_m, lead: string, _fence: string, body: string | undefined) => {
+      fencedCount++;
+      if (skipCodeBlocks) {
+        return announceSkippedCode ? `${lead}Code block skipped.\n` : `${lead}\n`;
+      }
+      const trimmedBody = (body ?? '').trim();
+      return trimmedBody ? `${lead}${trimmedBody}\n` : `${lead}\n`;
+    }
+  );
+
+  // If the entire reply was a single unwrapped fenced block (no surrounding prose)
+  const skippedCodeBlockCount = skipCodeBlocks
+    ? Math.max(fencedCount, extracted.singleCodeBlockUnwrapped !== null ? 1 : 0)
+    : 0;
+
+  const collapsed = processed.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   const scrubbed = stripLeadingTrailingChromeLines(collapsed);
 
   if (!scrubbed || isTimestampOrChromeOnly(scrubbed)) {
-    return { text: '', hasCodeBlocks, skippedCodeBlockCount };
+    return {
+      text: '',
+      hasCodeBlocks: extracted.hasCodeBlocks || fencedCount > 0,
+      skippedCodeBlockCount,
+      rawLength,
+    };
   }
 
   return {
     text: scrubbed,
-    hasCodeBlocks,
+    hasCodeBlocks: extracted.hasCodeBlocks || fencedCount > 0,
     skippedCodeBlockCount,
+    rawLength,
   };
 }

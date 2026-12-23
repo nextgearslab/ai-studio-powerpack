@@ -328,6 +328,13 @@ class ReadAloudController {
     });
 
     const chunks = chunkTextForReadAloud(normalized);
+    ctx.logger.debug('Extracted turn for read-aloud:', {
+      rawLength: extracted.rawLength ?? extracted.text.length,
+      afterStripLength: normalized.length,
+      hasCodeBlocks: extracted.hasCodeBlocks,
+      skippedCodeBlockCount: extracted.skippedCodeBlockCount,
+      chunkCount: chunks.length,
+    });
     if (chunks.length === 0) {
       const msg =
         extracted.skippedCodeBlockCount > 0

@@ -229,14 +229,15 @@ export function normalizeMarkdownForSpeech(
 
   let text = input.replace(/\r\n/g, '\n');
 
-  // 1. Handle fenced code blocks (``` or ~~~)
+  // 1. Handle fenced code blocks (``` or ~~~, including empty blocks)
   text = text.replace(
-    /(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n[ \t]*\2[ \t]*(?=\n|$)/g,
-    (_m, lead: string, _fence: string, body: string) => {
+    /(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n(?:([\s\S]*?)\n)?[ \t]*\2[ \t]*(?=\n|$)/g,
+    (_m, lead: string, _fence: string, body: string | undefined) => {
       if (skipCodeBlocks) {
         return announceSkippedCode ? `${lead}Code block skipped.\n` : `${lead}\n`;
       }
-      return `${lead}${body.trim()}\n`;
+      const trimmedBody = (body ?? '').trim();
+      return trimmedBody ? `${lead}${trimmedBody}\n` : `${lead}\n`;
     }
   );
 

@@ -1020,4 +1020,217 @@ describe('read-aloud plugin lifecycle & DOM integration', () => {
       vi.useRealTimers();
     }
   });
+
+  it('regression: injects exactly 1 button in the real bottom footer bar (never header/Thought/floating margin) and reads full reply skipping Thought + fenced <> Text block', async () => {
+    vi.useFakeTimers();
+    try {
+      // Exact nested DOM shape from 2026-12-23 live bug report:
+      // - Outer ms-chat-turn with nested [data-turn-role="Model"] wrapper
+      // - Header: "Model · 3:32 PM" inside .turn-header + .actions-container
+      // - Floating side ms-chat-turn-options positioned absolutely in middle-right margin
+      // - Nested ms-thought-chunk ("Thought")
+      // - Multiple paragraphs + bullet list + inline <code> chips
+      // - Nested ms-code-block ("<> Text" + <pre><code>...</code></pre>)
+      // - Final paragraph
+      // - Bottom footer action bar: [Edit] [Rerun] [Copy] [More] [thumb_up_off_alt] [thumb_down_off_alt]  3:32 PM · 16.0s
+      const outerTurn = document.createElement('ms-chat-turn');
+      const outerContainer = document.createElement('div');
+      outerContainer.className = 'chat-turn-container model has-thought-panel';
+      outerContainer.setAttribute('data-turn-role', 'Model');
+
+      const headerActions = document.createElement('div');
+      headerActions.className = 'actions-container turn-header';
+      const authorLabel = document.createElement('span');
+      authorLabel.className = 'author-label';
+      authorLabel.textContent = 'Model · 3:32 PM';
+      const headerMoreBtn = document.createElement('button');
+      headerMoreBtn.setAttribute('aria-label', 'More options');
+      headerMoreBtn.textContent = 'more_vert';
+      headerActions.append(authorLabel, headerMoreBtn);
+
+      const floatingSideBar = document.createElement('ms-chat-turn-options');
+      floatingSideBar.style.position = 'absolute';
+      const sideCopyBtn = document.createElement('button');
+      sideCopyBtn.setAttribute('aria-label', 'Copy');
+      sideCopyBtn.textContent = 'content_copy';
+      floatingSideBar.appendChild(sideCopyBtn);
+
+      // Nested inner model-role container (must NOT cause a 2nd button)
+      const nestedContent = document.createElement('div');
+      nestedContent.setAttribute('data-turn-role', 'Model');
+      nestedContent.className = 'model-prompt-container';
+
+      const thoughtChunk = document.createElement('ms-thought-chunk');
+      const thoughtPanel = document.createElement('mat-expansion-panel');
+      const thoughtHeader = document.createElement('mat-expansion-panel-header');
+      thoughtHeader.textContent = 'Thought';
+      const thoughtBody = document.createElement('p');
+      thoughtBody.textContent = 'Internal chain of thought that must never be read aloud.';
+      thoughtPanel.append(thoughtHeader, thoughtBody);
+      thoughtChunk.appendChild(thoughtPanel);
+
+      const p1 = document.createElement('p');
+      p1.textContent = 'Great idea — super clean way to tell old handoff chats apart in your History sidebar.';
+
+      const p2 = document.createElement('p');
+      const codePrefix = document.createElement('code');
+      codePrefix.textContent = '[TRANSFERRED]';
+      p2.append(
+        document.createTextNode('One nice detail: make the prefix editable, default '),
+        codePrefix,
+        document.createTextNode(', and skip if already prefixed [11][13].')
+      );
+
+      const ul = document.createElement('ul');
+      const li1 = document.createElement('li');
+      const li1Code = document.createElement('code');
+      li1Code.textContent = 'handoff-workflow';
+      li1.append(document.createTextNode('Model: Gemini Helium across adapter and '), li1Code, document.createTextNode('.'));
+      const li2 = document.createElement('li');
+      li2.textContent = 'Chat: New chat.';
+      const li3 = document.createElement('li');
+      li3.textContent = 'Screenshots: No.';
+      ul.append(li1, li2, li3);
+
+      const codeBlock = document.createElement('ms-code-block');
+      const codeHdr = document.createElement('header');
+      codeHdr.textContent = '<> Text';
+      const codeCopyBtn = document.createElement('button');
+      codeCopyBtn.setAttribute('aria-label', 'Copy code');
+      codeCopyBtn.textContent = 'content_copy';
+      codeHdr.appendChild(codeCopyBtn);
+      const pre = document.createElement('pre');
+      const codeEl = document.createElement('code');
+      codeEl.textContent = 'Add an optional rename-chat prefix toggle.\nDO NOT read this block aloud.';
+      pre.appendChild(codeEl);
+      codeBlock.append(codeHdr, pre);
+
+      const p3 = document.createElement('p');
+      p3.textContent = 'Once Antigravity finishes, reload the extension and refresh AI Studio.';
+
+      nestedContent.append(thoughtChunk, p1, p2, ul, codeBlock, p3);
+
+      // Real bottom footer action bar with nested feedback wrapper & compound timestamp
+      const footerBar = document.createElement('div');
+      footerBar.className = 'bottom-row';
+      const editBtn = document.createElement('button');
+      editBtn.setAttribute('aria-label', 'Edit');
+      editBtn.textContent = 'edit';
+      const rerunBtn = document.createElement('button');
+      rerunBtn.setAttribute('aria-label', 'Rerun');
+      rerunBtn.textContent = 'auto_awesome';
+      const copyBtn = document.createElement('button');
+      copyBtn.setAttribute('aria-label', 'Copy');
+      copyBtn.textContent = 'content_copy';
+      const moreBtn = document.createElement('button');
+      moreBtn.setAttribute('aria-label', 'More options');
+      moreBtn.textContent = 'more_vert';
+      const feedbackWrap = document.createElement('div');
+      feedbackWrap.className = 'feedback-buttons';
+      const thumbUpBtn = document.createElement('button');
+      thumbUpBtn.setAttribute('aria-label', 'Thumbs up');
+      const thumbUpIcon = document.createElement('mat-icon');
+      thumbUpIcon.textContent = 'thumb_up_off_alt';
+      thumbUpBtn.appendChild(thumbUpIcon);
+      const thumbDownBtn = document.createElement('button');
+      thumbDownBtn.setAttribute('aria-label', 'Thumbs down');
+      const thumbDownIcon = document.createElement('mat-icon');
+      thumbDownIcon.textContent = 'thumb_down_off_alt';
+      thumbDownBtn.appendChild(thumbDownIcon);
+      feedbackWrap.append(thumbUpBtn, thumbDownBtn);
+      const footerTime = document.createElement('span');
+      footerTime.textContent = '3:32 PM · 16.0s';
+      footerBar.append(editBtn, rerunBtn, copyBtn, moreBtn, feedbackWrap, footerTime);
+
+      outerContainer.append(headerActions, floatingSideBar, nestedContent, footerBar);
+      outerTurn.appendChild(outerContainer);
+
+      // Plant a stale duplicate button & stale fallback bar inside the turn to ensure cleanup
+      const staleDup = document.createElement('button');
+      staleDup.setAttribute('data-aispp-turn-action', 'read-aloud');
+      headerActions.appendChild(staleDup);
+      const staleFallback = document.createElement('div');
+      staleFallback.setAttribute('data-aispp-turn-fallback-bar', 'read-aloud');
+      nestedContent.appendChild(staleFallback);
+
+      document.body.appendChild(outerTurn);
+
+      const storage = new StorageManager(createMemoryBackend());
+      const bus = new EventBus();
+      const uiHarness = createMockUiHarness();
+      const bridge: MainBridgeClient = {
+        setFlag: vi.fn(),
+        setFlags: vi.fn(),
+        requestStats: vi.fn(),
+      };
+
+      const manager = new PluginManager({
+        bus,
+        bridge,
+        storage,
+        ui: uiHarness.ui,
+        adapter: aistudioAdapter,
+      });
+
+      manager.register(readAloudPlugin);
+      await manager.boot();
+
+      // Strictly 1 speaker button, inside bottom footer bar right after feedbackWrap & before timestamp
+      const allBtns = document.querySelectorAll<HTMLButtonElement>('button[data-aispp-turn-action="read-aloud"]');
+      expect(allBtns.length).toBe(1);
+      const btn = allBtns[0];
+      expect(footerBar.contains(btn)).toBe(true);
+      expect(btn.parentElement).toBe(footerBar);
+      expect(btn.previousElementSibling).toBe(feedbackWrap);
+      expect(btn.nextElementSibling).toBe(footerTime);
+      expect(headerActions.contains(btn)).toBe(false);
+      expect(floatingSideBar.contains(btn)).toBe(false);
+      expect(thoughtChunk.contains(btn)).toBe(false);
+      expect(codeBlock.contains(btn)).toBe(false);
+      expect(document.querySelectorAll('[data-aispp-turn-fallback-bar="read-aloud"]').length).toBe(0);
+
+      // Re-running DOM sync / mutation observation never duplicates it
+      const extraMutation = document.createElement('span');
+      extraMutation.textContent = 'angular rehydrate';
+      nestedContent.appendChild(extraMutation);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(document.querySelectorAll('button[data-aispp-turn-action="read-aloud"]').length).toBe(1);
+
+      // Clicking reads ALL non-code paragraphs, keeps inline <code>, skips Thought + <> Text block + [11][13]
+      btn.click();
+      expect(uiHarness.toasts).not.toContain('Nothing to read in this reply (code blocks skipped).');
+      expect(synthHarness.spoken.length).toBeGreaterThan(0);
+
+      const spokenFull = synthHarness.spoken.map((u) => u.text).join(' ');
+      // Play all chunks through to verify complete text
+      while (synthHarness.spoken.length < 20) {
+        const before = synthHarness.spoken.length;
+        synthHarness.finishLatest();
+        if (synthHarness.spoken.length === before) break;
+      }
+      const completeText = synthHarness.spoken.map((u) => u.text).join(' ');
+      expect(spokenFull.length).toBeGreaterThan(0);
+      expect(completeText).toContain('Great idea');
+      expect(completeText).toContain('[TRANSFERRED]');
+      expect(completeText).toContain('handoff-workflow');
+      expect(completeText).toContain('Chat: New chat.');
+      expect(completeText).toContain('Screenshots: No.');
+      expect(completeText).toContain('Once Antigravity finishes');
+      expect(completeText).not.toContain('Internal chain of thought');
+      expect(completeText).not.toContain('DO NOT read this block aloud');
+      expect(completeText).not.toContain('<> Text');
+      expect(completeText).not.toContain('[11]');
+      expect(completeText).not.toContain('[13]');
+      expect(completeText).not.toContain('3:32 PM');
+
+      // Dispose removes button and cancels speech cleanly
+      await manager.setEnabled('read-aloud', false);
+      expect(document.querySelectorAll('button[data-aispp-turn-action="read-aloud"]').length).toBe(0);
+      expect(synthHarness.cancelSpy).toHaveBeenCalled();
+
+      await manager.disposeAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
