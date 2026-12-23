@@ -1,11 +1,15 @@
 # AI Studio Powerpack
 
-[![CI](https://github.com/nextgearslab/ai-studio-powerpack/actions/workflows/ci.yml/badge.svg)](https://github.com/nextgearslab/ai-studio-powerpack/actions/workflows/ci.yml)
+[![CI](https://github.com/nextgearslab/ai-studio-powerpack/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nextgearslab/ai-studio-powerpack/actions/workflows/ci.yml)
 [![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?logo=googlechrome&logoColor=white)](public/manifest.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e)](LICENSE)
 [![Privacy: Local-Only](https://img.shields.io/badge/Privacy-100%25%20Local--Only-10b981)](#privacy--security)
 
 A modular, local-only Manifest V3 Chrome Extension that upgrades Google AI Studio with persistent run settings, draft recovery, native sidebar links, live daily quota & token tracking, one-click chat handoff, on-demand speech playback, and hands-free voice chat. Every feature is an isolated plugin you can toggle live without reloading the page.
+
+<p align="center">
+  <img src="docs/screenshots/usage-meter-dashboard.png" alt="AI Studio Powerpack — Live Usage Meter Dashboard" width="900" />
+</p>
 
 ---
 
@@ -123,16 +127,15 @@ See [`GEMINI.md`](GEMINI.md) for the complete architecture contract and invarian
 
 ## Screenshots
 
-<!--
-Drop screenshots into docs/screenshots/ and uncomment below:
+| Live Usage Meter Dashboard | Full-Chat Memory Transfer (`Continue in New Chat`) |
+| :---: | :---: |
+| ![Usage Meter Dashboard](docs/screenshots/usage-meter-dashboard.png) | ![Continue in New Chat Handoff Modal](docs/screenshots/handoff-modal.png) |
+| **Per-model daily quota bars, learned caps, lockout badge, token split & turn log** | **`Universal` / `Coding / Repo` / `Custom` templates, live prompt editor, Auto-send & history** |
 
-![Usage Meter Dashboard](docs/screenshots/usage-meter-dashboard.png)
-![Settings Drawer & Quick Actions](docs/screenshots/settings-drawer.png)
-![Handoff Workflow Dialog](docs/screenshots/handoff-workflow.png)
-![Read Aloud Mini-Player](docs/screenshots/read-aloud-player.png)
--->
-
-_Screenshots coming soon under `docs/screenshots/`._
+| Read Aloud Mini-Player & Voice Picker | Extension Popup & In-Page Settings Drawer |
+| :---: | :---: |
+| ![Read Aloud Mini-Player and Voice Picker](docs/screenshots/read-aloud.png) | ![Toolbar Popup and Settings Drawer](docs/screenshots/popup-and-drawer.png) |
+| **On-demand reply playback with ranked voices, preview, speed/pitch sliders & code skipping** | **All 8 modular plugins toggleable live from both the popup and Shadow DOM drawer** |
 
 ---
 
