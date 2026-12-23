@@ -3,13 +3,24 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Modular plugin-based Chrome Extension (MV3) for Google AI Studio",
+  "description": "Modular, local-only Manifest V3 Chrome Extension plugin suite for Google AI Studio",
+  "author": "Next Gears Lab",
+  "license": "MIT",
+  "homepage": "https://github.com/nextgearslab/ai-studio-powerpack#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nextgearslab/ai-studio-powerpack.git"
+  },
+  "bugs": {
+    "url": "https://github.com/nextgearslab/ai-studio-powerpack/issues"
+  },
   "scripts": {
     "dev": "node scripts/build.mjs --watch",
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "generate-icons": "node scripts/generate-icons.mjs"
+    "generate-icons": "node scripts/generate-icons.mjs",
+    "release": "node scripts/release.mjs"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.312",

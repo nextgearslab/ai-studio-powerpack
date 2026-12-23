@@ -15,5 +15,5 @@
     "noEmit": true
   },
   "include": ["src", "tests"],
-  "exclude": ["reference", "dist", "node_modules"]
+  "exclude": ["dist", "node_modules"]
 }

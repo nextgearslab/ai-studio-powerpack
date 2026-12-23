@@ -70,7 +70,7 @@ function createViteConfig(target) {
       sourcemap: isWatch ? 'inline' : false,
       minify: isWatch ? false : 'esbuild',
       target: 'es2022',
-      watch: isWatch ? { exclude: ['reference/**', 'dist/**', 'tests/**'] } : null,
+      watch: isWatch ? { exclude: ['dist/**', 'release/**', 'tests/**'] } : null,
       lib: {
         entry: target.entry,
         name: target.name,
