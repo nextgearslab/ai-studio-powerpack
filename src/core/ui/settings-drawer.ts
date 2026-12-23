@@ -5,6 +5,14 @@ import type { ShadowHostManager } from './shadow-host';
 
 const DRAWER_DIALOG_ID = '__core:settings-drawer';
 
+function formatRangeValue(value: number, step?: number): string {
+  if (!step || step >= 1) return String(Math.round(value));
+  const stepStr = String(step);
+  const decimals = stepStr.includes('.') ? stepStr.split('.')[1].length : 1;
+  const fixed = value.toFixed(Math.min(3, decimals));
+  return decimals > 1 ? fixed.replace(/(\.\d)0+$/, '$1') : fixed;
+}
+
 export class SettingsDrawer {
   private readonly manager: PluginManager;
   private readonly ui: ShadowHostManager;
@@ -12,6 +20,7 @@ export class SettingsDrawer {
   private bodyEl: HTMLDivElement | null = null;
   private expandedIds = new Set<string>();
   private unsubStatus: (() => void) | null = null;
+  private renderSeq = 0;
 
   constructor(manager: PluginManager, ui: ShadowHostManager) {
     this.manager = manager;
@@ -37,16 +46,24 @@ export class SettingsDrawer {
       this.expandedIds.add(focusPluginId);
     }
 
-    void this.renderBody();
-
     if (!this.dialogEl.open) {
-      this.dialogEl.showModal();
+      if (typeof this.dialogEl.showModal === 'function') {
+        this.dialogEl.showModal();
+      } else {
+        this.dialogEl.setAttribute('open', '');
+      }
     }
+
+    void this.syncAndRender();
   }
 
   close(): void {
     if (this.dialogEl?.open) {
-      this.dialogEl.close();
+      if (typeof this.dialogEl.close === 'function') {
+        this.dialogEl.close();
+      } else {
+        this.dialogEl.removeAttribute('open');
+      }
     }
   }
 
@@ -139,14 +156,22 @@ export class SettingsDrawer {
     this.ui.mountDialog(DRAWER_DIALOG_ID, dialog);
   }
 
+  private async syncAndRender(): Promise<void> {
+    await this.manager.syncEnabledFromStorage();
+    await this.renderBody();
+  }
+
   private async renderBody(): Promise<void> {
     if (!this.bodyEl) return;
+    const seq = ++this.renderSeq;
     const plugins = this.manager.getPlugins();
     const enabledMap = await this.manager.getEnabledMap();
+    if (seq !== this.renderSeq || !this.bodyEl) return;
 
     const cards = await Promise.all(
       plugins.map((plugin) => this.renderPluginCard(plugin, Boolean(enabledMap[plugin.id])))
     );
+    if (seq !== this.renderSeq || !this.bodyEl) return;
 
     clearChildren(this.bodyEl);
     for (const card of cards) {
@@ -321,8 +346,8 @@ export class SettingsDrawer {
       if (field.control === 'range') {
         const readOut = h(
           'span',
-          { style: { fontFamily: 'var(--aispp-mono)', fontSize: '11.5px', minWidth: '38px', textAlign: 'right' } },
-          `${numVal.toFixed(field.step && field.step < 1 ? 1 : 0)}${field.unit ?? ''}`
+          { style: { fontFamily: 'var(--aispp-mono)', fontSize: '11.5px', minWidth: '42px', textAlign: 'right' } },
+          `${formatRangeValue(numVal, field.step)}${field.unit ?? ''}`
         );
         const slider = h('input', {
           type: 'range',
@@ -334,7 +359,7 @@ export class SettingsDrawer {
           'aria-label': field.label,
           onInput: (e: Event) => {
             const v = parseFloat((e.target as HTMLInputElement).value);
-            readOut.textContent = `${v.toFixed(field.step && field.step < 1 ? 1 : 0)}${field.unit ?? ''}`;
+            readOut.textContent = `${formatRangeValue(v, field.step)}${field.unit ?? ''}`;
           },
           onChange: async (e: Event) => {
             const v = parseFloat((e.target as HTMLInputElement).value);
@@ -406,7 +431,11 @@ export class SettingsDrawer {
 
     // select
     const curVal = String(settings[field.key] ?? '');
-    const options = typeof field.options === 'function' ? field.options() : field.options;
+    const rawOptions = typeof field.options === 'function' ? field.options() : field.options;
+    const options =
+      curVal && !rawOptions.some((opt) => opt.value === curVal)
+        ? [...rawOptions, { value: curVal, label: curVal }]
+        : rawOptions;
     const select = h(
       'select',
       {

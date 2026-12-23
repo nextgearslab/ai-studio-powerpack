@@ -125,14 +125,26 @@ async function bootstrap(): Promise<void> {
   // Boot all enabled plugins (with per-plugin error isolation + registry sync for popup)
   await manager.boot();
 
-  // Listen for toolbar popup open-drawer message
+  // Listen for toolbar popup open-drawer and live plugin toggle sync messages
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-      if (message && typeof message === 'object' && message.type === 'aispp:open-drawer') {
+      if (!message || typeof message !== 'object') return false;
+      if (message.type === 'aispp:open-drawer') {
         ui.ensureMounted();
         drawer.open(typeof message.pluginId === 'string' ? message.pluginId : undefined);
         sendResponse({ ok: true });
         return false;
+      }
+      if (message.type === 'aispp:sync-enabled') {
+        const explicitMap =
+          message.enabledMap && typeof message.enabledMap === 'object'
+            ? (message.enabledMap as Record<string, boolean>)
+            : undefined;
+        void manager
+          .syncEnabledFromStorage(explicitMap)
+          .then(() => sendResponse({ ok: true }))
+          .catch(() => sendResponse({ ok: false }));
+        return true;
       }
       return false;
     });

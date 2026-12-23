@@ -31,8 +31,8 @@ export class PluginManager {
   private readonly ui: ShadowUiHost;
   private readonly adapter: AiStudioAdapter;
   private readonly statusListeners = new Set<() => void>();
+  private readonly pluginQueues = new Map<string, Promise<void>>();
   private unsubEnabledWatcher: (() => void) | null = null;
-  private togglingInProgress = new Set<string>();
 
   constructor(deps: {
     bus: TypedEventBus;
@@ -184,58 +184,114 @@ export class PluginManager {
     }));
     await this.storage.set(STORAGE_KEYS.REGISTRY, registry);
 
-    const enabledMap = await this.getEnabledMap();
-
-    // Persist resolved defaults if not yet saved
+    // Populate any missing plugin defaults atomically without overwriting existing toggles
     const storedMap = await this.storage.get<Record<string, boolean>>(STORAGE_KEYS.ENABLED_MAP, {});
-    const needsSync = Object.keys(enabledMap).some((id) => storedMap[id] !== enabledMap[id]);
-    if (needsSync) {
-      await this.storage.set(STORAGE_KEYS.ENABLED_MAP, enabledMap);
+    const missingDefaults = this.getPlugins().some((p) => typeof storedMap[p.id] !== 'boolean');
+    let enabledMap: Record<string, boolean>;
+    if (missingDefaults) {
+      enabledMap = await this.storage.mutate<Record<string, boolean>>(
+        STORAGE_KEYS.ENABLED_MAP,
+        {},
+        (current) => {
+          for (const plugin of this.getPlugins()) {
+            if (typeof current[plugin.id] !== 'boolean') {
+              current[plugin.id] = plugin.defaultEnabled;
+            }
+          }
+        }
+      );
+    } else {
+      enabledMap = await this.getEnabledMap();
     }
 
-    // Boot each enabled plugin with strict per-plugin error isolation
-    for (const plugin of this.getPlugins()) {
-      if (enabledMap[plugin.id]) {
-        await this.startPlugin(plugin.id);
-      }
-    }
-
-    // React live when enabled map changes from popup or another AI Studio tab
+    // Attach storage watcher BEFORE starting plugins so toggles during boot are never lost
+    this.unsubEnabledWatcher?.();
     this.unsubEnabledWatcher = this.storage.onKeyChange<Record<string, boolean>>(
       STORAGE_KEYS.ENABLED_MAP,
       (next) => {
         if (!next || typeof next !== 'object') return;
-        for (const plugin of this.getPlugins()) {
-          if (this.togglingInProgress.has(plugin.id)) continue;
-          const shouldBeOn =
-            typeof next[plugin.id] === 'boolean' ? next[plugin.id] : plugin.defaultEnabled;
-          const isOn = this.active.has(plugin.id);
-          if (shouldBeOn && !isOn) {
-            void this.startPlugin(plugin.id);
-          } else if (!shouldBeOn && isOn) {
-            void this.stopPlugin(plugin.id);
-          }
-        }
+        void this.syncEnabledFromStorage(next);
       }
     );
+
+    // Boot each enabled plugin with strict per-plugin error isolation
+    for (const plugin of this.getPlugins()) {
+      if (enabledMap[plugin.id]) {
+        await this.enqueuePluginTransition(plugin.id, async () => {
+          const latest = await this.getEnabledMap();
+          if (latest[plugin.id] && !this.active.has(plugin.id)) {
+            await this.startPlugin(plugin.id);
+          }
+        });
+      }
+    }
+  }
+
+  /**
+   * Reconciles all registered plugins against the authoritative `aispp:enabled` map
+   * (e.g. when toggled from the Chrome extension popup or another AI Studio tab).
+   */
+  async syncEnabledFromStorage(explicitMap?: Record<string, boolean>): Promise<void> {
+    const stored =
+      explicitMap && typeof explicitMap === 'object'
+        ? explicitMap
+        : await this.storage.get<Record<string, boolean>>(STORAGE_KEYS.ENABLED_MAP, {});
+
+    const tasks: Promise<void>[] = [];
+    for (const plugin of this.getPlugins()) {
+      const shouldBeOn =
+        typeof stored[plugin.id] === 'boolean' ? stored[plugin.id] : plugin.defaultEnabled;
+
+      tasks.push(
+        this.enqueuePluginTransition(plugin.id, async () => {
+          const isOn = this.active.has(plugin.id);
+          if (shouldBeOn && !isOn) {
+            await this.startPlugin(plugin.id);
+            if (this.active.has(plugin.id)) {
+              this.bus.emit('plugin:toggled', { id: plugin.id, enabled: true });
+            }
+          } else if (!shouldBeOn && isOn) {
+            await this.stopPlugin(plugin.id);
+            this.bus.emit('plugin:toggled', { id: plugin.id, enabled: false });
+          }
+        })
+      );
+    }
+
+    await Promise.all(tasks);
+    this.notifyStatusListeners();
   }
 
   async setEnabled(id: string, enabled: boolean): Promise<void> {
     if (!this.plugins.has(id)) return;
-    this.togglingInProgress.add(id);
-    try {
-      await this.storage.mutate<Record<string, boolean>>(STORAGE_KEYS.ENABLED_MAP, {}, (map) => {
-        map[id] = enabled;
-      });
-      if (enabled) {
+    await this.storage.mutate<Record<string, boolean>>(STORAGE_KEYS.ENABLED_MAP, {}, (map) => {
+      map[id] = enabled;
+    });
+    await this.enqueuePluginTransition(id, async () => {
+      const isOn = this.active.has(id);
+      if (enabled && !isOn) {
         await this.startPlugin(id);
-      } else {
+        if (this.active.has(id)) {
+          this.bus.emit('plugin:toggled', { id, enabled: true });
+        }
+      } else if (!enabled && isOn) {
         await this.stopPlugin(id);
+        this.bus.emit('plugin:toggled', { id, enabled: false });
       }
-      this.bus.emit('plugin:toggled', { id, enabled });
-    } finally {
-      this.togglingInProgress.delete(id);
-    }
+    });
+    this.notifyStatusListeners();
+  }
+
+  private enqueuePluginTransition(id: string, task: () => Promise<void>): Promise<void> {
+    const prev = this.pluginQueues.get(id) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(task);
+    const tracked = next.finally(() => {
+      if (this.pluginQueues.get(id) === tracked) {
+        this.pluginQueues.delete(id);
+      }
+    });
+    this.pluginQueues.set(id, tracked);
+    return next;
   }
 
   async disposeAll(): Promise<void> {

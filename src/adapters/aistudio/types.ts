@@ -17,6 +17,35 @@ export interface CleanResponseOptions {
   raw?: boolean;
 }
 
+export interface ReadableTurnTextOptions {
+  skipCodeBlocks?: boolean;
+  announceSkippedCode?: boolean;
+}
+
+export interface ReadableTurnTextResult {
+  text: string;
+  hasCodeBlocks: boolean;
+  skippedCodeBlockCount: number;
+}
+
+export interface TurnActionButtonState {
+  label: string;
+  title: string;
+  active: boolean;
+  paused?: boolean;
+}
+
+export interface TurnActionMountOptions {
+  actionId: string;
+  getState(turnEl: Element): TurnActionButtonState;
+  onClick(turnEl: Element, buttonEl: HTMLButtonElement): void;
+}
+
+export interface TurnActionMountHandle {
+  refresh(): void;
+  dispose(): void;
+}
+
 export interface SetPromptTextOptions {
   append?: boolean;
   focus?: boolean;
@@ -109,7 +138,9 @@ export interface AiStudioSelectors {
   getMicSnapshot(btn: HTMLElement | null): MicSnapshot | null;
   isMicActive(btn: HTMLElement | null, restingSnapshot: MicSnapshot | null, fallbackKnown: boolean): boolean;
   findModelTurns(): Element[];
+  findModelTurnActionBar(turnEl: Element | null): HTMLElement | null;
   extractCleanResponse(turnEl: Element | null, opts?: CleanResponseOptions): string;
+  extractReadableTurnText(turnEl: Element | null, opts?: ReadableTurnTextOptions): ReadableTurnTextResult;
   extractResponseMarkdown(turnEl: Element | null): string;
   extractMarkdownFromRpcPayload(rawText: string): string;
   unwrapSingleFencedBlock(text: string): string;
@@ -149,6 +180,7 @@ export interface AiStudioActions {
   switchModel(targetModelId: string, opts?: { signal?: AbortSignal }): Promise<boolean>;
   dismissQuotaModal(): Promise<boolean>;
   rerunLastTurn(opts?: RerunLastTurnOptions): Promise<boolean>;
+  mountModelTurnActionButtons(opts: TurnActionMountOptions): TurnActionMountHandle;
 }
 
 export interface AiStudioAdapter {

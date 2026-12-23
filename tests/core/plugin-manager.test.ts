@@ -10,6 +10,8 @@ import {
   type PowerpackPlugin,
   type ShadowUiHost,
 } from '../../src/core/types';
+import { SettingsDrawer } from '../../src/core/ui/settings-drawer';
+import { ShadowHostManager } from '../../src/core/ui/shadow-host';
 
 function createMemoryBackend(): StorageBackend {
   const store = new Map<string, unknown>();
@@ -187,5 +189,157 @@ describe('PluginManager', () => {
     expect(busSpy).not.toHaveBeenCalled();
 
     vi.useRealTimers();
+  });
+
+  it('syncs external popup toggles live into PluginManager and open SettingsDrawer without desync', async () => {
+    document.body.innerHTML = '';
+    const backend = createMemoryBackend();
+    const storage = new StorageManager(backend);
+    const bus = new EventBus();
+    const ui = new ShadowHostManager(storage);
+    const manager = new PluginManager({
+      bus,
+      bridge: mockBridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+    });
+
+    let mountedEl: HTMLDivElement | null = null;
+    const initSpy = vi.fn();
+    const disposeSpy = vi.fn();
+
+    const voiceLikePlugin: PowerpackPlugin = {
+      id: 'voice-chat',
+      name: 'Voice Chat',
+      description: 'Hands-free voice loop',
+      order: 60,
+      defaultEnabled: false,
+      defaultSettings: {},
+      settingsSchema: [],
+      init(ctx) {
+        initSpy();
+        mountedEl = document.createElement('div');
+        mountedEl.dataset.testVoiceBar = '1';
+        ctx.ui.mountFloatingPanel('bar', mountedEl);
+      },
+      dispose() {
+        disposeSpy();
+        mountedEl = null;
+      },
+    };
+
+    const toggledEvents: Array<{ id: string; enabled: boolean }> = [];
+    bus.on('plugin:toggled', (ev) => toggledEvents.push(ev));
+
+    manager.register(voiceLikePlugin);
+    const drawer = new SettingsDrawer(manager, ui);
+    await ui.mount();
+    await manager.boot();
+
+    // Fresh install keeps voice-chat OFF by default
+    expect(manager.isEnabled('voice-chat')).toBe(false);
+    expect(initSpy).not.toHaveBeenCalled();
+
+    // Open the Settings Drawer and wait for initial render
+    drawer.open();
+    await vi.waitFor(() => {
+      const host = document.getElementById('aispp-shadow-host');
+      const sw = host?.shadowRoot?.querySelector<HTMLInputElement>(
+        'input[aria-label="Toggle Voice Chat"]'
+      );
+      expect(sw).toBeTruthy();
+      expect(sw?.checked).toBe(false);
+    });
+
+    const getDrawerVoiceState = () => {
+      const shadow = document.getElementById('aispp-shadow-host')?.shadowRoot;
+      const sw = shadow?.querySelector<HTMLInputElement>('input[aria-label="Toggle Voice Chat"]');
+      const card = sw?.closest('.aispp-plugin-card');
+      const pill = card?.querySelector('.aispp-pill');
+      const floating = shadow?.querySelector('[data-test-voice-bar="1"]');
+      return {
+        checked: sw?.checked,
+        ariaChecked: sw?.getAttribute('aria-checked'),
+        pillText: pill?.textContent,
+        pillActive: pill?.classList.contains('aispp-pill-active'),
+        hasFloatingPanel: Boolean(floating),
+      };
+    };
+
+    expect(getDrawerVoiceState()).toEqual({
+      checked: false,
+      ariaChecked: 'false',
+      pillText: 'Off',
+      pillActive: false,
+      hasFloatingPanel: false,
+    });
+
+    // Simulate Chrome extension popup toggling Voice Chat ON in chrome.storage.local
+    await backend.set({
+      [STORAGE_KEYS.ENABLED_MAP]: { 'voice-chat': true },
+    });
+
+    await vi.waitFor(() => {
+      expect(manager.isEnabled('voice-chat')).toBe(true);
+      expect(getDrawerVoiceState()).toEqual({
+        checked: true,
+        ariaChecked: 'true',
+        pillText: 'Active',
+        pillActive: true,
+        hasFloatingPanel: true,
+      });
+    });
+    expect(initSpy).toHaveBeenCalledTimes(1);
+    expect(toggledEvents).toContainEqual({ id: 'voice-chat', enabled: true });
+
+    // Simulate Chrome extension popup toggling Voice Chat OFF
+    await backend.set({
+      [STORAGE_KEYS.ENABLED_MAP]: { 'voice-chat': false },
+    });
+
+    await vi.waitFor(() => {
+      expect(manager.isEnabled('voice-chat')).toBe(false);
+      expect(getDrawerVoiceState()).toEqual({
+        checked: false,
+        ariaChecked: 'false',
+        pillText: 'Off',
+        pillActive: false,
+        hasFloatingPanel: false,
+      });
+    });
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(toggledEvents).toContainEqual({ id: 'voice-chat', enabled: false });
+
+    // Simulate toggling Voice Chat ON from inside Settings Drawer -> persists to storage for popup
+    const shadow = document.getElementById('aispp-shadow-host')?.shadowRoot;
+    const sw = shadow?.querySelector<HTMLInputElement>('input[aria-label="Toggle Voice Chat"]');
+    expect(sw).toBeTruthy();
+    sw!.checked = true;
+    sw!.dispatchEvent(new Event('change', { bubbles: true }));
+
+    await vi.waitFor(async () => {
+      const stored = await storage.get<Record<string, boolean>>(STORAGE_KEYS.ENABLED_MAP, {});
+      expect(stored['voice-chat']).toBe(true);
+      expect(manager.isEnabled('voice-chat')).toBe(true);
+      expect(getDrawerVoiceState().pillText).toBe('Active');
+    });
+
+    // And toggling OFF from Settings Drawer cleanly removes floating panel and updates storage
+    const sw2 = shadow?.querySelector<HTMLInputElement>('input[aria-label="Toggle Voice Chat"]');
+    sw2!.checked = false;
+    sw2!.dispatchEvent(new Event('change', { bubbles: true }));
+
+    await vi.waitFor(async () => {
+      const stored = await storage.get<Record<string, boolean>>(STORAGE_KEYS.ENABLED_MAP, {});
+      expect(stored['voice-chat']).toBe(false);
+      expect(manager.isEnabled('voice-chat')).toBe(false);
+      expect(getDrawerVoiceState().hasFloatingPanel).toBe(false);
+      expect(getDrawerVoiceState().pillText).toBe('Off');
+    });
+
+    drawer.dispose();
+    await manager.disposeAll();
+    document.getElementById('aispp-shadow-host')?.remove();
   });
 });

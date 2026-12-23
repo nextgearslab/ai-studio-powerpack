@@ -5,6 +5,7 @@ import type { AiStudioAdapter } from './types';
 export { aistudioActions, aistudioSelectors };
 export {
   extractMarkdownFromRpcPayload,
+  extractReadableTurnText,
   extractResponseMarkdown,
   hasCodeBlockCopyButton,
   isTimestampOrChromeOnly,

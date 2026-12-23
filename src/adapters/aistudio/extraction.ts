@@ -1,4 +1,10 @@
+import type { ReadableTurnTextOptions, ReadableTurnTextResult } from './types';
+
 export const RESPONSE_JUNK_SELECTORS = [
+  '[data-aispp-turn-action]',
+  '[data-aispp-turn-fallback-bar]',
+  '#aispp-shadow-host',
+  '[data-aispp-root="1"]',
   'ms-thought-chunk',
   '[class*="thought-chunk"]',
   '[class*="thought-container"]',
@@ -18,6 +24,9 @@ export const RESPONSE_JUNK_SELECTORS = [
   '.author-label',
   '[class*="turn-header"]',
   '[class*="turn-metadata"]',
+  '[class*="turn-badge"]',
+  '[class*="model-badge"]',
+  '[class*="status-badge"]',
   '[class*="turn-timestamp"]',
   '[class*="timestamp"]',
   'time',
@@ -655,4 +664,68 @@ export function extractResponseMarkdown(turnEl: Element | null): string {
   const scrubbed = stripLeadingTrailingChromeLines(collapsed);
   if (!scrubbed || isTimestampOrChromeOnly(scrubbed)) return '';
   return unwrapSingleFencedBlock(scrubbed);
+}
+
+/**
+ * Extracts clean, readable structured text from a specific model turn element,
+ * explicitly excluding Thought/reasoning panels, timestamps, UI badges,
+ * action bars, and code-block copy headers.
+ */
+export function extractReadableTurnText(
+  turnEl: Element | null,
+  opts: ReadableTurnTextOptions = {}
+): ReadableTurnTextResult {
+  if (!turnEl) {
+    return { text: '', hasCodeBlocks: false, skippedCodeBlockCount: 0 };
+  }
+
+  const skipCodeBlocks = opts.skipCodeBlocks ?? true;
+  const announceSkippedCode = opts.announceSkippedCode ?? false;
+
+  const clone = turnEl.cloneNode(true) as Element;
+
+  // Strip thought panels, timestamps, badges, buttons, icons, and code block chrome headers
+  stripResponseJunk(clone);
+
+  const codeBlocks = collectOutermostCodeBlocks(clone);
+  const hasCodeBlocks = codeBlocks.length > 0;
+  let skippedCodeBlockCount = 0;
+
+  for (const block of codeBlocks) {
+    if (skipCodeBlocks) {
+      skippedCodeBlockCount++;
+      if (announceSkippedCode) {
+        const notice = document.createElement('p');
+        notice.textContent = 'Code block skipped.';
+        block.replaceWith(notice);
+      } else {
+        block.remove();
+      }
+    } else {
+      const codeBody = readCodeElementText(block).trim();
+      if (codeBody) {
+        const para = document.createElement('p');
+        para.textContent = codeBody;
+        block.replaceWith(para);
+      } else {
+        block.remove();
+      }
+    }
+  }
+
+  const serialized = Array.from(clone.childNodes)
+    .map((child) => serializeBlock(child))
+    .join('');
+  const collapsed = serialized.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  const scrubbed = stripLeadingTrailingChromeLines(collapsed);
+
+  if (!scrubbed || isTimestampOrChromeOnly(scrubbed)) {
+    return { text: '', hasCodeBlocks, skippedCodeBlockCount };
+  }
+
+  return {
+    text: scrubbed,
+    hasCodeBlocks,
+    skippedCodeBlockCount,
+  };
 }

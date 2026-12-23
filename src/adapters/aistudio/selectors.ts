@@ -1,5 +1,6 @@
 import {
   extractMarkdownFromRpcPayload,
+  extractReadableTurnText,
   extractResponseMarkdown,
   hasCodeBlockCopyButton,
   isTimestampOrChromeOnly,
@@ -641,6 +642,105 @@ export function findModelTurns(): Element[] {
   ).filter((t) => !isOwnUiNode(t));
 }
 
+const TURN_ACTION_BAR_SELECTORS = [
+  'ms-chat-turn-options',
+  '[class*="model-turn-footer"]',
+  '[class*="turn-footer"]',
+  '[class*="turn-actions"]',
+  '[class*="turn-options"]',
+  '[class*="actions-container"]',
+  '.chat-turn-footer',
+  '.turn-footer',
+] as const;
+
+function isInsideCodeOrThought(el: Element, turnRoot: Element): boolean {
+  let cur: Element | null = el;
+  while (cur && cur !== turnRoot) {
+    const tag = cur.tagName;
+    if (tag === 'MS-CODE-BLOCK' || tag === 'PRE' || tag === 'MS-THOUGHT-CHUNK') {
+      return true;
+    }
+    const cls = typeof cur.className === 'string' ? cur.className : '';
+    if (/\bcode-block\b|\bthought-(?:chunk|container|panel)\b/i.test(cls)) {
+      return true;
+    }
+    if (tag === 'MAT-EXPANSION-PANEL') {
+      const header = cur.querySelector('mat-expansion-panel-header');
+      const headerText = (header?.textContent || '').trim().toLowerCase();
+      if (/thought|thinking/.test(headerText) || cur.querySelector('ms-code-block, pre')) {
+        return true;
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+export function findModelTurnActionBar(turnEl: Element | null): HTMLElement | null {
+  if (!turnEl || isOwnUiNode(turnEl)) return null;
+  const root = turnEl.closest('ms-chat-turn') || turnEl;
+
+  // 1. Prefer the exact container holding native turn footer controls (Copy / Thumbs / More / Rerun)
+  const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('button')).filter((btn) => {
+    if (isOwnUiNode(btn)) return false;
+    if (btn.hasAttribute('data-aispp-turn-action')) return false;
+    if (isInsideCodeOrThought(btn, root)) return false;
+    return true;
+  });
+
+  const footerBtn = buttons.find((btn) => {
+    const meta = [
+      btn.getAttribute('aria-label'),
+      btn.getAttribute('title'),
+      btn.getAttribute('mattooltip'),
+      btn.getAttribute('data-tooltip'),
+      btn.textContent,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    return (
+      /\b(good response|bad response|thumb_up|thumb_down|more options|more_vert|more_horiz|copy|content_copy|rerun|re-run|regenerate)\b/.test(
+        meta
+      ) ||
+      meta === '⋮'
+    );
+  });
+
+  if (footerBtn) {
+    const explicitParent = footerBtn.closest<HTMLElement>(TURN_ACTION_BAR_SELECTORS.join(', '));
+    if (explicitParent && root.contains(explicitParent) && !isInsideCodeOrThought(explicitParent, root)) {
+      // If the button sits inside a direct button-row child of the footer, mount alongside it
+      if (
+        footerBtn.parentElement &&
+        explicitParent.contains(footerBtn.parentElement) &&
+        !footerBtn.parentElement.matches('ms-chat-turn')
+      ) {
+        return footerBtn.parentElement;
+      }
+      return explicitParent;
+    }
+    if (footerBtn.parentElement && root.contains(footerBtn.parentElement)) {
+      return footerBtn.parentElement;
+    }
+  }
+
+  // 2. Fall back to explicit AI Studio footer / actions containers
+  for (const sel of TURN_ACTION_BAR_SELECTORS) {
+    const candidates = Array.from(root.querySelectorAll<HTMLElement>(sel));
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const el = candidates[i];
+      if (isOwnUiNode(el) || el.hasAttribute('data-aispp-turn-fallback-bar')) continue;
+      if (isInsideCodeOrThought(el, root)) continue;
+      return el;
+    }
+  }
+
+  return null;
+}
+
 export function extractCleanResponse(
   turnEl: Element | null,
   opts: CleanResponseOptions = {}
@@ -1169,7 +1269,9 @@ export const aistudioSelectors: AiStudioSelectors = {
   getMicSnapshot,
   isMicActive,
   findModelTurns,
+  findModelTurnActionBar,
   extractCleanResponse,
+  extractReadableTurnText,
   extractResponseMarkdown,
   extractMarkdownFromRpcPayload,
   unwrapSingleFencedBlock,

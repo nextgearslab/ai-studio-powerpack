@@ -10,6 +10,7 @@ import {
   findLeftSidebar,
   findLockoutAlertSignals,
   findModelSelectorControl,
+  findModelTurnActionBar,
   findModelTurns,
   findPromptBoxContainer,
   findPromptTextarea,
@@ -38,6 +39,9 @@ import type {
   SetPromptTextOptions,
   StreamCompleteResult,
   SubmitPromptOptions,
+  TurnActionButtonState,
+  TurnActionMountHandle,
+  TurnActionMountOptions,
   WaitForStreamOptions,
 } from './types';
 
@@ -694,6 +698,335 @@ export async function rerunLastTurn(opts: RerunLastTurnOptions = {}): Promise<bo
   return false;
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+const TURN_ACTION_STYLE_CSS = `
+.aispp-turn-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  margin: 0 2px;
+  border: none;
+  border-radius: 9999px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.72;
+  cursor: pointer;
+  vertical-align: middle;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, opacity 0.15s ease, color 0.15s ease, transform 0.12s ease;
+}
+.aispp-turn-action-btn:hover {
+  opacity: 1;
+  background-color: rgba(128, 128, 128, 0.18);
+}
+.aispp-turn-action-btn:active {
+  transform: scale(0.94);
+}
+.aispp-turn-action-btn:focus-visible {
+  outline: 2px solid #8ab4f8;
+  outline-offset: 2px;
+  opacity: 1;
+}
+.aispp-turn-action-btn.is-active {
+  opacity: 1;
+  color: #1a73e8;
+  background-color: rgba(26, 115, 232, 0.14);
+}
+@media (prefers-color-scheme: dark) {
+  .aispp-turn-action-btn.is-active {
+    color: #8ab4f8;
+    background-color: rgba(138, 180, 248, 0.18);
+  }
+}
+body.dark-theme .aispp-turn-action-btn.is-active,
+html.dark-theme .aispp-turn-action-btn.is-active,
+[data-theme="dark"] .aispp-turn-action-btn.is-active {
+  color: #8ab4f8;
+  background-color: rgba(138, 180, 248, 0.18);
+}
+.aispp-turn-action-btn svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+  pointer-events: none;
+}
+.aispp-turn-fallback-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+}
+`;
+
+function createTurnActionIcon(kind: 'speak' | 'stop' | 'paused'): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('fill', 'currentColor');
+
+  if (kind === 'stop') {
+    // Rounded stop-in-circle icon
+    path.setAttribute(
+      'd',
+      'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm-3-5h6V9H9v6z'
+    );
+  } else if (kind === 'paused') {
+    // Play-in-circle icon
+    path.setAttribute(
+      'd',
+      'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm-2-4.5l6-3.5-6-3.5v7z'
+    );
+  } else {
+    // Crisp Material-style speaker icon
+    path.setAttribute(
+      'd',
+      'M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z'
+    );
+  }
+
+  svg.appendChild(path);
+  return svg;
+}
+
+function applyTurnActionButtonState(
+  btn: HTMLButtonElement,
+  state: TurnActionButtonState
+): void {
+  const iconKind: 'speak' | 'stop' | 'paused' = state.active
+    ? state.paused
+      ? 'paused'
+      : 'stop'
+    : 'speak';
+
+  if (btn.dataset.aisppIconKind !== iconKind) {
+    while (btn.firstChild) btn.removeChild(btn.firstChild);
+    btn.appendChild(createTurnActionIcon(iconKind));
+    btn.dataset.aisppIconKind = iconKind;
+  }
+
+  if (btn.getAttribute('aria-label') !== state.label) {
+    btn.setAttribute('aria-label', state.label);
+  }
+  if (btn.title !== state.title) {
+    btn.title = state.title;
+  }
+  const pressed = state.active ? 'true' : 'false';
+  if (btn.getAttribute('aria-pressed') !== pressed) {
+    btn.setAttribute('aria-pressed', pressed);
+  }
+  btn.classList.toggle('is-active', Boolean(state.active));
+  btn.classList.toggle('is-paused', Boolean(state.active && state.paused));
+}
+
+function isOwnTurnMutationNode(node: Node, actionId: string): boolean {
+  if (!(node instanceof Element)) return false;
+  if (node.id === 'aispp-shadow-host' || node.getAttribute('data-aispp-root') === '1') return true;
+  if (node.getAttribute('data-aispp-turn-action') === actionId) return true;
+  if (node.getAttribute('data-aispp-turn-fallback-bar') === actionId) return true;
+  if (node.getAttribute('data-aispp-turn-action-style') === actionId) return true;
+  return false;
+}
+
+/**
+ * Observes AI Studio model turns and injects/updates a single deduplicated,
+ * native-matching icon button on every model turn's action bar.
+ * Returns a handle with `refresh()` and clean `dispose()`.
+ */
+export function mountModelTurnActionButtons(
+  opts: TurnActionMountOptions
+): TurnActionMountHandle {
+  const { actionId, getState, onClick } = opts;
+  let disposed = false;
+  let observer: MutationObserver | null = null;
+  let syncTimerId = -1;
+  let domReadyListener: (() => void) | null = null;
+  let styleEl: HTMLStyleElement | null = null;
+
+  const ensureStyle = () => {
+    if (disposed) return;
+    if (styleEl && document.contains(styleEl)) return;
+    const existing = document.querySelector<HTMLStyleElement>(
+      `style[data-aispp-turn-action-style="${actionId}"]`
+    );
+    if (existing) {
+      styleEl = existing;
+      return;
+    }
+    const targetParent = document.head || document.documentElement;
+    if (!targetParent) return;
+    styleEl = document.createElement('style');
+    styleEl.setAttribute('data-aispp-turn-action-style', actionId);
+    styleEl.textContent = TURN_ACTION_STYLE_CSS;
+    targetParent.appendChild(styleEl);
+  };
+
+  const sync = () => {
+    if (disposed) return;
+    ensureStyle();
+
+    const turns = findModelTurns();
+    for (const turn of turns) {
+      const turnRoot = turn.closest('ms-chat-turn') || turn;
+      const existingBtns = Array.from(
+        turnRoot.querySelectorAll<HTMLButtonElement>(`button[data-aispp-turn-action="${actionId}"]`)
+      );
+
+      let btn: HTMLButtonElement | null = existingBtns[0] ?? null;
+      // Remove any stray duplicates created by Angular template cloning/rehydration
+      for (let i = 1; i < existingBtns.length; i++) {
+        existingBtns[i].remove();
+      }
+
+      const nativeBar = findModelTurnActionBar(turn);
+      let targetBar: HTMLElement | null = nativeBar;
+
+      if (nativeBar) {
+        // Remove any previously injected fallback bar now that the native bar exists
+        const staleFallback = turnRoot.querySelector<HTMLElement>(
+          `[data-aispp-turn-fallback-bar="${actionId}"]`
+        );
+        if (staleFallback) {
+          if (btn && staleFallback.contains(btn)) {
+            nativeBar.appendChild(btn);
+          }
+          staleFallback.remove();
+        }
+      } else {
+        // Only mount a subtle fallback bar if the turn has actual rendered text
+        const hasText = (turn.textContent || '').trim().length > 0;
+        if (!hasText) continue;
+        let fallback = turnRoot.querySelector<HTMLElement>(
+          `[data-aispp-turn-fallback-bar="${actionId}"]`
+        );
+        if (!fallback) {
+          fallback = document.createElement('div');
+          fallback.className = 'aispp-turn-fallback-bar';
+          fallback.setAttribute('data-aispp-turn-fallback-bar', actionId);
+          turnRoot.appendChild(fallback);
+        }
+        targetBar = fallback;
+      }
+
+      if (!targetBar) continue;
+
+      if (!btn) {
+        btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'aispp-turn-action-btn';
+        btn.setAttribute('data-aispp-turn-action', actionId);
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          onClick(turn, btn!);
+        });
+      }
+
+      if (btn.parentElement !== targetBar) {
+        targetBar.appendChild(btn);
+      }
+
+      applyTurnActionButtonState(btn, getState(turn));
+    }
+  };
+
+  const scheduleSync = () => {
+    if (disposed || syncTimerId !== -1) return;
+    syncTimerId = window.setTimeout(() => {
+      syncTimerId = -1;
+      sync();
+    }, 100);
+  };
+
+  const startObserving = () => {
+    if (disposed || observer) return;
+    const root = document.body || document.documentElement;
+    if (!root) return;
+
+    observer = new MutationObserver((records) => {
+      if (disposed) return;
+      let hasExternalChange = false;
+      for (const rec of records) {
+        if (rec.target instanceof Element && isOwnTurnMutationNode(rec.target, actionId)) {
+          continue;
+        }
+        const addedExternal = Array.from(rec.addedNodes).some(
+          (n) => !isOwnTurnMutationNode(n, actionId)
+        );
+        const removedExternal = Array.from(rec.removedNodes).some(
+          (n) => !isOwnTurnMutationNode(n, actionId)
+        );
+        if (addedExternal || removedExternal) {
+          hasExternalChange = true;
+          break;
+        }
+      }
+      if (hasExternalChange) {
+        scheduleSync();
+      }
+    });
+
+    observer.observe(root, { childList: true, subtree: true });
+    sync();
+  };
+
+  if (document.readyState === 'loading' && !document.body) {
+    domReadyListener = () => {
+      domReadyListener = null;
+      startObserving();
+    };
+    document.addEventListener('DOMContentLoaded', domReadyListener, { once: true });
+  } else {
+    startObserving();
+  }
+
+  return {
+    refresh() {
+      if (disposed) return;
+      sync();
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (syncTimerId !== -1) {
+        window.clearTimeout(syncTimerId);
+        syncTimerId = -1;
+      }
+      if (domReadyListener) {
+        document.removeEventListener('DOMContentLoaded', domReadyListener);
+        domReadyListener = null;
+      }
+      if (observer) {
+        try {
+          observer.disconnect();
+        } catch {}
+        observer = null;
+      }
+      document
+        .querySelectorAll(`button[data-aispp-turn-action="${actionId}"]`)
+        .forEach((el) => el.remove());
+      document
+        .querySelectorAll(`[data-aispp-turn-fallback-bar="${actionId}"]`)
+        .forEach((el) => el.remove());
+      if (styleEl) {
+        styleEl.remove();
+        styleEl = null;
+      } else {
+        document
+          .querySelectorAll(`style[data-aispp-turn-action-style="${actionId}"]`)
+          .forEach((el) => el.remove());
+      }
+    },
+  };
+}
+
 export const aistudioActions: AiStudioActions = {
   readPromptText,
   setPromptText,
@@ -714,4 +1047,5 @@ export const aistudioActions: AiStudioActions = {
   switchModel,
   dismissQuotaModal,
   rerunLastTurn,
+  mountModelTurnActionButtons,
 };
