@@ -310,6 +310,7 @@ export const plugin: PowerpackPlugin<RealLinksSettings> = {
   description: 'Turns sidebar buttons into native <a> overlays for middle-click, Ctrl+click, and right-click.',
   icon: '🔗',
   order: 30,
+  dataPortability: 'portable',
   defaultEnabled: true,
   defaultSettings: {
     includeSavedModelOnPlayground: true,

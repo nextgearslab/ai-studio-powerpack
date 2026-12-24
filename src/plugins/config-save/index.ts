@@ -345,6 +345,7 @@ export const plugin: PowerpackPlugin<ConfigSaveSettings> = {
   description: 'Auto-saves and restores your model, thinking level, and tool toggles on new chats.',
   icon: '💾',
   order: 10,
+  dataPortability: 'portable',
   defaultEnabled: true,
   defaultSettings: {
     showToasts: true,

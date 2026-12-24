@@ -288,12 +288,15 @@ export interface PluginContext<TSettings extends Record<string, unknown> = Recor
   readonly logger: PluginLogger;
 }
 
+export type DataPortability = 'portable' | 'account';
+
 export interface PowerpackPlugin<TSettings extends Record<string, unknown> = Record<string, unknown>> {
   readonly id: string;
   readonly name: string;
   readonly description: string;
   readonly icon?: string;
   readonly order?: number;
+  readonly dataPortability?: DataPortability;
   readonly defaultEnabled: boolean;
   readonly defaultSettings: TSettings;
   readonly settingsSchema: SettingFieldSchema<TSettings>[];
@@ -302,6 +305,9 @@ export interface PowerpackPlugin<TSettings extends Record<string, unknown> = Rec
   onSettingsChange?(next: TSettings, prev: TSettings): void | Promise<void>;
 }
 
+export type PluginDefinition<TSettings extends Record<string, unknown> = Record<string, unknown>> =
+  PowerpackPlugin<TSettings>;
+
 export interface PluginRegistryEntry {
   id: string;
   name: string;
@@ -309,6 +315,7 @@ export interface PluginRegistryEntry {
   icon?: string;
   order: number;
   defaultEnabled: boolean;
+  dataPortability?: DataPortability;
 }
 
 export interface PluginRuntimeInfo {

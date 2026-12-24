@@ -31,9 +31,11 @@ describe('StorageManager extension context invalidation', () => {
     const storage = new StorageManager();
 
     expect(await storage.get('k', { ok: false })).toEqual({ ok: false });
+    expect(await storage.getAll()).toEqual({});
     await expect(storage.set('k', { ok: true })).resolves.toBeUndefined();
     await expect(storage.setMany({ a: 1 })).resolves.toBeUndefined();
     await expect(storage.remove('k')).resolves.toBeUndefined();
+    await expect(storage.removeMany(['k', 'a'])).resolves.toBeUndefined();
     expect(await storage.mutate('k', { count: 0 }, (c) => ({ count: c.count + 1 }))).toEqual({
       count: 1,
     });

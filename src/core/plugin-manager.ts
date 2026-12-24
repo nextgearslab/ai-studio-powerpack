@@ -68,6 +68,10 @@ export class PluginManager {
     return this.plugins.get(id);
   }
 
+  getStorage(): StorageManager {
+    return this.storage;
+  }
+
   getRuntimeInfo(id: string): PluginRuntimeInfo {
     return this.runtime.get(id) ?? { id, status: 'disabled' };
   }
@@ -173,7 +177,7 @@ export class PluginManager {
   }
 
   async boot(): Promise<void> {
-    // Persist auto-discovered plugin metadata for popup.ts
+    // Persist auto-discovered plugin metadata for popup.ts & backup categorization
     const registry: PluginRegistryEntry[] = this.getPlugins().map((p, idx) => ({
       id: p.id,
       name: p.name,
@@ -181,6 +185,7 @@ export class PluginManager {
       icon: p.icon,
       order: p.order ?? 100 + idx,
       defaultEnabled: p.defaultEnabled,
+      ...(p.dataPortability ? { dataPortability: p.dataPortability } : {}),
     }));
     await this.storage.set(STORAGE_KEYS.REGISTRY, registry);
 

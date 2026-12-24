@@ -173,12 +173,63 @@ export class StorageManager {
     });
   }
 
+  async getAll(): Promise<Record<string, unknown>> {
+    if (!this.isAvailable()) {
+      const cached: Record<string, unknown> = {};
+      for (const [k, v] of this.cache.entries()) {
+        cached[k] = structuredCloneSafe(v);
+      }
+      return cached;
+    }
+    try {
+      const result = await this.backend.get(null);
+      const out: Record<string, unknown> = {};
+      if (result && typeof result === 'object') {
+        for (const [k, v] of Object.entries(result)) {
+          if (v !== undefined) {
+            const cloned = structuredCloneSafe(v);
+            this.cache.set(k, cloned);
+            out[k] = structuredCloneSafe(cloned);
+          }
+        }
+      }
+      return out;
+    } catch (err) {
+      if (isContextInvalidatedError(err)) {
+        this.contextInvalidated = true;
+        const cached: Record<string, unknown> = {};
+        for (const [k, v] of this.cache.entries()) {
+          cached[k] = structuredCloneSafe(v);
+        }
+        return cached;
+      }
+      console.error('[AI Studio Powerpack] Storage getAll failed:', err);
+      throw err;
+    }
+  }
+
   async setMany(items: Record<string, unknown>): Promise<void> {
-    if (!this.isAvailable()) return;
+    if (!this.isAvailable() || Object.keys(items).length === 0) return;
     try {
       await this.backend.set(items);
       for (const [k, v] of Object.entries(items)) {
         this.cache.set(k, structuredCloneSafe(v));
+      }
+    } catch (err) {
+      if (isContextInvalidatedError(err)) {
+        this.contextInvalidated = true;
+        return;
+      }
+      throw err;
+    }
+  }
+
+  async removeMany(keys: string[]): Promise<void> {
+    if (!this.isAvailable() || keys.length === 0) return;
+    try {
+      await this.backend.remove(keys);
+      for (const k of keys) {
+        this.cache.delete(k);
       }
     } catch (err) {
       if (isContextInvalidatedError(err)) {

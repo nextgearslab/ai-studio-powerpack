@@ -1,5 +1,6 @@
 import type { PluginManager } from '../plugin-manager';
 import type { PowerpackPlugin, SettingFieldSchema } from '../types';
+import { BackupPortModal } from './backup-modal';
 import { clearChildren, h } from './dom';
 import type { ShadowHostManager } from './shadow-host';
 
@@ -16,6 +17,7 @@ function formatRangeValue(value: number, step?: number): string {
 export class SettingsDrawer {
   private readonly manager: PluginManager;
   private readonly ui: ShadowHostManager;
+  private readonly backupModal: BackupPortModal;
   private dialogEl: HTMLDialogElement | null = null;
   private bodyEl: HTMLDivElement | null = null;
   private expandedIds = new Set<string>();
@@ -25,6 +27,7 @@ export class SettingsDrawer {
   constructor(manager: PluginManager, ui: ShadowHostManager) {
     this.manager = manager;
     this.ui = ui;
+    this.backupModal = new BackupPortModal(manager, ui);
 
     this.ui.setSettingsDrawerHandlers({
       open: (pluginId) => this.open(pluginId),
@@ -70,6 +73,7 @@ export class SettingsDrawer {
   dispose(): void {
     this.unsubStatus?.();
     this.unsubStatus = null;
+    this.backupModal.dispose();
     this.ui.unmountDialog(DRAWER_DIALOG_ID);
     this.dialogEl = null;
     this.bodyEl = null;
@@ -105,6 +109,20 @@ export class SettingsDrawer {
 
     this.bodyEl = h('div', { className: 'aispp-drawer-body' });
 
+    const backupBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-btn aispp-btn-sm',
+        title: 'Export or import Powerpack settings and plugin data',
+        onClick: () => {
+          this.close();
+          this.backupModal.open('export');
+        },
+      },
+      'Backup / Port'
+    );
+
     const resetPosBtn = h(
       'button',
       {
@@ -121,8 +139,12 @@ export class SettingsDrawer {
     const footer = h(
       'div',
       { className: 'aispp-drawer-foot' },
-      h('span', {}, 'Local-only MV3 • Zero external calls'),
-      resetPosBtn
+      h(
+        'span',
+        { className: 'aispp-drawer-foot-meta', title: 'Local-only MV3 • Zero external calls' },
+        'Local-only MV3'
+      ),
+      h('div', { className: 'aispp-drawer-foot-actions' }, backupBtn, resetPosBtn)
     );
 
     const dialog = h(
