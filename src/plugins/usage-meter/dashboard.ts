@@ -265,7 +265,7 @@ export class UsageMeterDashboard {
           h(
             'div',
             { className: 'asum-muted' },
-            `${an.todayCombined.chats.size} chats • ${an.todayCombined.safetyBlocks} safety • ${an.todayCombined.crashes} 5xx`
+            `${an.todayCombined.chats.size} chats • ${an.todayCombined.safetyBlocks} safety • ${an.todayCombined.canceledCount} canceled • ${an.todayCombined.crashes} 5xx`
           )
         ),
         h(
@@ -473,9 +473,11 @@ export class UsageMeterDashboard {
                   ? h('span', { className: 'asum-badge asum-badge-red' }, t.note || 'limit')
                   : t.status === 'safety_block'
                     ? h('span', { className: 'asum-badge asum-badge-amber' }, 'safety')
-                    : t.status === 'crash_5xx'
-                      ? h('span', { className: 'asum-badge asum-badge-red' }, t.note || '5xx')
-                      : h('span', { className: 'asum-badge asum-badge-green' }, 'ok');
+                    : t.status === 'canceled'
+                      ? h('span', { className: 'asum-badge asum-badge-slate' }, 'canceled')
+                      : t.status === 'crash_5xx'
+                        ? h('span', { className: 'asum-badge asum-badge-red' }, t.note || '5xx')
+                        : h('span', { className: 'asum-badge asum-badge-green' }, 'ok');
               return h(
                 'tr',
                 {},

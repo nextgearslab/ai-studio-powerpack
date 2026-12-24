@@ -380,6 +380,41 @@ export function isSubmitTriggerClick(target: EventTarget | null): boolean {
   );
 }
 
+/**
+ * True when the event target is (inside) the run button while it is in its active "Stop"
+ * generating state. Speech / recording stop buttons are intentionally excluded.
+ */
+export function isStopButtonElement(target: EventTarget | null): boolean {
+  if (!(target instanceof Element) || isOwnUiNode(target)) return false;
+  const btn = target.closest<HTMLElement>('button, ms-run-button');
+  if (!btn || isOwnUiNode(btn)) return false;
+  const inner = btn.tagName.toLowerCase() === 'ms-run-button' ? btn.querySelector('button') : btn;
+  const el = inner || btn;
+  const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+  const title = (el.getAttribute('title') || el.getAttribute('mattooltip') || '').toLowerCase();
+  const txt = (el.textContent || '').trim().toLowerCase();
+  const meta = `${aria} ${title} ${txt}`;
+  if (/stop\s+(speech|recording|listening|audio)/.test(meta)) return false;
+  const cls = (el.className && typeof el.className === 'string' ? el.className : '').toLowerCase();
+  const looksStop =
+    txt === 'stop' || txt.startsWith('stop ') || /\bstop\b/.test(aria) || cls.includes('stoppable');
+  if (!looksStop) return false;
+  const runBtn = findRunButton();
+  return Boolean(runBtn && (runBtn === el || runBtn.contains(el) || el.contains(runBtn)));
+}
+
+/**
+ * Capture-phase click watcher fired when the user presses AI Studio's active Stop button.
+ * Returns a disposer that removes the listener.
+ */
+export function watchStopGeneration(callback: () => void): () => void {
+  const handler = (e: Event): void => {
+    if (isStopButtonElement(e.target)) callback();
+  };
+  document.addEventListener('click', handler, true);
+  return () => document.removeEventListener('click', handler, true);
+}
+
 export function isNewChatTriggerClick(target: EventTarget | null): boolean {
   if (!(target instanceof Element) || isOwnUiNode(target)) return false;
   const btn = target.closest<HTMLElement>('button, a');
@@ -1693,6 +1728,8 @@ export const aistudioSelectors: AiStudioSelectors = {
   findRunButton,
   isGenerating,
   isSubmitTriggerClick,
+  isStopButtonElement,
+  watchStopGeneration,
   isNewChatTriggerClick,
   isRunSettingsInteraction,
   findLeftSidebar,

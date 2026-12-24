@@ -4,6 +4,7 @@ import {
   type MainBridgeClient,
   type MainWorldFlagKey,
   type MainWorldFlags,
+  type NetAbortedEvent,
   type NetDriveSaveEvent,
   type NetHookErrorEvent,
   type NetRpcCompleteEvent,
@@ -50,6 +51,7 @@ export type MainToIsoMessage =
   | { type: 'net:rpc-complete'; payload: NetRpcCompleteEvent }
   | { type: 'net:drive-save'; payload: NetDriveSaveEvent }
   | { type: 'net:hook-error'; payload: NetHookErrorEvent }
+  | { type: 'net:aborted'; payload: NetAbortedEvent }
   | { type: 'net:stats'; payload: HookStatsSnapshot };
 
 export type IsoToMainMessage =
@@ -217,6 +219,9 @@ export class IsolatedBridgeClient implements MainBridgeClient {
         break;
       case 'net:hook-error':
         this.bus.emit('net:hook-error', msg.payload);
+        break;
+      case 'net:aborted':
+        this.bus.emit('net:aborted', msg.payload);
         break;
       case 'net:stats':
         this.bus.emit('net:stats', msg.payload);

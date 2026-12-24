@@ -141,6 +141,7 @@ dialog.asum-modal-dialog[open] {
 .asum-badge-green { background: #1e3326; color: #81c995; }
 .asum-badge-amber { background: #3b2f16; color: #fdd663; }
 .asum-badge-red { background: #3d2020; color: #f28b82; }
+.asum-badge-slate { background: #26303b; color: #a8b8c8; }
 
 .asum-tabs {
   display: flex;

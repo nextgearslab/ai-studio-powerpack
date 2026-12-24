@@ -18,6 +18,7 @@ export function newBucket(): UsageBucket {
     turns: 0,
     safetyBlocks: 0,
     crashes: 0,
+    canceledCount: 0,
     inTok: 0,
     outTok: 0,
     thinkTok: 0,
@@ -302,6 +303,7 @@ function addTurnToBucket(b: UsageBucket, t: TurnRecord, countsForQuota: boolean)
   if (t.chatId) b.chats.add(t.chatId);
   if (t.status === 'safety_block') b.safetyBlocks += 1;
   if (t.status === 'crash_5xx') b.crashes += 1;
+  if (t.status === 'canceled') b.canceledCount += 1;
   if (!countsForQuota) return;
 
   const inT = t.inTok || 0;

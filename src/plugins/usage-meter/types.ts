@@ -1,7 +1,7 @@
 export type PlanTier = 'FREE' | 'PRO' | 'ULTRA';
 export type PrimaryMetric = 'raw' | 'w5';
 export type TimezoneMode = 'pacific' | 'fixed_pst';
-export type TurnStatus = 'ok' | 'safety_block' | 'crash_5xx' | 'rate_limited';
+export type TurnStatus = 'ok' | 'safety_block' | 'crash_5xx' | 'rate_limited' | 'canceled';
 
 export interface PlanCapConfig {
   raw: number;
@@ -90,6 +90,7 @@ export interface UsageBucket {
   turns: number;
   safetyBlocks: number;
   crashes: number;
+  canceledCount: number;
   inTok: number;
   outTok: number;
   thinkTok: number;

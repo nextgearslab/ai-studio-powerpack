@@ -27,6 +27,14 @@ export interface NetDriveSaveEvent {
   reqBodyText: string;
 }
 
+/** Emitted from MAIN world when an intercepted generation request is aborted (fetch/XHR AbortError). */
+export interface NetAbortedEvent {
+  url: string;
+  ts: number;
+  chatId: string;
+  transport: string;
+}
+
 export interface NetHookErrorEvent {
   transport: string;
   url: string;
@@ -70,6 +78,7 @@ export interface PowerpackEvents {
   'net:rpc-complete': NetRpcCompleteEvent;
   'net:drive-save': NetDriveSaveEvent;
   'net:hook-error': NetHookErrorEvent;
+  'net:aborted': NetAbortedEvent;
   'net:stats': HookStatsSnapshot;
   'quota:limit-hit': QuotaLimitHitEvent;
   'aistudio:generation-attempt': GenerationAttemptEvent;

@@ -25,7 +25,10 @@ import {
   extractUsageAndContentFromResponse,
   parseDrivePromptJson,
 } from '../../src/plugins/usage-meter/parsers';
-import { createEmptyMeterState } from '../../src/plugins/usage-meter/pricing';
+import {
+  createEmptyMeterState,
+  parseAndValidateMeterState,
+} from '../../src/plugins/usage-meter/pricing';
 import { USAGE_METER_CSS } from '../../src/plugins/usage-meter/styles';
 import { getPacificParts, getResetCountdown } from '../../src/plugins/usage-meter/timezone';
 import type { UsageMeterState } from '../../src/plugins/usage-meter/types';
@@ -2682,5 +2685,245 @@ describe('Usage Meter state safety, 0-token lockouts & corruption recovery', () 
       samples: 1,
       raw: 3_970_000,
     });
+  });
+});
+
+describe('Usage Meter user-canceled turn tracking', () => {
+  let manager: PluginManager | null = null;
+  let storage: StorageManager;
+  let bus: EventBus;
+  let ui: ReturnType<typeof createMockUi>;
+  const GEN_URL =
+    'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent';
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.textContent = '';
+    storage = new StorageManager(createMemoryBackend());
+    bus = new EventBus();
+    ui = createMockUi();
+  });
+
+  afterEach(async () => {
+    if (manager) {
+      await manager.setEnabled('usage-meter', false);
+      manager = null;
+    }
+    document.body.textContent = '';
+    vi.useRealTimers();
+  });
+
+  async function boot(): Promise<void> {
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager.register(usageMeterPlugin);
+    await manager.boot();
+  }
+
+  async function readState(): Promise<UsageMeterState> {
+    return await storage.get<UsageMeterState>(
+      STORAGE_KEYS.dataKey('usage-meter', 'state'),
+      createEmptyMeterState()
+    );
+  }
+
+  function emitGenerate(
+    inTok: number,
+    outTok: number,
+    thinkTok: number,
+    status = 200,
+    extra: Record<string, unknown> = {}
+  ): void {
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: GEN_URL,
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'hi']]]),
+      status,
+      resText: JSON.stringify({
+        usageMetadata: {
+          promptTokenCount: inTok,
+          candidatesTokenCount: outTok,
+          thoughtsTokenCount: thinkTok,
+        },
+        ...extra,
+      }),
+      preDomTokens: null,
+      preModel: 'gemini-4-neon',
+      chatId: 'cancel-chat-1',
+      chatTitle: 'Cancel Chat',
+      transport: 'fetch',
+    });
+  }
+
+  function emitAbort(): void {
+    bus.emit('net:aborted', {
+      url: GEN_URL,
+      ts: Date.now(),
+      chatId: 'cancel-chat-1',
+      transport: 'fetch',
+    });
+  }
+
+  it('tags a 0-out / thinking-only turn after a network abort as canceled, then logs the next turn as ok', async () => {
+    mountModelSelector('gemini-4-neon');
+    await boot();
+    emitAbort();
+    emitGenerate(5000, 0, 668);
+    await flushMutationsAndTimers(200);
+    emitGenerate(5200, 40, 10);
+    await flushMutationsAndTimers(200);
+
+    const turns = (await readState()).turns;
+    expect(turns.map((t) => t.status)).toEqual(['canceled', 'ok']);
+    expect(turns[0].thinkTok).toBe(668);
+  });
+
+  it('tags a mid-reply stop (>0 out) as canceled via the adapter Stop-button click', async () => {
+    mountModelSelector('gemini-4-neon');
+    await boot();
+    const wrap = document.createElement('ms-run-button');
+    const btn = document.createElement('button');
+    btn.setAttribute('aria-label', 'Stop');
+    btn.textContent = 'Stop';
+    btn.getBoundingClientRect = () => ({ width: 40, height: 20 }) as DOMRect;
+    wrap.appendChild(btn);
+    document.body.appendChild(wrap);
+    expect(aistudioAdapter.selectors.isStopButtonElement(btn)).toBe(true);
+
+    btn.click();
+    emitGenerate(6000, 120, 30);
+    await flushMutationsAndTimers(200);
+
+    const turns = (await readState()).turns;
+    expect(turns).toHaveLength(1);
+    expect(turns[0].status).toBe('canceled');
+    expect(turns[0].outTok).toBe(120);
+  });
+
+  it('does not treat a non-stop button click as a cancel', async () => {
+    mountModelSelector('gemini-4-neon');
+    await boot();
+    const btn = document.createElement('button');
+    btn.textContent = 'Run';
+    btn.getBoundingClientRect = () => ({ width: 40, height: 20 }) as DOMRect;
+    document.body.appendChild(btn);
+    btn.click();
+    emitGenerate(6100, 90, 10);
+    await flushMutationsAndTimers(200);
+    expect((await readState()).turns[0].status).toBe('ok');
+  });
+
+  it('keeps genuine safety blocks as safety when there is no cancel signal', async () => {
+    mountModelSelector('gemini-4-neon');
+    await boot();
+    emitGenerate(7000, 0, 0, 200, { candidates: [{ finishReason: 'SAFETY' }] });
+    await flushMutationsAndTimers(200);
+    emitGenerate(7100, 0, 0);
+    await flushMutationsAndTimers(200);
+    const statuses = (await readState()).turns.map((t) => t.status);
+    expect(statuses).toEqual(['safety_block', 'safety_block']);
+  });
+
+  it('expires the cancel window after 15 seconds', async () => {
+    mountModelSelector('gemini-4-neon');
+    await boot();
+    emitAbort();
+    await vi.advanceTimersByTimeAsync(16_000);
+    emitGenerate(7200, 50, 5);
+    await flushMutationsAndTimers(200);
+    expect((await readState()).turns[0].status).toBe('ok');
+  });
+
+  it('does not let a cancel mask an HTTP 429 quota lockout or 5xx error', async () => {
+    mountModelSelector('gemini-4-neon');
+    await boot();
+    emitAbort();
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: GEN_URL,
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'hi']]]),
+      status: 429,
+      resText: JSON.stringify({
+        error: {
+          code: 8,
+          status: 'RESOURCE_EXHAUSTED',
+          message:
+            'Quota exceeded: you have reached the daily limit of requests for this model (resets in 4 hours, 12 minutes).',
+        },
+      }),
+      preDomTokens: 8000,
+      preModel: 'gemini-4-neon',
+      chatId: 'cancel-chat-1',
+      chatTitle: 'Cancel Chat',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(200);
+    let st = await readState();
+    expect(st.lockouts).toHaveLength(1);
+    expect(st.turns.some((t) => t.status === 'canceled')).toBe(false);
+
+    emitAbort();
+    emitGenerate(8100, 0, 0, 503);
+    await flushMutationsAndTimers(200);
+    st = await readState();
+    expect(st.turns.map((t) => t.status)).toEqual(['crash_5xx']);
+  });
+
+  it('counts canceled tokens toward totals and canceledCount, never safetyBlocks', () => {
+    const state = createEmptyMeterState();
+    state.settings.plan = 'ULTRA';
+    const now = Date.now();
+    state.turns.push({
+      id: 'turn-c1',
+      ts: now,
+      pstDay: getPacificParts(now, state.settings.timezoneMode).dayStr,
+      isWeekend: false,
+      model: 'gemini-4-neon',
+      chatId: 'cancel-chat-1',
+      chatTitle: 'Cancel Chat',
+      inTok: 10_000,
+      outTok: 0,
+      thinkTok: 668,
+      status: 'canceled',
+      source: 'usage_metadata',
+      note: '',
+    });
+    const an = computeAnalytics(state);
+    const b = an.todayCombined;
+    expect(b.turns).toBe(1);
+    expect(b.rawTok).toBe(10_668);
+    expect(b.w5Tok).toBe(10_000 + 5 * 668);
+    expect(b.costUncached).toBeGreaterThan(0);
+    expect(b.canceledCount).toBe(1);
+    expect(b.safetyBlocks).toBe(0);
+    expect(b.crashes).toBe(0);
+    const cap = resolveCapForModel(state, 'ULTRA', 'gemini-4-neon', false);
+    expect(b.rawTok / cap.raw).toBeGreaterThan(0);
+  });
+
+  it('preserves canceled turns through parseAndValidateMeterState across reload', () => {
+    const state = createEmptyMeterState();
+    state.turns.push({
+      id: 'turn-c2',
+      ts: 1_700_000_000_000,
+      pstDay: '2026-12-24',
+      isWeekend: false,
+      model: 'gemini-4-neon',
+      chatId: 'cancel-chat-1',
+      chatTitle: 'Cancel Chat',
+      inTok: 100,
+      outTok: 5,
+      thinkTok: 0,
+      status: 'canceled',
+      source: 'update_prompt',
+      note: '',
+    });
+    const res = parseAndValidateMeterState(JSON.parse(JSON.stringify(state)));
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.state.turns[0].status).toBe('canceled');
   });
 });

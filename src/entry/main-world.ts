@@ -248,6 +248,24 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     bridge.send({ type: 'net:hook-error', payload: { transport, url, message } });
   }
 
+  function isAbortError(err: unknown): boolean {
+    return (
+      typeof err === 'object' &&
+      err !== null &&
+      (err as { name?: string }).name === 'AbortError'
+    );
+  }
+
+  /** Lightweight signal: an intercepted generation request was aborted by the page/user. */
+  function emitNetAborted(url: string, transport: string, chatId?: string): void {
+    if (!flags.usageMeterNet) return;
+    if (classifyRpcKind(url) !== 'generate') return;
+    bridge.send({
+      type: 'net:aborted',
+      payload: { url, ts: Date.now(), chatId: chatId || getCurrentChatId(), transport },
+    });
+  }
+
   function emitRpcComplete(opts: {
     url: string;
     reqBodyText?: string;
@@ -303,7 +321,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     });
   }
 
-  async function readResponseStreamSafe(res: Response): Promise<string> {
+  async function readResponseStreamSafe(res: Response, onAbort?: () => void): Promise<string> {
     if (res.body && typeof res.body.getReader === 'function') {
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -314,8 +332,9 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
           if (value) acc += decoder.decode(value, { stream: true });
           if (done) break;
         }
-      } catch {
+      } catch (err) {
         // Keep everything received prior to abort/cancel
+        if (isAbortError(err)) onAbort?.();
       } finally {
         try {
           acc += decoder.decode();
@@ -386,7 +405,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
             const cloned = res.clone();
             handledResponses.add(res);
             const [resText, asyncReqBody] = await Promise.all([
-              readResponseStreamSafe(cloned),
+              readResponseStreamSafe(cloned, () => emitNetAborted(url, 'fetch', chatId)),
               reqBodyPromise ?? Promise.resolve(reqBodyText),
             ]);
             emitRpcComplete({
@@ -402,7 +421,11 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
               forceKind: kind ?? 'generate',
             });
           } catch (err) {
-            if (isGen) reportHookError('fetch', url, err);
+            if (isGen && (isAbortError(err) || init?.signal?.aborted)) {
+              emitNetAborted(url, 'fetch', chatId);
+            } else if (isGen) {
+              reportHookError('fetch', url, err);
+            }
           }
         })();
       }
@@ -570,6 +593,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
               } catch {}
               return chunk;
             } catch (err) {
+              if (isAbortError(err)) emitNetAborted(meta.url, 'resp.stream', meta.chatId);
               try {
                 if (acc || meta.status >= 400) finalize();
               } catch {}
@@ -715,6 +739,9 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
         }
       };
 
+      if (isGen) {
+        this.addEventListener('abort', () => emitNetAborted(url, 'xhr', chatId));
+      }
       if (kind) {
         this.addEventListener('progress', snapshotChunk);
         this.addEventListener('readystatechange', () => {

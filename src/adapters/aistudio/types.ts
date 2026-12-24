@@ -157,6 +157,8 @@ export interface AiStudioSelectors {
   findRunButton(): HTMLButtonElement | null;
   isGenerating(): boolean;
   isSubmitTriggerClick(target: EventTarget | null): boolean;
+  isStopButtonElement(target: EventTarget | null): boolean;
+  watchStopGeneration(callback: () => void): () => void;
   isNewChatTriggerClick(target: EventTarget | null): boolean;
   isRunSettingsInteraction(target: EventTarget | null): boolean;
   findLeftSidebar(): HTMLElement | null;

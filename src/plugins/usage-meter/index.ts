@@ -52,6 +52,7 @@ export interface UsageMeterPluginSettings extends Record<string, unknown> {
 
 const STATE_DATA_KEY = 'state';
 const RECONCILE_WINDOW_MS = 5 * 60 * 1000;
+const USER_CANCEL_WINDOW_MS = 15_000;
 const ROUTE_HYDRATION_RETRY_MS = [150, 500, 1200] as const;
 
 function normalizeAlertSig(text: string): string {
@@ -201,6 +202,8 @@ class UsageMeterController {
   > = {};
   private lastQuotaEventEmitted = { key: '', kind: '' as string, resetText: '', ts: 0 };
   private lastGenSignature = { key: '', ts: 0 };
+  private lastUserCancel: { ts: number; chatId: string } | null = null;
+  private stopWatcherDispose: (() => void) | null = null;
 
   private domFallbackState = {
     chatId: '',
@@ -300,6 +303,15 @@ class UsageMeterController {
     // Bridge network events from MAIN world
     ctx.bus.on('net:rpc-complete', (ev) => {
       this.handleRpcComplete(ev);
+    });
+
+    // Dual cancel signals: adapter Stop-button click + MAIN-world network AbortError
+    this.stopWatcherDispose?.();
+    this.stopWatcherDispose = ctx.adapter.selectors.watchStopGeneration(() => {
+      this.markUserCancel(this.getActiveChatId());
+    });
+    ctx.bus.on('net:aborted', (ev) => {
+      this.markUserCancel(ev.chatId || this.getActiveChatId());
     });
 
     ctx.bus.on('net:drive-save', (ev) => {
@@ -448,7 +460,28 @@ class UsageMeterController {
     }
   }
 
+  private markUserCancel(chatId: string): void {
+    this.lastUserCancel = { ts: Date.now(), chatId: chatId || '' };
+  }
+
+  /** Consumes the short-lived user-cancel window if it applies to this chat. */
+  private consumeUserCancel(chatId: string, now = Date.now()): boolean {
+    const c = this.lastUserCancel;
+    if (!c) return false;
+    if (now - c.ts > USER_CANCEL_WINDOW_MS) {
+      this.lastUserCancel = null;
+      return false;
+    }
+    const isKnown = (id: string): boolean => Boolean(id) && id !== 'unknown' && !id.startsWith('session:');
+    if (isKnown(c.chatId) && isKnown(chatId) && c.chatId !== chatId) return false;
+    this.lastUserCancel = null;
+    return true;
+  }
+
   dispose(): void {
+    this.stopWatcherDispose?.();
+    this.stopWatcherDispose = null;
+    this.lastUserCancel = null;
     if (this.ctx) {
       this.ctx.bridge.setFlag('usageMeterNet', false);
       if (this.refreshTimerId !== -1) {
@@ -1483,6 +1516,7 @@ class UsageMeterController {
       ) {
         this.activeGenerationAttempt.networkLockoutHandled = true;
       }
+      this.lastUserCancel = null; // quota lockout is never masked by a cancel
       this.markCurrentLockoutBannersStale();
       this.emitQuotaLimitHit({
         modelId: model,
@@ -1504,6 +1538,7 @@ class UsageMeterController {
     }
 
     if (status >= 500) {
+      this.lastUserCancel = null;
       this.recordTurn({
         model,
         chatId,
@@ -1547,6 +1582,18 @@ class UsageMeterController {
         ? recent.id
         : undefined;
 
+    const upgradedTurn = upgradeId
+      ? this.appState.turns.find((t) => t.id === upgradeId)
+      : undefined;
+    const wasCanceled = this.consumeUserCancel(chatId, now) || upgradedTurn?.status === 'canceled';
+    const turnStatus: TurnRecord['status'] = parsed.safetyBlocked
+      ? 'safety_block'
+      : wasCanceled
+        ? 'canceled'
+        : isSafety
+          ? 'safety_block'
+          : 'ok';
+
     this.recordTurn({
       id: upgradeId,
       model,
@@ -1555,7 +1602,7 @@ class UsageMeterController {
       inTok,
       outTok,
       thinkTok,
-      status: isSafety ? 'safety_block' : 'ok',
+      status: turnStatus,
       source,
     });
   }
@@ -1744,6 +1791,11 @@ class UsageMeterController {
             if (turnStatus === 'rate_limited') {
               t.status = 'rate_limited';
               t.note = turnNote;
+            } else if (
+              (t.status === 'ok' || t.status === 'safety_block') &&
+              this.consumeUserCancel(chatId, now)
+            ) {
+              t.status = 'canceled';
             }
             recent.source = 'update_prompt';
           }
@@ -1786,7 +1838,8 @@ class UsageMeterController {
       inTok: lastIn,
       outTok: lastOut,
       thinkTok: lastThink,
-      status: turnStatus,
+      status:
+        turnStatus === 'ok' && this.consumeUserCancel(chatId, now) ? 'canceled' : turnStatus,
       source: 'update_prompt',
       note: turnNote,
     });
@@ -1987,7 +2040,7 @@ class UsageMeterController {
             inTok: estIn,
             outTok: estOut,
             thinkTok: 0,
-            status: 'ok',
+            status: this.consumeUserCancel(curChat) ? 'canceled' : 'ok',
             source: 'dom_fallback',
             note: `UI ${snapBaseline}→${finalTok} tok`,
           });
