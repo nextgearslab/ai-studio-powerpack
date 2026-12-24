@@ -10,6 +10,25 @@ import type {
 } from '../../core/types';
 import { clearChildren, h } from '../../core/ui/dom';
 import {
+  LINEAGE_DATA_KEY,
+  PENDING_LINEAGE_KEY,
+  PENDING_LINEAGE_TTL_MS,
+  addLineageLink,
+  computePromptFingerprint,
+  createEmptyLineageStore,
+  extractPromptIdFromUrl,
+  getChatLineagePosition,
+  getLineageChains,
+  normalizeLineageStore,
+  removeEdge,
+  removeNode,
+  stripTransferPrefix,
+  updateNodeTitle,
+  type LineageStore,
+  type PendingLineageLink,
+} from './lineage';
+import { LineageMapModal, LineageQuickJumpPopover } from './lineage-ui';
+import {
   DEFAULT_HANDOFF_SETTINGS,
   DEFAULT_RENAME_PREFIX,
   DRAFT_GUARD_SETTLE_MS,
@@ -56,7 +75,9 @@ interface ActiveHandoffRun {
   customNote: string;
   overrideText?: string;
   promptText: string;
+  sourceId: string | null;
   sourceTitle: string;
+  sourceCleanTitle: string;
   autoSend: boolean;
   timeoutMs: number;
   initialTurnCount: number;
@@ -96,6 +117,8 @@ const DIALOG_ID = 'modal';
 const PROGRESS_PANEL_ID = 'progress';
 const STYLE_ID = 'styles';
 const QUICK_ACTION_ID = 'continue-new-chat';
+const LINEAGE_QUICK_ACTION_ID = 'chat-lineage-map';
+const LINEAGE_BADGE_ID = 'lineage';
 
 const TOTAL_STEPS = 6;
 
@@ -179,8 +202,16 @@ class HandoffWorkflowController {
   private renameDetailEl: HTMLDivElement | null = null;
   private renamePrefixInputEl: HTMLInputElement | null = null;
   private renamePreviewEl: HTMLDivElement | null = null;
+  private lineageMapEntryBtn: HTMLButtonElement | null = null;
   private segButtons = new Map<HandoffTemplateId, HTMLButtonElement>();
   private selectedTemplate: HandoffTemplateId = 'universal';
+
+  private lineageStore: LineageStore = createEmptyLineageStore();
+  private lineagePopover: LineageQuickJumpPopover | null = null;
+  private lineageMapModal: LineageMapModal | null = null;
+  private sawNewChatForPendingLink = false;
+  private titleSyncTimerId = -1;
+  private isCommittingPendingLink = false;
 
   private activeAbort: AbortController | null = null;
   private stepAbort: AbortController | null = null;
@@ -243,7 +274,46 @@ class HandoffWorkflowController {
     this.sawSaveAfterRename = false;
     this.saveWaitResolve = null;
     this.isConsumingPending = false;
+    this.sawNewChatForPendingLink = false;
+    this.isCommittingPendingLink = false;
     this.consumeAbort = ctx.timers.createAbortController();
+
+    this.lineageStore = normalizeLineageStore(
+      await ctx.storage.getData<LineageStore>(LINEAGE_DATA_KEY, createEmptyLineageStore())
+    );
+
+    this.lineagePopover = new LineageQuickJumpPopover({
+      getStore: () => this.lineageStore,
+      getCurrentChatId: () => this.getCurrentPromptId(),
+      getRenamePrefix: () => this.settings.renamePrefix,
+      onOpenFullMap: (rootId) => {
+        void this.openLineageMap(rootId);
+      },
+      mountFloatingPanel: (id, el) => ctx.ui.mountFloatingPanel(id, el),
+      unmountFloatingPanel: (id) => ctx.ui.unmountFloatingPanel(id),
+      timers: ctx.timers,
+    });
+
+    this.lineageMapModal = new LineageMapModal({
+      getStore: () => this.lineageStore,
+      getHistory: () => loadHandoffHistory(ctx.storage),
+      getCurrentChatId: () => this.getCurrentPromptId(),
+      getCurrentChatTitle: () => ctx.adapter.selectors.getCurrentChatTitle(),
+      getRenamePrefix: () => this.settings.renamePrefix,
+      onManualLink: async (params) => this.handleManualLineageLink(params),
+      onRemoveEdge: async (fromId, toId) => this.handleRemoveLineageEdge(fromId, toId),
+      onRemoveNode: async (chatId) => this.handleRemoveLineageNode(chatId),
+      onCopyBrief: async (text) => {
+        const ok = await copyTextBestEffort(text);
+        ctx.ui.toast(
+          ok ? 'Copied handoff brief to clipboard' : 'Clipboard copy unavailable',
+          { level: ok ? 'info' : 'warn', durationMs: 2200 }
+        );
+      },
+      mountDialog: (id, dlg) => ctx.ui.mountDialog(id, dlg),
+      unmountDialog: (id) => ctx.ui.unmountDialog(id),
+      timers: ctx.timers,
+    });
 
     ctx.ui.addStyleSheet(STYLE_ID, HANDOFF_WORKFLOW_CSS);
     ctx.ui.registerQuickAction({
@@ -252,6 +322,14 @@ class HandoffWorkflowController {
       icon: '↪',
       onClick: () => {
         void this.openDialog();
+      },
+    });
+    ctx.ui.registerQuickAction({
+      id: LINEAGE_QUICK_ACTION_ID,
+      label: 'Chat Lineage Map',
+      icon: '🗺',
+      onClick: () => {
+        void this.openLineageMap();
       },
     });
 
@@ -281,6 +359,9 @@ class HandoffWorkflowController {
           this.sawSaveAfterGenerate = true;
           this.saveWaitResolve?.('saved');
         }
+        if (this.sawNewChatForPendingLink && this.getCurrentPromptId()) {
+          void this.handlePromptRouteSettled();
+        }
       }
     });
 
@@ -289,11 +370,19 @@ class HandoffWorkflowController {
       this.handleQuotaLimitEvent(ev);
     });
 
-    // Step 5 trigger on SPA route changes (handles /prompts/new_chat and ?model= updates)
+    // Step 5 trigger & lineage tracking on SPA route changes
     ctx.bus.on('route:change', (ev) => {
+      this.lineagePopover?.close();
       if (ctx.adapter.selectors.isNewChatPath(ev.pathname)) {
+        void this.markNewChatIfPendingLink();
         void this.tryConsumePendingHandoff();
+      } else {
+        if (ctx.adapter.selectors.isNewChatPath(ev.prevPathname)) {
+          this.sawNewChatForPendingLink = true;
+        }
+        void this.handlePromptRouteSettled();
       }
+      this.refreshLineagePillBadge();
     });
 
     // Keep history list fresh if open across tabs
@@ -301,12 +390,32 @@ class HandoffWorkflowController {
       if (this.dialogEl?.open) {
         void this.renderHistoryList();
       }
+      if (this.lineageMapModal?.isOpen()) {
+        void this.lineageMapModal.refresh();
+      }
     });
 
-    // Step 5 trigger on initial load / hard redirect (e.g. config-save ?model= redirect)
+    // Keep lineage graph & badge synced across tabs
+    ctx.storage.onDataChange<LineageStore>(LINEAGE_DATA_KEY, (next) => {
+      this.lineageStore = normalizeLineageStore(next);
+      this.refreshLineagePillBadge();
+      this.syncLineageEntryButton();
+      if (this.lineagePopover?.isOpen()) {
+        this.lineagePopover.refresh();
+      }
+      if (this.lineageMapModal?.isOpen()) {
+        void this.lineageMapModal.refresh();
+      }
+    });
+
+    // Initial load checks (new_chat handoff consumption & lineage sync)
     if (ctx.adapter.selectors.isNewChatPath()) {
+      void this.markNewChatIfPendingLink();
       void this.tryConsumePendingHandoff();
+    } else {
+      void this.handlePromptRouteSettled();
     }
+    this.refreshLineagePillBadge();
   }
 
   onSettingsChange(next: HandoffWorkflowSettings, prev?: HandoffWorkflowSettings): void {
@@ -353,18 +462,32 @@ class HandoffWorkflowController {
   dispose(): void {
     this.cancelWorkflow(false);
     this.clearEditorFlash();
+    if (this.ctx && this.titleSyncTimerId !== -1) {
+      this.ctx.timers.clearTimeout(this.titleSyncTimerId);
+      this.titleSyncTimerId = -1;
+    }
     this.consumeAbort?.abort();
     this.consumeAbort = null;
     this.stopProgressTimer();
 
+    this.lineagePopover?.close();
+    this.lineagePopover = null;
+    this.lineageMapModal?.dispose();
+    this.lineageMapModal = null;
+
     if (this.ctx) {
+      this.ctx.ui.setPillBadge(LINEAGE_BADGE_ID, null);
       this.ctx.ui.unmountFloatingPanel(PROGRESS_PANEL_ID);
       this.ctx.ui.unmountDialog(DIALOG_ID);
       this.ctx.ui.unregisterQuickAction(QUICK_ACTION_ID);
+      this.ctx.ui.unregisterQuickAction(LINEAGE_QUICK_ACTION_ID);
       this.ctx.ui.removeStyleSheet(STYLE_ID);
     }
 
     this.dialogEl = null;
+    this.lineageMapEntryBtn = null;
+    this.sawNewChatForPendingLink = false;
+    this.isCommittingPendingLink = false;
     this.historyListEl = null;
     this.customHintEl = null;
     this.editorDetailsEl = null;
@@ -436,11 +559,21 @@ class HandoffWorkflowController {
     }
     this.syncAutoSendHint(Boolean(this.settings.autoSend));
     this.syncRenameControls(Boolean(this.settings.renameCurrentChat), this.settings.renamePrefix);
+    this.syncLineageEntryButton();
     await this.renderHistoryList();
 
     if (!this.dialogEl.open) {
       this.dialogEl.showModal();
     }
+  }
+
+  async openLineageMap(preferredChainRootId?: string): Promise<void> {
+    if (!this.ctx || !this.lineageMapModal) return;
+    this.lineagePopover?.close();
+    this.lineageStore = normalizeLineageStore(
+      await this.ctx.storage.getData<LineageStore>(LINEAGE_DATA_KEY, createEmptyLineageStore())
+    );
+    await this.lineageMapModal.open(preferredChainRootId);
   }
 
   closeDialog(): void {
@@ -804,7 +937,27 @@ class HandoffWorkflowController {
       'Continue in New Chat'
     );
 
-    const footer = h('div', { className: 'aispp-handoff-foot' }, cancelBtn, submitBtn);
+    this.lineageMapEntryBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-btn aispp-btn-sm aispp-handoff-foot-lineage-btn',
+        onClick: () => {
+          this.closeDialog();
+          void this.openLineageMap();
+        },
+      },
+      '🗺 Lineage Map'
+    );
+    this.syncLineageEntryButton();
+
+    const footer = h(
+      'div',
+      { className: 'aispp-handoff-foot' },
+      this.lineageMapEntryBtn,
+      cancelBtn,
+      submitBtn
+    );
 
     const dialog = h(
       'dialog',
@@ -2088,6 +2241,8 @@ class HandoffWorkflowController {
     this.lastExtractedBrief = '';
 
     const sourceTitle = ctx.adapter.selectors.getCurrentChatTitle();
+    const sourceId = this.getCurrentPromptId();
+    const sourceCleanTitle = stripTransferPrefix(sourceTitle, this.settings.renamePrefix);
     const timeoutMs = Math.max(15, Number(this.settings.timeoutSeconds) || 180) * 1000;
     const promptText = buildHandoffPrompt({
       templateId: opts.templateId,
@@ -2106,7 +2261,9 @@ class HandoffWorkflowController {
       customNote: opts.customNote,
       overrideText: opts.overrideText,
       promptText,
+      sourceId,
       sourceTitle,
+      sourceCleanTitle,
       autoSend: opts.autoSend,
       timeoutMs,
       initialTurnCount: initialTurns.length,
@@ -2343,6 +2500,22 @@ class HandoffWorkflowController {
         sourceTitle: run.sourceTitle,
       };
       await ctx.storage.setData(PENDING_HANDOFF_KEY, pending);
+
+      if (run.sourceId) {
+        const now = Date.now();
+        const pendingLink: PendingLineageLink = {
+          fromId: run.sourceId,
+          fromTitle: run.sourceCleanTitle || run.sourceTitle,
+          createdAt: now,
+          expiresAt: now + PENDING_LINEAGE_TTL_MS,
+          template: run.templateId,
+          charCount: brief.length,
+          briefPreview: brief.replace(/\s+/g, ' ').trim().slice(0, 160),
+          promptFingerprint: computePromptFingerprint(brief),
+          historyId: historyEntry.id,
+        };
+        await ctx.storage.setData(PENDING_LINEAGE_KEY, pendingLink);
+      }
       if (signal.aborted) return;
 
       const navOk = await ctx.adapter.actions.navigateToNewChat({ signal });
@@ -2430,9 +2603,268 @@ class HandoffWorkflowController {
           durationMs: 3500,
         });
       }
+
+      await this.markNewChatIfPendingLink();
     } finally {
       this.isConsumingPending = false;
     }
+  }
+
+  private getCurrentPromptId(): string | null {
+    return extractPromptIdFromUrl(location.href);
+  }
+
+  private syncLineageEntryButton(): void {
+    if (!this.lineageMapEntryBtn) return;
+    const chains = getLineageChains(this.lineageStore);
+    this.lineageMapEntryBtn.textContent =
+      chains.length > 0 ? `🗺 Lineage Map (${chains.length})` : '🗺 Lineage Map';
+  }
+
+  private refreshLineagePillBadge(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const chatId = this.getCurrentPromptId();
+    if (!chatId) {
+      ctx.ui.setPillBadge(LINEAGE_BADGE_ID, null);
+      return;
+    }
+
+    const pos = getChatLineagePosition(this.lineageStore, chatId);
+    if (!pos.inLineage) {
+      ctx.ui.setPillBadge(LINEAGE_BADGE_ID, null);
+      return;
+    }
+
+    ctx.ui.setPillBadge(LINEAGE_BADGE_ID, {
+      text: pos.badgeText,
+      title: `Chat Lineage: Step ${pos.depth} of ${pos.chainTotal} — click for quick jump`,
+      tone: pos.badgeTone,
+      onClick: (anchorEl) => {
+        this.lineagePopover?.toggle(anchorEl);
+      },
+    });
+  }
+
+  private async markNewChatIfPendingLink(): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const pendingLink = await ctx.storage.getData<PendingLineageLink | null>(
+      PENDING_LINEAGE_KEY,
+      null
+    );
+    if (!pendingLink) {
+      this.sawNewChatForPendingLink = false;
+      return;
+    }
+    if (Date.now() > pendingLink.expiresAt) {
+      await ctx.storage.setData(PENDING_LINEAGE_KEY, null);
+      this.sawNewChatForPendingLink = false;
+      return;
+    }
+    this.sawNewChatForPendingLink = true;
+  }
+
+  private currentPageMatchesFingerprint(fingerprint?: string): boolean {
+    const ctx = this.ctx;
+    if (!ctx || !fingerprint) return false;
+    const userTurns = ctx.adapter.selectors.findUserTurns?.() ?? [];
+    for (const turn of userTurns) {
+      const compact = (turn.textContent || '').replace(/\s+/g, '');
+      if (compact.includes(fingerprint)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async handlePromptRouteSettled(): Promise<void> {
+    await this.tryCommitPendingLineageLink();
+    await this.syncCurrentChatTitleToLineage();
+    this.refreshLineagePillBadge();
+  }
+
+  private async tryCommitPendingLineageLink(): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx || this.isCommittingPendingLink) return;
+
+    const pendingLink = await ctx.storage.getData<PendingLineageLink | null>(
+      PENDING_LINEAGE_KEY,
+      null
+    );
+    if (!pendingLink) return;
+
+    if (Date.now() > pendingLink.expiresAt) {
+      await ctx.storage.setData(PENDING_LINEAGE_KEY, null);
+      this.sawNewChatForPendingLink = false;
+      return;
+    }
+
+    const targetId = this.getCurrentPromptId();
+    if (!targetId || targetId === pendingLink.fromId) return;
+    if (!this.sawNewChatForPendingLink) return;
+
+    this.isCommittingPendingLink = true;
+    try {
+      const latestStore = normalizeLineageStore(
+        await ctx.storage.getData<LineageStore>(LINEAGE_DATA_KEY, createEmptyLineageStore())
+      );
+      const isKnownNode = Boolean(latestStore.nodes[targetId]);
+      const matchesFingerprint = this.currentPageMatchesFingerprint(pendingLink.promptFingerprint);
+      if (isKnownNode && !matchesFingerprint) {
+        return;
+      }
+
+      const liveTitle = ctx.adapter.selectors.getCurrentChatTitle();
+      let committed = false;
+      const updatedStore = await ctx.storage.mutateData<LineageStore>(
+        LINEAGE_DATA_KEY,
+        createEmptyLineageStore(),
+        (raw) => {
+          const base = normalizeLineageStore(raw);
+          const res = addLineageLink(base, {
+            fromId: pendingLink.fromId,
+            toId: targetId,
+            fromTitle: pendingLink.fromTitle,
+            toTitle: liveTitle,
+            createdAt: Date.now(),
+            template: pendingLink.template,
+            charCount: pendingLink.charCount,
+            briefPreview: pendingLink.briefPreview,
+            historyId: pendingLink.historyId,
+          });
+          if (res.added || res.reason === undefined) {
+            committed = true;
+            return res.store;
+          }
+          return base;
+        }
+      );
+
+      await ctx.storage.setData(PENDING_LINEAGE_KEY, null);
+      this.sawNewChatForPendingLink = false;
+      this.lineageStore = normalizeLineageStore(updatedStore);
+      this.refreshLineagePillBadge();
+      this.syncLineageEntryButton();
+
+      if (committed) {
+        const cleanFrom =
+          stripTransferPrefix(pendingLink.fromTitle, this.settings.renamePrefix) ||
+          pendingLink.fromId;
+        ctx.ui.toast(`⛓ Linked to "${cleanFrom}"`, { level: 'info', durationMs: 3200 });
+        this.scheduleDelayedTitleSync(targetId, 3500);
+      }
+    } finally {
+      this.isCommittingPendingLink = false;
+    }
+  }
+
+  private scheduleDelayedTitleSync(expectedChatId: string, delayMs: number): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    if (this.titleSyncTimerId !== -1) {
+      ctx.timers.clearTimeout(this.titleSyncTimerId);
+    }
+    this.titleSyncTimerId = ctx.timers.setTimeout(() => {
+      this.titleSyncTimerId = -1;
+      if (this.getCurrentPromptId() === expectedChatId) {
+        void this.syncCurrentChatTitleToLineage();
+      }
+    }, delayMs);
+  }
+
+  private async syncCurrentChatTitleToLineage(): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const chatId = this.getCurrentPromptId();
+    if (!chatId || !this.lineageStore.nodes[chatId]) return;
+
+    const liveTitle = ctx.adapter.selectors.getCurrentChatTitle();
+    const preview = updateNodeTitle(this.lineageStore, chatId, liveTitle);
+    if (!preview.changed) return;
+
+    const updated = await ctx.storage.mutateData<LineageStore>(
+      LINEAGE_DATA_KEY,
+      createEmptyLineageStore(),
+      (raw) => {
+        const base = normalizeLineageStore(raw);
+        return updateNodeTitle(base, chatId, liveTitle).store;
+      }
+    );
+    this.lineageStore = normalizeLineageStore(updated);
+    this.refreshLineagePillBadge();
+  }
+
+  private async handleManualLineageLink(params: {
+    fromId: string;
+    toId: string;
+    fromTitle?: string;
+    toTitle?: string;
+  }): Promise<{ ok: boolean; error?: string }> {
+    const ctx = this.ctx;
+    if (!ctx) return { ok: false, error: 'Plugin is not active.' };
+
+    let linkResult: { added: boolean; reason?: 'self-loop' | 'cycle' } = { added: false };
+    const updated = await ctx.storage.mutateData<LineageStore>(
+      LINEAGE_DATA_KEY,
+      createEmptyLineageStore(),
+      (raw) => {
+        const base = normalizeLineageStore(raw);
+        const res = addLineageLink(base, {
+          fromId: params.fromId,
+          toId: params.toId,
+          fromTitle: params.fromTitle,
+          toTitle: params.toTitle,
+          template: 'manual',
+        });
+        linkResult = { added: res.added, reason: res.reason };
+        return res.store;
+      }
+    );
+
+    if (linkResult.reason === 'self-loop') {
+      return { ok: false, error: 'Parent and Child cannot be the same chat.' };
+    }
+    if (linkResult.reason === 'cycle') {
+      return { ok: false, error: 'Cannot create link: that would form a cycle in the chain.' };
+    }
+
+    this.lineageStore = normalizeLineageStore(updated);
+    this.refreshLineagePillBadge();
+    this.syncLineageEntryButton();
+    ctx.ui.toast(
+      linkResult.added ? '⛓ Linked chats in Lineage Map' : 'Updated existing chat link',
+      { level: 'info', durationMs: 2600 }
+    );
+    return { ok: true };
+  }
+
+  private async handleRemoveLineageEdge(fromId: string, toId: string): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const updated = await ctx.storage.mutateData<LineageStore>(
+      LINEAGE_DATA_KEY,
+      createEmptyLineageStore(),
+      (raw) => removeEdge(normalizeLineageStore(raw), fromId, toId)
+    );
+    this.lineageStore = normalizeLineageStore(updated);
+    this.refreshLineagePillBadge();
+    this.syncLineageEntryButton();
+    ctx.ui.toast('Unlinked chat from chain', { level: 'info', durationMs: 2200 });
+  }
+
+  private async handleRemoveLineageNode(chatId: string): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const updated = await ctx.storage.mutateData<LineageStore>(
+      LINEAGE_DATA_KEY,
+      createEmptyLineageStore(),
+      (raw) => removeNode(normalizeLineageStore(raw), chatId)
+    );
+    this.lineageStore = normalizeLineageStore(updated);
+    this.refreshLineagePillBadge();
+    this.syncLineageEntryButton();
+    ctx.ui.toast('Removed chat from Lineage Map', { level: 'info', durationMs: 2200 });
   }
 }
 

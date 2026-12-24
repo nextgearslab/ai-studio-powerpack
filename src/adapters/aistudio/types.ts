@@ -168,6 +168,7 @@ export interface AiStudioSelectors {
   getMicSnapshot(btn: HTMLElement | null): MicSnapshot | null;
   isMicActive(btn: HTMLElement | null, restingSnapshot: MicSnapshot | null, fallbackKnown: boolean): boolean;
   findModelTurns(): Element[];
+  findUserTurns(): Element[];
   findModelTurnActionBar(turnEl: Element | null): HTMLElement | null;
   extractCleanResponse(turnEl: Element | null, opts?: CleanResponseOptions): string;
   extractReadableTurnText(turnEl: Element | null, opts?: ReadableTurnTextOptions): ReadableTurnTextResult;

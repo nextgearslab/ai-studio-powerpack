@@ -254,6 +254,7 @@ describe('handoff-workflow inline prompt editor modal', () => {
       unregisterToolbarButton: vi.fn(),
       registerQuickAction: vi.fn((def) => registeredQuickActions.push(def)),
       unregisterQuickAction: vi.fn(),
+      setPillBadge: vi.fn(),
       mountDialog: vi.fn((id, el) => {
         Object.assign(el, {
           showModal: () => el.setAttribute('open', ''),
@@ -396,6 +397,7 @@ describe('handoff-workflow inline prompt editor modal', () => {
         unregisterToolbarButton: vi.fn(),
         registerQuickAction: vi.fn((def) => registeredQuickActions.push(def)),
         unregisterQuickAction: vi.fn(),
+        setPillBadge: vi.fn(),
         mountDialog: vi.fn((id, el) => {
           Object.assign(el, {
             showModal: () => el.setAttribute('open', ''),
@@ -906,6 +908,7 @@ describe('handoff-workflow sanity guard', () => {
         registeredQuickActions.push(def);
       }),
       unregisterQuickAction: vi.fn(),
+      setPillBadge: vi.fn(),
       mountDialog: vi.fn((id, el) => {
         Object.assign(el, {
           showModal: () => {
@@ -1029,6 +1032,7 @@ describe('handoff-workflow wait-for-save step', () => {
         registeredQuickActions.push(def);
       }),
       unregisterQuickAction: vi.fn(),
+      setPillBadge: vi.fn(),
       mountDialog: vi.fn((id, el) => {
         Object.assign(el, {
           showModal: () => el.setAttribute('open', ''),
@@ -1306,6 +1310,7 @@ describe('PluginManager quick-action auto-cleanup', () => {
       unregisterToolbarButton: vi.fn(),
       registerQuickAction: vi.fn(),
       unregisterQuickAction: vi.fn(),
+      setPillBadge: vi.fn(),
       mountDialog: vi.fn(),
       unmountDialog: vi.fn(),
       addStyleSheet: vi.fn(),
@@ -1410,6 +1415,7 @@ describe('handoff-workflow quota limit-hit recovery, fallback picker, and live a
         registeredQuickActions.push(def);
       }),
       unregisterQuickAction: vi.fn(),
+      setPillBadge: vi.fn(),
       mountDialog: vi.fn((id, el) => {
         Object.assign(el, {
           showModal: () => el.setAttribute('open', ''),
@@ -1715,6 +1721,7 @@ describe('handoff-workflow optional rename current chat on handoff', () => {
         registeredQuickActions.push(def);
       }),
       unregisterQuickAction: vi.fn(),
+      setPillBadge: vi.fn(),
       mountDialog: vi.fn((id, el) => {
         Object.assign(el, {
           showModal: () => el.setAttribute('open', ''),

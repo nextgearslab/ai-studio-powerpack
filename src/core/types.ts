@@ -111,6 +111,13 @@ export interface QuickActionDef {
   onClick: () => void | Promise<void>;
 }
 
+export interface PillBadgeOptions {
+  text: string;
+  title?: string;
+  tone?: 'neutral' | 'accent';
+  onClick: (anchorEl: HTMLElement) => void | Promise<void>;
+}
+
 export interface SelectOption {
   value: string;
   label: string;
@@ -252,6 +259,7 @@ export interface ShadowUiHost {
   unregisterToolbarButton(id: string): void;
   registerQuickAction(def: QuickActionDef): void;
   unregisterQuickAction(id: string): void;
+  setPillBadge(id: string, badge: PillBadgeOptions | null): void;
   mountDialog(id: string, dialogEl: HTMLDialogElement): void;
   unmountDialog(id: string): void;
   addStyleSheet(id: string, css: string): void;

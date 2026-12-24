@@ -119,6 +119,7 @@ export const CORE_SHADOW_CSS = `
 }
 
 .aispp-launcher-btn:focus-visible,
+.aispp-pill-badge:focus-visible,
 .aispp-quick-btn:focus-visible,
 .aispp-quick-item:focus-visible,
 .aispp-btn:focus-visible,
@@ -227,6 +228,61 @@ export const CORE_SHADOW_CSS = `
 
 .aispp-toolbar-slot:empty {
   display: none;
+}
+
+/* Plugin-Agnostic Pill Badges */
+.aispp-pill-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.aispp-pill-badges:empty {
+  display: none;
+}
+
+.aispp-pill-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-family: var(--aispp-font);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.12s ease;
+}
+
+.aispp-pill-badge:active {
+  transform: scale(0.97);
+}
+
+.aispp-pill-badge--neutral {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--aispp-border);
+  color: var(--aispp-text);
+}
+
+.aispp-pill-badge--neutral:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: #5f6368;
+}
+
+.aispp-pill-badge--accent {
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.2), rgba(56, 189, 248, 0.16));
+  border: 1px solid rgba(125, 211, 252, 0.52);
+  color: #cfe4ff;
+}
+
+.aispp-pill-badge--accent:hover {
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.3), rgba(56, 189, 248, 0.24));
+  border-color: rgba(147, 197, 253, 0.8);
+  color: #eef6ff;
 }
 
 /* Shared Buttons & Form Controls */

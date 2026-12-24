@@ -202,6 +202,7 @@ function createMockUiHarness() {
     unregisterQuickAction: vi.fn((id: string) => {
       quickActions.delete(id);
     }),
+    setPillBadge: vi.fn(),
     mountDialog: vi.fn(),
     unmountDialog: vi.fn(),
     addStyleSheet: vi.fn((id: string, css: string) => {

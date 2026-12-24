@@ -396,6 +396,8 @@ export class PluginManager {
       },
     };
 
+    const registeredPillBadges = new Set<string>();
+
     const trackedUi: ShadowUiHost = {
       toast: (msg, opts) => this.ui.toast(msg, opts),
       mountFloatingPanel: (panelId, el) => {
@@ -421,6 +423,22 @@ export class PluginManager {
       },
       unregisterQuickAction: (actionId) => {
         this.ui.unregisterQuickAction(`${plugin.id}:${actionId}`);
+      },
+      setPillBadge: (badgeId, badge) => {
+        const namespaced = `${plugin.id}:${badgeId}`;
+        if (!badge) {
+          this.ui.setPillBadge(namespaced, null);
+          registeredPillBadges.delete(namespaced);
+          return;
+        }
+        this.ui.setPillBadge(namespaced, badge);
+        if (!registeredPillBadges.has(namespaced)) {
+          registeredPillBadges.add(namespaced);
+          disposables.track(() => {
+            registeredPillBadges.delete(namespaced);
+            this.ui.setPillBadge(namespaced, null);
+          });
+        }
       },
       mountDialog: (dialogId, dialogEl) => {
         const namespaced = `${plugin.id}:${dialogId}`;

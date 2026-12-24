@@ -659,6 +659,28 @@ export function findModelTurns(): Element[] {
   );
 }
 
+export function findUserTurns(): Element[] {
+  let turns = Array.from(document.querySelectorAll('ms-chat-turn')).filter((t) => {
+    if (isOwnUiNode(t)) return false;
+    return Boolean(
+      t.querySelector('[data-turn-role="User"], .chat-turn-container.user, .user-prompt-container') ||
+        (t.getAttribute('data-turn-role') || '').toLowerCase() === 'user'
+    );
+  });
+  if (turns.length > 0) return filterOutermost(turns);
+
+  turns = Array.from(document.querySelectorAll('[data-turn-role="User"]')).filter(
+    (t) => !isOwnUiNode(t)
+  );
+  if (turns.length > 0) return filterOutermost(turns);
+
+  return filterOutermost(
+    Array.from(
+      document.querySelectorAll('.chat-turn-container.user, .user-prompt-container')
+    ).filter((t) => !isOwnUiNode(t))
+  );
+}
+
 const BOTTOM_ACTION_BAR_SELECTORS = [
   'ms-turn-footer',
   '[class*="model-turn-footer"]',
@@ -1682,6 +1704,7 @@ export const aistudioSelectors: AiStudioSelectors = {
   getMicSnapshot,
   isMicActive,
   findModelTurns,
+  findUserTurns,
   findModelTurnActionBar,
   extractCleanResponse,
   extractReadableTurnText,

@@ -1,6 +1,7 @@
 import type { StorageManager } from '../storage';
 import {
   STORAGE_KEYS,
+  type PillBadgeOptions,
   type QuickActionDef,
   type ShadowUiHost,
   type ToastOptions,
@@ -22,6 +23,7 @@ export class ShadowHostManager implements ShadowUiHost {
   private shadow: ShadowRoot | null = null;
   private toastWrap: HTMLDivElement | null = null;
   private toolbarEl: HTMLDivElement | null = null;
+  private pillBadgesSlot: HTMLDivElement | null = null;
   private toolbarSlot: HTMLDivElement | null = null;
   private quickActionsBtn: HTMLButtonElement | null = null;
   private quickMenuEl: HTMLDivElement | null = null;
@@ -34,6 +36,7 @@ export class ShadowHostManager implements ShadowUiHost {
   private readonly extraSheets = new Map<string, CSSStyleSheet>();
   private readonly floatingPanels = new Map<string, HTMLElement>();
   private readonly toolbarButtons = new Map<string, { def: ToolbarButtonDef; el: HTMLButtonElement }>();
+  private readonly pillBadges = new Map<string, { opts: PillBadgeOptions; el: HTMLButtonElement }>();
   private readonly quickActions = new Map<string, QuickActionDef>();
   private readonly dialogs = new Map<string, HTMLDialogElement>();
   private onOpenSettingsCb: ((pluginId?: string) => void) | null = null;
@@ -101,6 +104,7 @@ export class ShadowHostManager implements ShadowUiHost {
       this.toastWrap = h('div', { className: 'aispp-toast-wrap', 'aria-live': 'polite' });
       this.floatingLayer = h('div', { className: 'aispp-floating-layer' });
       this.dialogLayer = h('div', { className: 'aispp-dialog-layer' });
+      this.pillBadgesSlot = h('div', { className: 'aispp-pill-badges' });
       this.toolbarSlot = h('div', { className: 'aispp-toolbar-slot' });
 
       const dragHandle = h('span', {
@@ -159,6 +163,7 @@ export class ShadowHostManager implements ShadowUiHost {
         { className: 'aispp-toolbar', role: 'toolbar', 'aria-label': 'AI Studio Powerpack' },
         dragHandle,
         launcherBtn,
+        this.pillBadgesSlot,
         this.quickActionsBtn,
         this.toolbarSlot
       );
@@ -179,6 +184,9 @@ export class ShadowHostManager implements ShadowUiHost {
       // Re-attach any already-registered items
       for (const panel of this.floatingPanels.values()) {
         this.floatingLayer.appendChild(panel);
+      }
+      for (const { el } of this.pillBadges.values()) {
+        this.pillBadgesSlot.appendChild(el);
       }
       for (const { el } of this.toolbarButtons.values()) {
         this.toolbarSlot.appendChild(el);
@@ -299,6 +307,59 @@ export class ShadowHostManager implements ShadowUiHost {
       this.closeQuickMenu(false);
     }
     this.syncQuickActionsUi();
+  }
+
+  setPillBadge(id: string, badge: PillBadgeOptions | null): void {
+    if (!badge || !badge.text.trim()) {
+      const existing = this.pillBadges.get(id);
+      if (existing) {
+        existing.el.remove();
+        this.pillBadges.delete(id);
+        this.applyLauncherPosition();
+      }
+      return;
+    }
+
+    this.ensureMounted();
+    const toneClass =
+      badge.tone === 'accent' ? 'aispp-pill-badge--accent' : 'aispp-pill-badge--neutral';
+    const existing = this.pillBadges.get(id);
+
+    if (existing) {
+      existing.opts = badge;
+      existing.el.textContent = badge.text;
+      existing.el.title = badge.title ?? badge.text;
+      existing.el.setAttribute('aria-label', badge.title ?? badge.text);
+      existing.el.className = `aispp-pill-badge ${toneClass}`;
+      this.applyLauncherPosition();
+      return;
+    }
+
+    const el = h(
+      'button',
+      {
+        type: 'button',
+        className: `aispp-pill-badge ${toneClass}`,
+        title: badge.title ?? badge.text,
+        'aria-label': badge.title ?? badge.text,
+        onClick: (e: Event) => {
+          e.stopPropagation();
+          if (this.quickMenuOpen) {
+            this.closeQuickMenu(false);
+          }
+          const current = this.pillBadges.get(id);
+          if (!current) return;
+          Promise.resolve(current.opts.onClick(el)).catch((err) => {
+            console.error(`[AI Studio Powerpack] Pill badge "${id}" failed:`, err);
+          });
+        },
+      },
+      badge.text
+    );
+
+    this.pillBadges.set(id, { opts: badge, el });
+    this.pillBadgesSlot?.appendChild(el);
+    this.applyLauncherPosition();
   }
 
   mountDialog(id: string, dialogEl: HTMLDialogElement): void {
