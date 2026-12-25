@@ -11,6 +11,11 @@ import {
   tagWideChatContainers,
 } from './layout';
 import {
+  hydrateAndReadAllTurns,
+  readRenderedTurns,
+  scrollToTurnIndex,
+} from './transcript';
+import {
   extractCleanResponse,
   extractModelIdFromElement,
   extractModelIdFromText,
@@ -94,6 +99,89 @@ export function readPromptText(el?: HTMLElement | null): string {
   return target.tagName === 'TEXTAREA'
     ? (target as HTMLTextAreaElement).value || ''
     : target.textContent || '';
+}
+
+export function getPromptInputElement(doc: Document = document): HTMLTextAreaElement | null {
+  if (doc === document) {
+    const found = findPromptTextarea();
+    if (found && found.tagName === 'TEXTAREA') {
+      return found as HTMLTextAreaElement;
+    }
+  }
+
+  const candidates = doc.querySelectorAll<HTMLTextAreaElement>(
+    'ms-prompt-box textarea, textarea[placeholder*="prompt" i], textarea[placeholder*="Start typing" i], textarea[placeholder*="Type something" i], textarea[aria-label*="prompt" i], footer textarea'
+  );
+  let best: HTMLTextAreaElement | null = null;
+  for (const el of candidates) {
+    if (el.closest('#aispp-shadow-host, [data-aispp-root="1"]')) continue;
+    if (el.closest('[role="dialog"], .cdk-overlay-container, mat-dialog-container')) continue;
+    const placeholder = (el.getAttribute('placeholder') || '').toLowerCase();
+    const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+    if (placeholder.includes('search') || aria.includes('search')) continue;
+    if (placeholder.includes('system instruction') || aria.includes('system instruction')) {
+      continue;
+    }
+    best = el;
+  }
+  return best;
+}
+
+export function replacePromptRange(
+  textarea: HTMLTextAreaElement,
+  start: number,
+  end: number,
+  replacement: string,
+  cursorOffset?: number
+): boolean {
+  if (!textarea || textarea.tagName !== 'TEXTAREA') return false;
+
+  const current = textarea.value || '';
+  const safeStart = Math.max(0, Math.min(current.length, Math.trunc(start)));
+  const safeEnd = Math.max(safeStart, Math.min(current.length, Math.trunc(end)));
+  const nextValue = `${current.slice(0, safeStart)}${replacement}${current.slice(safeEnd)}`;
+  const relOffset = cursorOffset !== undefined ? cursorOffset : replacement.length;
+  const caret = Math.max(0, Math.min(nextValue.length, safeStart + relOffset));
+
+  const proto =
+    textarea.ownerDocument?.defaultView?.HTMLTextAreaElement?.prototype ??
+    window.HTMLTextAreaElement.prototype;
+  const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  if (nativeSetter) {
+    nativeSetter.call(textarea, nextValue);
+  } else {
+    textarea.value = nextValue;
+  }
+
+  try {
+    textarea.setSelectionRange(caret, caret);
+  } catch {
+    textarea.selectionStart = caret;
+    textarea.selectionEnd = caret;
+  }
+
+  try {
+    textarea.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        cancelable: true,
+        inputType: 'insertReplacementText',
+        data: replacement,
+      })
+    );
+  } catch {
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  textarea.dispatchEvent(new Event('change', { bubbles: true }));
+
+  try {
+    textarea.setSelectionRange(caret, caret);
+  } catch {
+    textarea.selectionStart = caret;
+    textarea.selectionEnd = caret;
+  }
+
+  return true;
 }
 
 export function writePromptTextSync(el: HTMLElement, text: string): void {
@@ -1311,6 +1399,8 @@ export function mountModelTurnActionButtons(
 
 export const aistudioActions: AiStudioActions = {
   readPromptText,
+  getPromptInputElement,
+  replacePromptRange,
   setPromptText,
   writePromptTextSync,
   submitPrompt,
@@ -1323,6 +1413,9 @@ export const aistudioActions: AiStudioActions = {
   getModelTurns,
   getLastResponseText,
   getLastResponseMarkdown,
+  readRenderedTurns,
+  hydrateAndReadAllTurns,
+  scrollToTurnIndex,
   navigateToNewChat,
   scrubPromptBoxOverlays,
   listAvailableModels,

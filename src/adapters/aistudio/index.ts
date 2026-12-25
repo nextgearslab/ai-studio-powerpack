@@ -2,7 +2,19 @@ import { aistudioActions } from './actions';
 import { aistudioSelectors } from './selectors';
 import type { AiStudioAdapter } from './types';
 
-export { aistudioActions, aistudioSelectors };
+export {
+  aistudioActions,
+  aistudioSelectors,
+};
+export {
+  getPromptInputElement,
+  replacePromptRange,
+} from './actions';
+export {
+  hydrateAndReadAllTurns,
+  readRenderedTurns,
+  scrollToTurnIndex,
+} from './transcript';
 export {
   getChatTurnCount,
   getHeaderTokenCount,

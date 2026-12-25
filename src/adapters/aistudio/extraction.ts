@@ -882,7 +882,7 @@ function resolveCanonicalTurnRoot(turnEl: Element): Element {
   return turnEl;
 }
 
-interface CleanTurnMarkdownResult {
+export interface CleanTurnMarkdownResult {
   markdown: string;
   hasCodeBlocks: boolean;
   codeBlockCount: number;
@@ -890,10 +890,11 @@ interface CleanTurnMarkdownResult {
 }
 
 /**
- * Shared full-turn extraction pipeline used by both `extractResponseMarkdown`
- * (handoff-workflow) and `extractReadableTurnText` (read-aloud).
+ * Shared full-turn extraction pipeline used by `extractResponseMarkdown`
+ * (handoff-workflow), `extractReadableTurnText` (read-aloud), and
+ * `readRenderedTurns` (turn-navigator).
  */
-function serializeCleanTurnMarkdown(turnEl: Element): CleanTurnMarkdownResult {
+export function serializeCleanTurnMarkdown(turnEl: Element): CleanTurnMarkdownResult {
   const rootEl = resolveCanonicalTurnRoot(turnEl);
   const clone = rootEl.cloneNode(true) as Element;
 

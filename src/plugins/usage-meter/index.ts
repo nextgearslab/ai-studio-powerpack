@@ -1245,21 +1245,26 @@ class UsageMeterController {
     return record;
   }
 
+  private clearNetworkDrift(): void {
+    this.consecutiveDomFallbacks = 0;
+    this.ctx?.health.clearAnomaly('usage-meter:network-drift');
+  }
+
   private trackCaptureHealth(source: string, model: string): void {
     const ctx = this.ctx;
     if (!ctx) return;
 
     if (source === 'dom_fallback') {
       this.consecutiveDomFallbacks++;
-      if (this.consecutiveDomFallbacks >= 2) {
+      if (this.consecutiveDomFallbacks >= 3) {
         ctx.health.reportAnomaly({
           id: 'usage-meter:network-drift',
           source: 'usage-meter',
           category: 'network',
           severity: 'warn',
           message:
-            'Network capture missed 2+ consecutive turns — AI Studio API format may have changed',
-          details: `Consecutive DOM fallback turns: ${this.consecutiveDomFallbacks}`,
+            'Network capture missed 3+ consecutive turns — AI Studio API format may have changed',
+          details: `Consecutive unreconciled DOM fallback turns: ${this.consecutiveDomFallbacks}`,
         });
       }
     } else if (
@@ -1267,10 +1272,10 @@ class UsageMeterController {
       source === 'update_prompt' ||
       source === 'count_tokens' ||
       source === 'ui_counter' ||
-      source === 'estimate'
+      source === 'estimate' ||
+      source === 'drive_sync'
     ) {
-      this.consecutiveDomFallbacks = 0;
-      ctx.health.clearAnomaly('usage-meter:network-drift');
+      this.clearNetworkDrift();
     }
 
     if (normalizeModel(model) === 'unknown') {
@@ -1505,6 +1510,9 @@ class UsageMeterController {
     if (!recent || Date.now() - recent.ts > 30_000) return;
     if (recent.source === 'usage_metadata') return;
 
+    if (recent.source === 'dom_fallback') {
+      this.clearNetworkDrift();
+    }
     void this.mutateState((st) => {
       const t = st.turns.find((x) => x.id === recent.id);
       if (t && t.source !== 'usage_metadata') {
@@ -1741,6 +1749,7 @@ class UsageMeterController {
       Array.isArray(root[13]) && Array.isArray(root[13][0]) ? (root[13][0] as unknown[]) : [];
     if (chunks.length === 0) {
       if (resolvedModel !== 'unknown' && this.hasReconcilableUnknownTurns(chatId, now)) {
+        this.clearNetworkDrift();
         void this.mutateState((st) => {
           reconcileUnknownDomFallbackTurns(st, chatId, resolvedModel, now);
         });
@@ -1858,6 +1867,7 @@ class UsageMeterController {
 
     if (lastModelIdx < 0 || (lastIn === 0 && lastOut === 0)) {
       if (resolvedModel !== 'unknown' && this.hasReconcilableUnknownTurns(chatId, now)) {
+        this.clearNetworkDrift();
         void this.mutateState((st) => {
           reconcileUnknownDomFallbackTurns(st, chatId, resolvedModel, now);
         });
@@ -1908,6 +1918,7 @@ class UsageMeterController {
     const isFresh = lastModelTsMs > 0 ? Math.abs(now - lastModelTsMs) < 120_000 : false;
     if (!isFresh || this.seenUpdatePromptTurns.has(turnKey)) {
       if (resolvedModel !== 'unknown' && this.hasReconcilableUnknownTurns(chatId, now)) {
+        this.clearNetworkDrift();
         void this.mutateState((st) => {
           reconcileUnknownDomFallbackTurns(st, chatId, resolvedModel, now);
         });
@@ -1915,12 +1926,35 @@ class UsageMeterController {
       return;
     }
 
-    const alreadyInState = this.appState.turns.some(
+    const existingTurn = this.appState.turns.find(
       (t) => t.chatId === chatId && Math.abs((t.ts || 0) - lastModelTsMs) < 20_000
     );
     this.seenUpdatePromptTurns.add(turnKey);
-    if (alreadyInState) {
-      if (resolvedModel !== 'unknown' && this.hasReconcilableUnknownTurns(chatId, now)) {
+    if (existingTurn) {
+      if (existingTurn.source === 'dom_fallback') {
+        this.trackCaptureHealth('update_prompt', resolvedModel);
+        void this.mutateState((st) => {
+          const t = st.turns.find((x) => x.id === existingTurn.id);
+          if (t && t.source === 'dom_fallback') {
+            if (chatTitle && (!t.chatTitle || t.chatTitle === chatId)) t.chatTitle = chatTitle;
+            if (resolvedModel !== 'unknown' && normalizeModel(t.model) === 'unknown') {
+              t.model = resolvedModel;
+            }
+            t.inTok = lastIn;
+            t.outTok = lastOut;
+            t.thinkTok = Math.max(t.thinkTok || 0, lastThink);
+            t.source = 'update_prompt';
+            if (turnStatus === 'rate_limited') {
+              t.status = 'rate_limited';
+              t.note = turnNote;
+            }
+          }
+          if (resolvedModel !== 'unknown') {
+            reconcileUnknownDomFallbackTurns(st, chatId, resolvedModel, now);
+          }
+        });
+      } else if (resolvedModel !== 'unknown' && this.hasReconcilableUnknownTurns(chatId, now)) {
+        this.clearNetworkDrift();
         void this.mutateState((st) => {
           reconcileUnknownDomFallbackTurns(st, chatId, resolvedModel, now);
         });

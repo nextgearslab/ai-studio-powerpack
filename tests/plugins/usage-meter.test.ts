@@ -5,6 +5,7 @@ import {
   findLockoutAlertElements,
 } from '../../src/adapters/aistudio/selectors';
 import { EventBus } from '../../src/core/event-bus';
+import { HealthMonitor } from '../../src/core/health';
 import { PluginManager } from '../../src/core/plugin-manager';
 import { StorageManager, type StorageBackend } from '../../src/core/storage';
 import {
@@ -2925,5 +2926,156 @@ describe('Usage Meter user-canceled turn tracking', () => {
     const res = parseAndValidateMeterState(JSON.parse(JSON.stringify(state)));
     expect(res.ok).toBe(true);
     if (res.ok) expect(res.state.turns[0].status).toBe('canceled');
+  });
+});
+
+describe('Usage Meter network-drift anomaly threshold & reconciliation', () => {
+  let manager: PluginManager | null = null;
+  let storage: StorageManager;
+  let bus: EventBus;
+  let ui: ReturnType<typeof createMockUi>;
+  const GEN_URL =
+    'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent';
+  const UPDATE_URL =
+    'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/UpdatePrompt';
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.textContent = '';
+    storage = new StorageManager(createMemoryBackend());
+    bus = new EventBus();
+    ui = createMockUi();
+  });
+
+  afterEach(async () => {
+    if (manager) {
+      await manager.setEnabled('usage-meter', false);
+      manager = null;
+    }
+    document.body.textContent = '';
+    vi.useRealTimers();
+  });
+
+  function mountTokenCounter(tokens: number): HTMLElement {
+    let el = document.querySelector<HTMLElement>('.v3-token-count-value');
+    if (!el) {
+      const wrap = document.createElement('ms-token-count');
+      el = document.createElement('span');
+      el.className = 'v3-token-count-value';
+      wrap.appendChild(el);
+      document.body.appendChild(wrap);
+    }
+    el.textContent = `${tokens.toLocaleString()} / 1,048,576`;
+    return el;
+  }
+
+  async function triggerDomFallbackTurn(
+    runBtn: HTMLButtonElement,
+    nextTokens: number
+  ): Promise<void> {
+    await flushMutationsAndTimers(3000);
+    runBtn.click();
+    await flushMutationsAndTimers(200);
+    mountTokenCounter(nextTokens);
+    await flushMutationsAndTimers(4600);
+  }
+
+  it('warns only at >= 3 consecutive unreconciled dom_fallback turns and clears on UpdatePrompt/GenerateContent reconciliation', async () => {
+    mountModelSelector('gemini-4-neon');
+    const runBtn = mountRunButton();
+    mountTokenCounter(1000);
+
+    const health = new HealthMonitor();
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter, health });
+    manager.register(usageMeterPlugin);
+    await manager.boot();
+    await flushMutationsAndTimers(500);
+
+    const hasNetworkDrift = (): boolean =>
+      health
+        .getSummary()
+        .anomalies.some((a) => a.id === 'usage-meter:network-drift');
+
+    // Turn 1: unreconciled dom_fallback -> no warning yet
+    await triggerDomFallbackTurn(runBtn, 1500);
+    expect(hasNetworkDrift()).toBe(false);
+
+    // Turn 2: 2nd consecutive unreconciled dom_fallback -> still no warning (threshold is 3)
+    await triggerDomFallbackTurn(runBtn, 2200);
+    expect(hasNetworkDrift()).toBe(false);
+
+    // Reconcile Turn 2 via UpdatePrompt -> resets consecutive counter cleanly
+    const nowSec = Math.floor(Date.now() / 1000);
+    const updatePayload = JSON.stringify([
+      'prompts/session:/',
+      null,
+      null,
+      [null, null, 'models/gemini-4-neon'],
+      ['Drift Test Chat'],
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      [
+        [
+          ['hello', null, null, null, null, null, null, null, 'user', null, null, null, null, null, null, null, null, null, 1800],
+          ['world', null, null, null, null, null, null, null, 'model', null, null, null, null, null, null, null, null, null, 400, false, null, null, null, null, null, null, null, null, null, null, null, null, [nowSec]],
+        ],
+      ],
+    ]);
+    bus.emit('net:rpc-complete', {
+      kind: 'update_prompt',
+      url: UPDATE_URL,
+      reqBodyText: '',
+      status: 200,
+      resText: updatePayload,
+      preDomTokens: null,
+      preModel: 'gemini-4-neon',
+      chatId: 'session:/',
+      chatTitle: 'Drift Test Chat',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(200);
+    expect(hasNetworkDrift()).toBe(false);
+
+    // Two more dom_fallback turns after reconciliation must NOT trigger drift (counter was reset to 0)
+    await triggerDomFallbackTurn(runBtn, 3000);
+    await triggerDomFallbackTurn(runBtn, 3800);
+    expect(hasNetworkDrift()).toBe(false);
+
+    // Third consecutive unreconciled dom_fallback turn DOES trigger usage-meter:network-drift
+    await triggerDomFallbackTurn(runBtn, 4600);
+    expect(hasNetworkDrift()).toBe(true);
+
+    // A real GenerateContent network capture clears usage-meter:network-drift cleanly
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: GEN_URL,
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'hi']]]),
+      status: 200,
+      resText: JSON.stringify({
+        usageMetadata: {
+          promptTokenCount: 4700,
+          candidatesTokenCount: 250,
+          thoughtsTokenCount: 0,
+        },
+      }),
+      preDomTokens: 4600,
+      preModel: 'gemini-4-neon',
+      chatId: 'session:/',
+      chatTitle: 'Drift Test Chat',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(200);
+    expect(hasNetworkDrift()).toBe(false);
   });
 });

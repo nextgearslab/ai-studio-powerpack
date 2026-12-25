@@ -142,6 +142,24 @@ export interface RenameCurrentChatOptions {
   settleMs?: number;
 }
 
+export interface TranscriptTurn {
+  index: number;
+  role: 'user' | 'model';
+  text: string;
+  thought?: string;
+  timestamp?: string;
+  hasCode: boolean;
+  virtualized: boolean;
+  element?: HTMLElement;
+}
+
+export interface HydrateTurnsOptions {
+  onProgress?: (loaded: number, total: number) => void;
+  signal?: AbortSignal;
+  doc?: Document;
+  settleMs?: number;
+}
+
 export interface AiStudioSelectors {
   readonly TOOL_LABELS: readonly string[];
   isNewChatPath(pathname?: string): boolean;
@@ -211,6 +229,14 @@ export interface AiStudioSelectors {
 
 export interface AiStudioActions {
   readPromptText(el?: HTMLElement | null): string;
+  getPromptInputElement(doc?: Document): HTMLTextAreaElement | null;
+  replacePromptRange(
+    textarea: HTMLTextAreaElement,
+    start: number,
+    end: number,
+    replacement: string,
+    cursorOffset?: number
+  ): boolean;
   setPromptText(text: string, opts?: SetPromptTextOptions): Promise<boolean>;
   writePromptTextSync(el: HTMLElement, text: string): void;
   submitPrompt(opts?: SubmitPromptOptions): Promise<boolean>;
@@ -223,6 +249,9 @@ export interface AiStudioActions {
   getModelTurns(): Element[];
   getLastResponseText(opts?: CleanResponseOptions): string;
   getLastResponseMarkdown(opts?: { preferredRawMarkdown?: string }): string;
+  readRenderedTurns(doc?: Document): TranscriptTurn[];
+  hydrateAndReadAllTurns(opts?: HydrateTurnsOptions): Promise<TranscriptTurn[]>;
+  scrollToTurnIndex(index: number, doc?: Document): boolean;
   navigateToNewChat(opts?: NavigateNewChatOptions): Promise<boolean>;
   scrubPromptBoxOverlays(killClass: string): number;
   listAvailableModels(opts?: { signal?: AbortSignal }): Promise<AvailableModelOption[]>;
