@@ -13,7 +13,7 @@ A modular, local-only Manifest V3 Chrome Extension that upgrades Google AI Studi
 
 ---
 
-## Modular Plugins (8 Built-In)
+## Modular Plugins (10 Built-In)
 
 | Plugin | Default | What it does |
 | :--- | :---: | :--- |
@@ -21,10 +21,22 @@ A modular, local-only Manifest V3 Chrome Extension that upgrades Google AI Studi
 | **Draft Guard** (`draft-guard`) | **ON** | Saves unsent prompt drafts per chat and optionally carries your latest draft into new Playground tabs with Angular-safe restoration. |
 | **Real Sidebar Links** (`real-links`) | **ON** | Turns AI Studio sidebar items into native `<a>` link overlays for middle-click, `Ctrl`/`Cmd`+click, and right-click, while self-learning new routes. |
 | **No Idle FX** (`no-idle-fx`) | **ON** | Disables seasonal frost, diorama, and idle prompt-box animations via `prefers-reduced-motion` spoofing, silent keep-alive, CSS kill-switch, and DOM shield. |
-| **Handoff Workflow** (`handoff-workflow`) | **ON** | Generates a structured Full-Chat Memory Transfer brief (`Universal`, `Coding / Repo`, or `Custom`), recovers mid-run from daily/rate limits via fallback model picker, waits for chat autosave, and injects the brief into a new chat. |
-| **Usage Meter** (`usage-meter`) | **ON** | Live per-turn token tracker with draggable HUD pill, Midnight Pacific reset countdown, 5-tab analytics dashboard, learned weekday/weekend daily caps, lockout detection, and Drive JSON / CSV import & export. |
-| **Read Aloud** (`read-aloud`) | **ON** | On-demand speech playback button on every model reply with a floating mini-player, ranked voice picker, live voice preview, speed/pitch sliders, and code-block skipping. |
+| **Wide Chat** (`wide-chat`) | **ON** | Expands AI Studio's chat column and prompt box horizontally without browser zoom (`Chat Column Width`, `Match Prompt Box`, `Text Scale`). |
+| **Stale Tab Guard** (`stale-tab-guard`) | **ON** | Cross-tab revision watermark, hard-blocking stale-tab overwrite shield, Read-Only Peek mode, `main-world` network write firewall, and live duplicate-tab caution banner. |
+| **Handoff Workflow** (`handoff-workflow`) | **ON** | Generates a structured Full-Chat Memory Transfer brief (`Universal`, `Coding / Repo`, or `Custom`), recovers mid-run from daily/rate limits via fallback model picker, waits for chat autosave, injects the brief into a new chat, tracks chat lineage with pill quick-jump and visual map, and optionally prefixes the source title (`[TRANSFERRED] `). |
+| **Usage Meter** (`usage-meter`) | **ON** | Live per-turn token tracker with draggable HUD pill, Midnight Pacific reset countdown, 5-tab analytics dashboard, learned weekday/weekend daily caps, lockout detection, first-class `canceled` turn tracking, and Drive JSON / CSV import & export. |
+| **Read Aloud** (`read-aloud`) | **ON** | On-demand speech playback button in each reply footer bar with floating mini-player, scrub slider, mid-sentence rate-change resume, ranked voice picker, live voice preview, speed/pitch sliders, and code-block skipping. |
 | **Voice Chat** (`voice-chat`) | **OFF** | Full-circle hands-free voice loop: auto-reads AI replies, activates AI Studio's microphone, and auto-sends after a configurable silence pause. Enable anytime from the popup or Settings Drawer. |
+
+### Highlights in `v1.1.0`
+
+- **Wide Chat** — expands AI Studio's chat column and prompt box horizontally without browser zoom (`Chat Column Width`, `Match Prompt Box`, `Text Scale`).
+- **Stale Tab Guard** — cross-tab revision watermark, hard-blocking stale-tab overwrite shield, Read-Only Peek mode, `main-world` network write firewall, and live duplicate-tab caution banner.
+- **Handoff Workflow** — adds Chat Lineage Tracking, Powerpack pill quick-jump popover, Visual Lineage Map (`<dialog>`), and optional current-chat title prefix (`[TRANSFERRED] `).
+- **Core Backup & Port** — selective `Export`/`Import` modal with `Full Backup (Same Account)` and `Settings Only (New Account)` presets.
+- **Usage Meter** — first-class `canceled` turn tracking (separate from `safety` blocks, still counting toward limits).
+- **Read Aloud** — canonical footer-bar placement, code-block skip fix, mid-sentence rate-change resume, and scrub slider.
+- **UI Positioning** — edge-anchored zoom-safe floating positions with full viewport clamping.
 
 ---
 
@@ -83,9 +95,9 @@ src/entry/main-world.ts  ──(window.postMessage bridge)──▶  src/entry/c
                   ┌────────────────────────────────────────────────┴────────────────┐
                   ▼                                                                 ▼
            src/core/                                                         src/plugins/*/
-   (EventBus, StorageManager,                                        (8 isolated feature plugins,
+   (EventBus, StorageManager,                                        (10 isolated feature plugins,
     PluginManager, Shadow UI,                                         auto-discovered via Vite
-    DisposableTracker)                                                import.meta.glob)
+    Backup & Port, DisposableTracker)                                 import.meta.glob)
                   ▲                                                                 │
                   └─────────────────── src/adapters/aistudio/ ◀─────────────────────┘
                                    (Sole AI Studio DOM boundary:
@@ -135,7 +147,7 @@ See [`GEMINI.md`](GEMINI.md) for the complete architecture contract and invarian
 | Read Aloud Mini-Player & Voice Picker | Extension Popup & In-Page Settings Drawer |
 | :---: | :---: |
 | ![Read Aloud Mini-Player and Voice Picker](docs/screenshots/read-aloud.png) | ![Toolbar Popup and Settings Drawer](docs/screenshots/popup-and-drawer.png) |
-| **On-demand reply playback with ranked voices, preview, speed/pitch sliders & code skipping** | **All 8 modular plugins toggleable live from both the popup and Shadow DOM drawer** |
+| **On-demand reply playback with ranked voices, preview, speed/pitch sliders & code skipping** | **Modular plugins toggleable live from both the popup and Shadow DOM drawer** |
 
 ---
 
