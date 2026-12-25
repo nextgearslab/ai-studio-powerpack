@@ -23,6 +23,7 @@ export interface BackupPluginMeta {
   icon?: string;
   order?: number;
   dataPortability?: DataPortability;
+  dataKeyPortability?: Record<string, DataPortability>;
 }
 
 export interface BackupCategorySummary {
@@ -81,6 +82,7 @@ const DATA_PREFIX = 'aispp:data:';
 const SETTINGS_PREFIX = 'aispp:settings:';
 const SAFETY_BACKUP_RE = /_backup_\d+$/;
 const TRANSIENT_SUFFIXES = [':pendingHandoff', ':pendingLink'] as const;
+const ACCOUNT_SCOPED_DATA_SUBKEYS = new Set(['pins']);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -166,6 +168,7 @@ function buildPluginMetaMap(
           entry.dataPortability === 'portable' || entry.dataPortability === 'account'
             ? entry.dataPortability
             : undefined,
+        dataKeyPortability: normalizeKeyPortabilityMap(entry.dataKeyPortability),
       });
     }
   }
@@ -174,17 +177,35 @@ function buildPluginMetaMap(
     for (const meta of explicitMeta) {
       if (!meta || typeof meta.id !== 'string' || !meta.id.trim()) continue;
       const prev = map.get(meta.id);
+      const mergedKeyPortability = {
+        ...(prev?.dataKeyPortability ?? {}),
+        ...(normalizeKeyPortabilityMap(meta.dataKeyPortability) ?? {}),
+      };
       map.set(meta.id, {
         id: meta.id,
         name: meta.name || prev?.name || formatPluginIdLabel(meta.id),
         icon: meta.icon ?? prev?.icon,
         order: meta.order ?? prev?.order,
         dataPortability: meta.dataPortability ?? prev?.dataPortability,
+        ...(Object.keys(mergedKeyPortability).length > 0
+          ? { dataKeyPortability: mergedKeyPortability }
+          : {}),
       });
     }
   }
 
   return map;
+}
+
+function normalizeKeyPortabilityMap(raw: unknown): Record<string, DataPortability> | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const out: Record<string, DataPortability> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === 'portable' || v === 'account') {
+      out[k] = v;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function extractDataPluginId(key: string): string | null {
@@ -195,12 +216,28 @@ function extractDataPluginId(key: string): string | null {
   return pluginId.trim() || null;
 }
 
+function extractDataSubKey(key: string): string | null {
+  if (!key.startsWith(DATA_PREFIX)) return null;
+  const rest = key.slice(DATA_PREFIX.length);
+  const colonIdx = rest.indexOf(':');
+  if (colonIdx <= 0) return null;
+  const subKey = rest.slice(colonIdx + 1).trim();
+  return subKey || null;
+}
+
 function classifyBackupKey(key: string, metaMap: Map<string, BackupPluginMeta>): string | null {
   if (isExcludedBackupKey(key)) return null;
   if (key.startsWith(DATA_PREFIX)) {
     const pluginId = extractDataPluginId(key);
     if (!pluginId) return SETTINGS_CATEGORY_ID;
-    const portability = metaMap.get(pluginId)?.dataPortability ?? 'account';
+    const subKey = extractDataSubKey(key);
+    const meta = metaMap.get(pluginId);
+    const keyOverride = subKey ? meta?.dataKeyPortability?.[subKey] : undefined;
+    const portability =
+      keyOverride ??
+      (subKey && ACCOUNT_SCOPED_DATA_SUBKEYS.has(subKey)
+        ? 'account'
+        : meta?.dataPortability ?? 'account');
     return portability === 'portable' ? SETTINGS_CATEGORY_ID : `data:${pluginId}`;
   }
   return SETTINGS_CATEGORY_ID;
@@ -253,6 +290,8 @@ function summarizeCategoryEntries(
         const subkey = key.split(':').pop() ?? '';
         if (subkey === 'history') {
           parts.push(pluralize(value.length, 'saved brief'));
+        } else if (subkey === 'pins') {
+          parts.push(pluralize(value.length, 'pinned chat'));
         } else {
           parts.push(pluralize(value.length, 'item'));
         }

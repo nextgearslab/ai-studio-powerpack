@@ -1,6 +1,24 @@
 import { OVERLAY_LINK_CLASS } from '../../adapters/aistudio/selectors';
+import type { SidebarPinnedItem } from '../../adapters/aistudio/types';
 import type { PluginContext, PowerpackPlugin } from '../../core/types';
 import type { SavedRunConfig } from '../config-save';
+import type { LineageStore } from '../handoff-workflow/lineage';
+import {
+  HANDOFF_LINEAGE_KEY,
+  HANDOFF_PLUGIN_ID,
+  PINS_DATA_KEY,
+  buildPromptHref,
+  getPinDisplayLabel,
+  isChatPinned,
+  normalizePinnedChats,
+  renamePin,
+  resolvePinTarget,
+  setPinFollowLineage,
+  syncPinTitle,
+  togglePin,
+  type PinnedChat,
+} from './pins';
+import { PinsManagerDialog, REAL_LINKS_PINS_CSS } from './pins-ui';
 
 export interface RealLinksSettings extends Record<string, unknown> {
   includeSavedModelOnPlayground: boolean;
@@ -33,21 +51,37 @@ const IGNORED_LABELS = new Set([
 ]);
 
 const ROUTES_DATA_KEY = 'routes';
+const PINS_STYLE_ID = 'pins';
+const PINS_DIALOG_ID = 'pins-manager';
+const QA_PIN_CURRENT_ID = 'pin-current-chat';
+const QA_MANAGE_PINS_ID = 'manage-pinned-chats';
+const QA_PIN_JUMP_PREFIX = 'pin-jump:';
 
 class RealLinksController {
   private ctx: PluginContext<RealLinksSettings> | null = null;
   private settings: RealLinksSettings = { includeSavedModelOnPlayground: true };
   private learnedRoutes: Record<string, string> = {};
+  private pins: PinnedChat[] = [];
+  private lineageStore: LineageStore | null = null;
   private savedModel: string | null = null;
   private lastClickedSidebarItem: { label: string; ts: number } | null = null;
   private scanTimerId = -1;
+  private titleSyncTimerIds: number[] = [];
   private learnAbort: AbortController | null = null;
+  private pinsDialog: PinsManagerDialog | null = null;
+  private registeredPinJumpIds = new Set<string>();
   private readonly modifiedHosts = new Map<HTMLElement, string>();
 
   async init(ctx: PluginContext<RealLinksSettings>): Promise<void> {
     this.ctx = ctx;
     this.settings = await ctx.storage.getSettings();
     this.learnedRoutes = await ctx.storage.getData<Record<string, string>>(ROUTES_DATA_KEY, {});
+    this.pins = normalizePinnedChats(await ctx.storage.getData<unknown>(PINS_DATA_KEY, []));
+    this.lineageStore = await ctx.storage.readExternalData<LineageStore | null>(
+      HANDOFF_PLUGIN_ID,
+      HANDOFF_LINEAGE_KEY,
+      null
+    );
     this.learnAbort = ctx.timers.createAbortController();
 
     const configData = await ctx.storage.readExternalData<SavedRunConfig | null>(
@@ -56,6 +90,29 @@ class RealLinksController {
       null
     );
     this.savedModel = configData?.model ?? null;
+
+    ctx.ui.addStyleSheet(PINS_STYLE_ID, REAL_LINKS_PINS_CSS);
+
+    this.pinsDialog = new PinsManagerDialog({
+      getPins: () => this.pins,
+      getLineageStore: () => this.lineageStore,
+      getCurrentChatId: () => ctx.adapter.selectors.getPromptIdFromLocation(),
+      onTogglePinCurrent: () => this.togglePinCurrentChat(),
+      onRenamePin: (id, label) => this.handleRenamePin(id, label),
+      onToggleFollowLineage: (id, nextVal) => this.handleToggleFollowLineage(id, nextVal),
+      onUnpin: (id) => this.handleUnpin(id),
+      onRefreshLineage: () => this.refreshLineageStore(),
+    });
+    ctx.ui.mountDialog(PINS_DIALOG_ID, this.pinsDialog.getDialog());
+
+    ctx.ui.registerQuickAction({
+      id: QA_MANAGE_PINS_ID,
+      label: 'Pinned Chats',
+      icon: '📌',
+      onClick: () => this.openPinsModal(),
+    });
+
+    this.syncPinQuickActions();
 
     ctx.bus.on('config:model-changed', ({ model }) => {
       this.savedModel = model;
@@ -71,6 +128,13 @@ class RealLinksController {
       this.scheduleScan();
     });
 
+    ctx.storage.onDataChange<unknown>(PINS_DATA_KEY, (next) => {
+      this.pins = normalizePinnedChats(next);
+      this.syncPinQuickActions();
+      this.pinsDialog?.render();
+      this.renderSidebarPins();
+    });
+
     const startObserving = () => {
       if (!this.ctx || !document.body) return;
       this.ctx.timers.observeMutations(
@@ -79,6 +143,7 @@ class RealLinksController {
         () => this.scheduleScan()
       );
       this.scanSidebar();
+      this.schedulePinTitleSync();
       this.ctx.timers.setTimeout(() => this.scanSidebar(), 800);
       this.ctx.timers.setTimeout(() => this.scanSidebar(), 2000);
     };
@@ -100,8 +165,22 @@ class RealLinksController {
       this.ctx.timers.clearTimeout(this.scanTimerId);
       this.scanTimerId = -1;
     }
+    this.clearPinTitleSyncTimers();
     this.learnAbort?.abort();
     this.learnAbort = null;
+
+    if (this.ctx) {
+      this.ctx.adapter.actions.removeSidebarPinnedSection();
+      this.ctx.ui.unregisterQuickAction(QA_PIN_CURRENT_ID);
+      this.ctx.ui.unregisterQuickAction(QA_MANAGE_PINS_ID);
+      for (const id of this.registeredPinJumpIds) {
+        this.ctx.ui.unregisterQuickAction(id);
+      }
+      this.registeredPinJumpIds.clear();
+      this.ctx.ui.unmountDialog(PINS_DIALOG_ID);
+      this.ctx.ui.removeStyleSheet(PINS_STYLE_ID);
+    }
+    this.pinsDialog = null;
 
     // Remove all injected overlay <a> tags and restore host inline positioning
     document.querySelectorAll(`a.${OVERLAY_LINK_CLASS}`).forEach((a) => a.remove());
@@ -113,6 +192,7 @@ class RealLinksController {
     }
     this.modifiedHosts.clear();
     this.lastClickedSidebarItem = null;
+    this.lineageStore = null;
     this.ctx = null;
   }
 
@@ -123,6 +203,17 @@ class RealLinksController {
     return Object.keys(routes).length;
   }
 
+  async getPinnedCount(ctxOverride?: PluginContext<RealLinksSettings>): Promise<number> {
+    const ctx = ctxOverride ?? this.ctx;
+    if (!ctx) return this.pins.length;
+    const raw = await ctx.storage.getData<unknown>(PINS_DATA_KEY, []);
+    return normalizePinnedChats(raw).length;
+  }
+
+  async openPinsModal(): Promise<void> {
+    await this.pinsDialog?.open();
+  }
+
   async resetLearnedRoutes(ctxOverride?: PluginContext<RealLinksSettings>): Promise<void> {
     const ctx = ctxOverride ?? this.ctx;
     if (!ctx) return;
@@ -131,6 +222,196 @@ class RealLinksController {
     document.querySelectorAll(`a.${OVERLAY_LINK_CLASS}`).forEach((a) => a.remove());
     this.scanSidebar();
     ctx.ui.toast('Learned sidebar routes reset to defaults', { level: 'info', durationMs: 2400 });
+  }
+
+  private async refreshLineageStore(): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    this.lineageStore = await ctx.storage.readExternalData<LineageStore | null>(
+      HANDOFF_PLUGIN_ID,
+      HANDOFF_LINEAGE_KEY,
+      null
+    );
+    this.syncPinQuickActions();
+    this.renderSidebarPins();
+  }
+
+  private async togglePinCurrentChat(): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    const chatId = ctx.adapter.selectors.getPromptIdFromLocation();
+    if (!chatId) {
+      ctx.ui.toast('Open a saved chat first to pin it.', { level: 'info', durationMs: 2400 });
+      return;
+    }
+
+    const title = ctx.adapter.selectors.getCurrentChatTitle();
+    let pinnedNow = false;
+    const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) => {
+      const normalized = normalizePinnedChats(cur);
+      const res = togglePin(normalized, { id: chatId, title });
+      pinnedNow = res.pinned;
+      return res.pins;
+    });
+
+    this.pins = normalizePinnedChats(nextPins);
+    await this.refreshLineageStore();
+    this.pinsDialog?.render();
+
+    ctx.ui.toast(
+      pinnedNow ? `Pinned "${title || chatId}"` : 'Removed chat from Pinned Chats',
+      { level: 'info', durationMs: 2200 }
+    );
+  }
+
+  private async handleRenamePin(id: string, customLabel: string): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) =>
+      renamePin(normalizePinnedChats(cur), id, customLabel)
+    );
+    this.pins = normalizePinnedChats(nextPins);
+    this.syncPinQuickActions();
+    this.renderSidebarPins();
+    this.pinsDialog?.render();
+  }
+
+  private async handleToggleFollowLineage(id: string, nextValue: boolean): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) =>
+      setPinFollowLineage(normalizePinnedChats(cur), id, nextValue)
+    );
+    this.pins = normalizePinnedChats(nextPins);
+    this.syncPinQuickActions();
+    this.renderSidebarPins();
+    this.pinsDialog?.render();
+  }
+
+  private async handleUnpin(id: string): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) =>
+      normalizePinnedChats(cur).filter((p) => p.id !== id)
+    );
+    this.pins = normalizePinnedChats(nextPins);
+    this.syncPinQuickActions();
+    this.renderSidebarPins();
+    this.pinsDialog?.render();
+  }
+
+  private syncPinQuickActions(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    const currentChatId = ctx.adapter.selectors.getPromptIdFromLocation();
+    const pinnedCurrent = isChatPinned(this.pins, currentChatId);
+
+    ctx.ui.registerQuickAction({
+      id: QA_PIN_CURRENT_ID,
+      label: pinnedCurrent ? 'Unpin Current Chat' : 'Pin Current Chat',
+      icon: '📌',
+      onClick: () => this.togglePinCurrentChat(),
+    });
+
+    const nextIds = new Set<string>();
+    for (const pin of this.pins) {
+      const actionId = `${QA_PIN_JUMP_PREFIX}${pin.id}`;
+      nextIds.add(actionId);
+      const resolved = resolvePinTarget(pin, this.lineageStore);
+      const displayLabel = getPinDisplayLabel(pin, resolved);
+      const hint = resolved.movedToChild ? ' → Latest' : '';
+
+      ctx.ui.registerQuickAction({
+        id: actionId,
+        label: `Jump: ${displayLabel}${hint}`,
+        icon: '📌',
+        paletteOnly: true,
+        onClick: () => {
+          const liveId = ctx.adapter.selectors.getPromptIdFromLocation();
+          if (liveId === resolved.targetId) {
+            ctx.ui.toast(`Already on "${displayLabel}"`, { level: 'info', durationMs: 1800 });
+            return;
+          }
+          location.assign(buildPromptHref(resolved.targetId));
+        },
+      });
+    }
+
+    for (const oldId of this.registeredPinJumpIds) {
+      if (!nextIds.has(oldId)) {
+        ctx.ui.unregisterQuickAction(oldId);
+      }
+    }
+    this.registeredPinJumpIds = nextIds;
+  }
+
+  private renderSidebarPins(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    const currentChatId = ctx.adapter.selectors.getPromptIdFromLocation();
+    const sidebarItems: SidebarPinnedItem[] = this.pins.map((pin) => {
+      const resolved = resolvePinTarget(pin, this.lineageStore);
+      const label = getPinDisplayLabel(pin, resolved);
+      const title = resolved.movedToChild
+        ? `${label} → Latest: ${resolved.targetTitle}`
+        : label;
+      return {
+        originalId: resolved.originalId,
+        targetId: resolved.targetId,
+        label,
+        href: buildPromptHref(resolved.targetId),
+        title,
+        movedToChild: resolved.movedToChild,
+        depthLabel: resolved.depthLabel,
+        active: Boolean(currentChatId) && currentChatId === resolved.targetId,
+      };
+    });
+
+    ctx.adapter.actions.mountSidebarPinnedSection(sidebarItems, () => {
+      void this.openPinsModal();
+    });
+  }
+
+  private clearPinTitleSyncTimers(): void {
+    if (this.ctx) {
+      for (const id of this.titleSyncTimerIds) {
+        this.ctx.timers.clearTimeout(id);
+      }
+    }
+    this.titleSyncTimerIds = [];
+  }
+
+  private schedulePinTitleSync(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    this.clearPinTitleSyncTimers();
+
+    const trySync = async () => {
+      if (!this.ctx) return;
+      const chatId = this.ctx.adapter.selectors.getPromptIdFromLocation();
+      if (!chatId || !isChatPinned(this.pins, chatId)) return;
+      const domTitle = this.ctx.adapter.selectors.getCurrentChatTitle();
+      const check = syncPinTitle(this.pins, chatId, domTitle);
+      if (!check.changed) return;
+
+      const updated = await this.ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) => {
+        const res = syncPinTitle(normalizePinnedChats(cur), chatId, domTitle);
+        return res.pins;
+      });
+      this.pins = normalizePinnedChats(updated);
+      this.syncPinQuickActions();
+      this.renderSidebarPins();
+      if (this.pinsDialog?.isOpen()) {
+        this.pinsDialog.render();
+      }
+    };
+
+    void trySync();
+    this.titleSyncTimerIds.push(ctx.timers.setTimeout(() => void trySync(), 700));
+    this.titleSyncTimerIds.push(ctx.timers.setTimeout(() => void trySync(), 2200));
   }
 
   private resolveHrefForLabel(label: string): string | null {
@@ -221,7 +502,10 @@ class RealLinksController {
     const { selectors } = ctx.adapter;
 
     const sidebar = selectors.findLeftSidebar();
-    if (!sidebar) return;
+    if (!sidebar) {
+      this.renderSidebarPins();
+      return;
+    }
 
     const candidates = selectors.getSidebarItemCandidates(sidebar);
     const seen = new Set<HTMLElement>();
@@ -264,6 +548,8 @@ class RealLinksController {
           );
         }
       }
+
+      this.renderSidebarPins();
     });
   }
 
@@ -295,10 +581,14 @@ class RealLinksController {
         this.learnedRoutes = { ...this.learnedRoutes, [label]: learnedPath };
         await ctx.storage.setData(ROUTES_DATA_KEY, this.learnedRoutes);
       }
-      this.scheduleScan();
-    } else {
-      this.scheduleScan();
     }
+
+    await this.refreshLineageStore();
+    if (this.pinsDialog?.isOpen()) {
+      this.pinsDialog.render();
+    }
+    this.schedulePinTitleSync();
+    this.scheduleScan();
   }
 }
 
@@ -307,10 +597,15 @@ const controller = new RealLinksController();
 export const plugin: PowerpackPlugin<RealLinksSettings> = {
   id: 'real-links',
   name: 'Real Sidebar Links',
-  description: 'Turns sidebar buttons into native <a> overlays for middle-click, Ctrl+click, and right-click.',
+  description:
+    'Turns sidebar buttons into native <a> overlays and adds lineage-aware pinned chats.',
   icon: '🔗',
   order: 30,
   dataPortability: 'portable',
+  dataKeyPortability: {
+    routes: 'portable',
+    pins: 'account',
+  },
   defaultEnabled: true,
   defaultSettings: {
     includeSavedModelOnPlayground: true,
@@ -321,6 +616,22 @@ export const plugin: PowerpackPlugin<RealLinksSettings> = {
       key: 'learnedRoutesCount',
       label: 'Self-learned routes',
       getValue: async (ctx) => `${await controller.getLearnedCount(ctx)} learned`,
+    },
+    {
+      type: 'info',
+      key: 'pinnedChatsCount',
+      label: 'Pinned chats',
+      getValue: async (ctx) => `${await controller.getPinnedCount(ctx)} pinned`,
+    },
+    {
+      type: 'action',
+      key: 'openPinnedChats',
+      label: 'Manage lineage-aware pinned chats',
+      buttonLabel: 'Pinned Chats',
+      variant: 'primary',
+      onClick: async () => {
+        await controller.openPinsModal();
+      },
     },
     {
       type: 'boolean',

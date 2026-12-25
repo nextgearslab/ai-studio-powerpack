@@ -467,8 +467,8 @@ export class ReadAloudUi {
       {
         type: 'button',
         className: 'aispp-ra-btn aispp-ra-btn-primary',
-        title: 'Pause',
-        'aria-label': 'Pause reading',
+        title: 'Pause (Alt+R)',
+        'aria-label': 'Pause reading (Alt+R)',
         onClick: () => this.callbacks.onTogglePlayPause(),
       },
       '⏸'
@@ -782,8 +782,11 @@ export class ReadAloudUi {
 
     if (this.playPauseBtn) {
       this.playPauseBtn.textContent = isPlaying ? '⏸' : '▶';
-      this.playPauseBtn.title = isPlaying ? 'Pause' : 'Resume';
-      this.playPauseBtn.setAttribute('aria-label', isPlaying ? 'Pause reading' : 'Resume reading');
+      this.playPauseBtn.title = isPlaying ? 'Pause (Alt+R)' : 'Resume (Alt+R)';
+      this.playPauseBtn.setAttribute(
+        'aria-label',
+        isPlaying ? 'Pause reading (Alt+R)' : 'Resume reading (Alt+R)'
+      );
     }
 
     this.renderProgressIntoDom();

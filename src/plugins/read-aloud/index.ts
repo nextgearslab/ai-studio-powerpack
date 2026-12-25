@@ -22,6 +22,13 @@ const TURN_ACTION_ID = 'read-aloud';
 const QUICK_READ_LATEST_ID = 'read-latest';
 const QUICK_VOICE_SETTINGS_ID = 'voice-settings';
 
+export function isAltRHotkeyEvent(e: KeyboardEvent): boolean {
+  if (e.repeat) return false;
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
+  if (typeof e.getModifierState === 'function' && e.getModifierState('AltGraph')) return false;
+  return e.key.toLowerCase() === 'r' || e.code === 'KeyR';
+}
+
 export function getVoiceSelectOptions(): SelectOption[] {
   const opts: SelectOption[] = [{ value: '', label: 'Auto (Best Available)' }];
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return opts;
@@ -206,6 +213,7 @@ class ReadAloudController {
       id: QUICK_READ_LATEST_ID,
       label: 'Read Latest Reply',
       icon: '🔊',
+      shortcut: 'Alt+R',
       onClick: () => this.readLatestReply(),
     });
 
@@ -227,6 +235,12 @@ class ReadAloudController {
       window,
       'keydown',
       (e) => {
+        if (isAltRHotkeyEvent(e)) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.handleAltRHotkey();
+          return;
+        }
         if (e.key !== 'Escape') return;
         const state = this.engine?.getState();
         if (this.settings.escToStop && state && (state.status !== 'idle' || state.previewing)) {
@@ -339,6 +353,17 @@ class ReadAloudController {
     this.readTurn(turnEl);
   }
 
+  private handleAltRHotkey(): void {
+    const status = this.engine?.getState().status ?? 'idle';
+    if (status === 'playing') {
+      this.engine?.pause();
+    } else if (status === 'paused') {
+      this.engine?.resume();
+    } else {
+      this.readLatestReply();
+    }
+  }
+
   private readLatestReply(): void {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -347,7 +372,8 @@ class ReadAloudController {
       ctx.ui.toast('No model reply found on this page.', { level: 'info', durationMs: 2200 });
       return;
     }
-    const latest = turns[turns.length - 1];
+    const completed = turns.filter((t) => ctx.adapter.selectors.hasCompletedModelTurnFooter(t));
+    const latest = completed.length > 0 ? completed[completed.length - 1] : turns[turns.length - 1];
     const state = this.engine?.getState();
     if (state && state.status !== 'idle' && this.activeTurnEl === latest) {
       this.stopReading();

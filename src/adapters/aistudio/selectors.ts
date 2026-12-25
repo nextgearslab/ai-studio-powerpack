@@ -517,12 +517,51 @@ export function findLeftSidebar(): HTMLElement | null {
   return null;
 }
 
+export function isLeftSidebarExpanded(sidebar?: HTMLElement | null): boolean {
+  const target = sidebar ?? findLeftSidebar();
+  if (!target) return false;
+  if (target.getAttribute('aria-expanded') === 'false') return false;
+  const rect = target.getBoundingClientRect();
+  return rect.width >= 150;
+}
+
+export function findSidebarPinsAnchor(
+  sidebar?: HTMLElement | null
+): { container: HTMLElement; insertBefore: HTMLElement | null } | null {
+  const target = sidebar ?? findLeftSidebar();
+  if (!target || !isLeftSidebarExpanded(target)) return null;
+
+  const candidates = getSidebarItemCandidates(target);
+  const findNavItem = (labelMatch: string): HTMLElement | null =>
+    candidates.find((el) => getCleanSidebarLabel(el) === labelMatch) ?? null;
+
+  const historyEl = findNavItem('history');
+  if (historyEl) {
+    const row = historyEl.closest<HTMLElement>('li, ms-nav-item, .nav-item, a, button') ?? historyEl;
+    if (row.parentElement && target.contains(row.parentElement)) {
+      return { container: row.parentElement, insertBefore: row };
+    }
+  }
+
+  const playgroundEl = findNavItem('playground');
+  if (playgroundEl) {
+    const row = playgroundEl.closest<HTMLElement>('li, ms-nav-item, .nav-item, a, button') ?? playgroundEl;
+    if (row.parentElement && target.contains(row.parentElement)) {
+      return { container: row.parentElement, insertBefore: row.nextElementSibling as HTMLElement | null };
+    }
+  }
+
+  const navContainer =
+    target.querySelector<HTMLElement>('ul, [role="list"], .nav-items, .sidenav-content') ?? target;
+  return { container: navContainer, insertBefore: navContainer.firstElementChild as HTMLElement | null };
+}
+
 export function getSidebarItemCandidates(sidebar: HTMLElement): HTMLElement[] {
   return Array.from(
     sidebar.querySelectorAll<HTMLElement>(
       'button, [role="button"], [role="menuitem"], [role="link"], a:not([href]), li'
     )
-  );
+  ).filter((el) => !el.closest('[data-aispp-sidebar-pins="1"]'));
 }
 
 export function getCleanSidebarLabel(el: HTMLElement): string {
@@ -582,6 +621,63 @@ export function isAlreadyNativeLink(el: HTMLElement): boolean {
 
 export function getAngularRouterLink(el: HTMLElement): string | null {
   return el.getAttribute('routerlink') || el.getAttribute('ng-reflect-router-link') || null;
+}
+
+export function findSystemInstructionsToggle(doc: Document = document): HTMLElement | null {
+  const directSelectors = [
+    'ms-system-instructions button',
+    'ms-system-instructions mat-expansion-panel-header',
+    'button[aria-label*="System instruction" i]',
+    '[role="button"][aria-label*="System instruction" i]',
+    '[data-test-id*="system-instruction" i] button',
+    '[data-test-id*="system-instruction" i][role="button"]',
+    'button[mattooltip*="System instruction" i]',
+    'button[title*="System instruction" i]',
+  ];
+
+  for (const sel of directSelectors) {
+    const els = Array.from(doc.querySelectorAll<HTMLElement>(sel));
+    for (const el of els) {
+      if (isOwnUiNode(el)) continue;
+      if (el instanceof HTMLButtonElement && el.disabled) continue;
+      if (el.getAttribute('aria-disabled') === 'true') continue;
+      return el;
+    }
+  }
+
+  const interactive = Array.from(
+    doc.querySelectorAll<HTMLElement>('button, [role="button"], mat-expansion-panel-header')
+  );
+  for (const el of interactive) {
+    if (isOwnUiNode(el)) continue;
+    if (el instanceof HTMLButtonElement && el.disabled) continue;
+    if (el.getAttribute('aria-disabled') === 'true') continue;
+    if (el.closest('ms-chat-turn, nav, aside, ms-navbar')) continue;
+
+    const meta = [
+      el.getAttribute('aria-label'),
+      el.getAttribute('title'),
+      el.getAttribute('mattooltip'),
+      el.textContent,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+
+    if (
+      meta === 'system instructions' ||
+      meta === 'system instruction' ||
+      meta.startsWith('system instructions') ||
+      meta.includes('open system instructions') ||
+      meta.includes('edit system instructions')
+    ) {
+      return el;
+    }
+  }
+
+  return null;
 }
 
 export function findMicButton(): HTMLButtonElement | null {
@@ -2003,10 +2099,12 @@ export const aistudioSelectors: AiStudioSelectors = {
   isNewChatTriggerClick,
   isRunSettingsInteraction,
   findLeftSidebar,
+  isLeftSidebarExpanded,
   getSidebarItemCandidates,
   getCleanSidebarLabel,
   isAlreadyNativeLink,
   getAngularRouterLink,
+  findSystemInstructionsToggle,
   findMicButton,
   getMicSnapshot,
   isMicActive,

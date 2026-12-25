@@ -219,6 +219,8 @@ export interface QuickActionDef {
   label: string;
   icon?: string;
   shortcut?: string;
+  /** When true, surfaces in the Alt+K Command Palette without cluttering the compact ⋮ quick menu. */
+  paletteOnly?: boolean;
   pluginId?: string;
   pluginName?: string;
   onClick: () => void | Promise<void>;
@@ -413,6 +415,7 @@ export interface PowerpackPlugin<TSettings extends Record<string, unknown> = Rec
   readonly icon?: string;
   readonly order?: number;
   readonly dataPortability?: DataPortability;
+  readonly dataKeyPortability?: Record<string, DataPortability>;
   readonly defaultEnabled: boolean;
   readonly defaultSettings: TSettings;
   readonly settingsSchema: SettingFieldSchema<TSettings>[];
@@ -432,6 +435,7 @@ export interface PluginRegistryEntry {
   order: number;
   defaultEnabled: boolean;
   dataPortability?: DataPortability;
+  dataKeyPortability?: Record<string, DataPortability>;
 }
 
 export interface PluginRuntimeInfo {

@@ -71,7 +71,14 @@ function createMemoryStorage(initial: Record<string, unknown> = {}, available = 
 const SAMPLE_PLUGIN_META: BackupPluginMeta[] = [
   { id: 'config-save', name: 'Config Save', icon: '💾', order: 10, dataPortability: 'portable' },
   { id: 'draft-guard', name: 'Draft Guard', icon: '📝', order: 20 },
-  { id: 'real-links', name: 'Real Sidebar Links', icon: '🔗', order: 30, dataPortability: 'portable' },
+  {
+    id: 'real-links',
+    name: 'Real Sidebar Links',
+    icon: '🔗',
+    order: 30,
+    dataPortability: 'portable',
+    dataKeyPortability: { routes: 'portable', pins: 'account' },
+  },
   { id: 'handoff-workflow', name: 'Handoff Workflow', icon: '↪', order: 45 },
   { id: 'usage-meter', name: 'Usage Meter', icon: '📊', order: 50 },
 ];
@@ -93,10 +100,20 @@ function createSampleSnapshot(): Record<string, unknown> {
       thinkingLevel: 'High',
       tools: { 'Grounding with Google Search': true },
     },
+    [STORAGE_KEYS.dataKey('config-save', 'presets')]: {
+      presets: [
+        { id: 'preset-1', name: 'Concise Reviewer', content: 'Be direct.', updatedAt: 1700000000000 },
+      ],
+      defaultPresetId: 'preset-1',
+      autoApplyDefaultPreset: false,
+    },
     [STORAGE_KEYS.dataKey('real-links', 'routes')]: {
       playground: '/prompts/new_chat',
       history: '/library',
     },
+    [STORAGE_KEYS.dataKey('real-links', 'pins')]: [
+      { id: 'chat-sample-1', title: 'Sample Root', pinnedAt: 1700000000000, followLineage: true },
+    ],
     [STORAGE_KEYS.dataKey('draft-guard', 'store')]: {
       byChat: {
         'chat-sample-1': { text: 'Unsent prompt draft', ts: 1700000000000, from: 'chat-sample-1' },
@@ -158,6 +175,7 @@ describe('categorizeStorageSnapshot', () => {
     expect(ids).toEqual([
       SETTINGS_CATEGORY_ID,
       'data:draft-guard',
+      'data:real-links',
       'data:handoff-workflow',
       'data:usage-meter',
     ]);
@@ -169,7 +187,14 @@ describe('categorizeStorageSnapshot', () => {
     expect(settings.keys).toContain(STORAGE_KEYS.LAUNCHER_POS);
     expect(settings.keys).toContain(STORAGE_KEYS.settingsKey('config-save'));
     expect(settings.keys).toContain(STORAGE_KEYS.dataKey('config-save', 'savedConfig'));
+    expect(settings.keys).toContain(STORAGE_KEYS.dataKey('config-save', 'presets'));
     expect(settings.keys).toContain(STORAGE_KEYS.dataKey('real-links', 'routes'));
+    expect(settings.keys).not.toContain(STORAGE_KEYS.dataKey('real-links', 'pins'));
+
+    const pinsCat = categories.find((c) => c.id === 'data:real-links')!;
+    expect(pinsCat.portable).toBe(false);
+    expect(pinsCat.keys).toEqual([STORAGE_KEYS.dataKey('real-links', 'pins')]);
+    expect(pinsCat.detailSummary).toContain('1 pinned chat');
 
     // Excluded keys must not appear anywhere
     const allIncludedKeys = categories.flatMap((c) => c.keys);
@@ -262,7 +287,9 @@ describe('createBackupBundle', () => {
     expect(res.bundle.categories).toEqual([SETTINGS_CATEGORY_ID]);
     expect(res.filename).toBe('ai-studio-powerpack-settings-2026-04-15.json');
     expect(res.bundle.data).toHaveProperty(STORAGE_KEYS.dataKey('config-save', 'savedConfig'));
+    expect(res.bundle.data).toHaveProperty(STORAGE_KEYS.dataKey('config-save', 'presets'));
     expect(res.bundle.data).toHaveProperty(STORAGE_KEYS.dataKey('real-links', 'routes'));
+    expect(res.bundle.data).not.toHaveProperty(STORAGE_KEYS.dataKey('real-links', 'pins'));
     expect(res.bundle.data).not.toHaveProperty(STORAGE_KEYS.dataKey('usage-meter', 'state'));
     expect(res.bundle.data).not.toHaveProperty(STORAGE_KEYS.dataKey('draft-guard', 'store'));
     expect(res.bundle.data).not.toHaveProperty(STORAGE_KEYS.dataKey('handoff-workflow', 'lineage'));

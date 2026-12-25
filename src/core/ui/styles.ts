@@ -220,6 +220,21 @@ export const CORE_SHADOW_CSS = `
   text-overflow: ellipsis;
 }
 
+.aispp-quick-item-kbd {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: #272930;
+  border: 1px solid #3f424b;
+  color: var(--aispp-muted);
+  font-family: var(--aispp-mono);
+  font-size: 10px;
+  line-height: 1.25;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .aispp-quick-divider {
   height: 1px;
   margin: 3px 6px;

@@ -209,6 +209,7 @@ export class PluginManager {
       order: p.order ?? 100 + idx,
       defaultEnabled: p.defaultEnabled,
       ...(p.dataPortability ? { dataPortability: p.dataPortability } : {}),
+      ...(p.dataKeyPortability ? { dataKeyPortability: p.dataKeyPortability } : {}),
     }));
     await this.storage.set(STORAGE_KEYS.REGISTRY, registry);
 

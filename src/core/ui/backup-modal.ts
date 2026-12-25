@@ -186,6 +186,7 @@ export class BackupPortModal {
       icon: p.icon,
       order: p.order,
       dataPortability: p.dataPortability,
+      dataKeyPortability: p.dataKeyPortability,
     }));
   }
 

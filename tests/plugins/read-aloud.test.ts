@@ -1234,4 +1234,92 @@ describe('read-aloud plugin lifecycle & DOM integration', () => {
       vi.useRealTimers();
     }
   });
+
+  it('supports Alt+R hotkey state transitions (idle -> play latest -> pause -> resume), ignores Ctrl+Alt+R / AltGraph, and exposes shortcut metadata', async () => {
+    const turn1 = buildModelTurnDom({ paragraphs: ['Older model reply.'] });
+    const turn2 = buildModelTurnDom({ paragraphs: ['Latest completed model reply for Alt+R.'] });
+    document.body.append(turn1, turn2);
+
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const uiHarness = createMockUiHarness();
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+
+    const manager = new PluginManager({
+      bus,
+      bridge,
+      storage,
+      ui: uiHarness.ui,
+      adapter: aistudioAdapter,
+    });
+
+    manager.register(readAloudPlugin);
+    await manager.boot();
+
+    // Read Latest Reply quick action carries Alt+R shortcut for both ⋮ menu and Alt+K palette
+    expect(uiHarness.quickActions.get('read-aloud:read-latest')?.shortcut).toBe('Alt+R');
+
+    // Ctrl+Alt+R must be ignored
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'r', code: 'KeyR', altKey: true, ctrlKey: true, cancelable: true })
+    );
+    expect(synthHarness.spoken.length).toBe(0);
+
+    // AltGraph+R must be ignored
+    const altGraphEv = new KeyboardEvent('keydown', {
+      key: 'r',
+      code: 'KeyR',
+      altKey: true,
+      cancelable: true,
+    });
+    vi.spyOn(altGraphEv, 'getModifierState').mockImplementation((key) => key === 'AltGraph');
+    window.dispatchEvent(altGraphEv);
+    expect(synthHarness.spoken.length).toBe(0);
+
+    // 1. Idle -> Alt+R plays latest completed model reply and mounts mini-player
+    const playEv = new KeyboardEvent('keydown', {
+      key: 'r',
+      code: 'KeyR',
+      altKey: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(playEv);
+    expect(playEv.defaultPrevented).toBe(true);
+    expect(synthHarness.spoken.length).toBe(1);
+    expect(synthHarness.spoken[0].text).toBe('Latest completed model reply for Alt+R.');
+    expect(uiHarness.panels.size).toBe(1);
+
+    const dock = uiHarness.panels.get('read-aloud:player-dock')!;
+    const playPauseBtn = dock.querySelector<HTMLButtonElement>('.aispp-ra-btn-primary');
+    expect(playPauseBtn?.title).toBe('Pause (Alt+R)');
+
+    // 2. Playing -> Alt+R pauses speech while keeping mini-player mounted
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'r', code: 'KeyR', altKey: true, cancelable: true })
+    );
+    expect(uiHarness.panels.size).toBe(1);
+    expect(playPauseBtn?.title).toBe('Resume (Alt+R)');
+
+    // 3. Paused -> Alt+R resumes speech cleanly
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'r', code: 'KeyR', altKey: true, cancelable: true })
+    );
+    expect(synthHarness.spoken.length).toBe(2);
+    expect(synthHarness.spoken[1].text).toBe('Latest completed model reply for Alt+R.');
+    expect(playPauseBtn?.title).toBe('Pause (Alt+R)');
+
+    // Disabling plugin cleans up Alt+R listener
+    await manager.setEnabled('read-aloud', false);
+    const spokenBeforeDisabledPress = synthHarness.spoken.length;
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'r', code: 'KeyR', altKey: true, cancelable: true })
+    );
+    expect(synthHarness.spoken.length).toBe(spokenBeforeDisabledPress);
+
+    await manager.disposeAll();
+  });
 });

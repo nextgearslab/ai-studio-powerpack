@@ -34,6 +34,8 @@ import {
   findSavePromptActionButton,
   findSavePromptDialog,
   findSavePromptNameInput,
+  findSidebarPinsAnchor,
+  findSystemInstructionsToggle,
   findThinkingLevelControl,
   findToolToggleMap,
   formatPrefixedChatTitle,
@@ -58,6 +60,8 @@ import type {
   RenameCurrentChatOptions,
   RerunLastTurnOptions,
   SetPromptTextOptions,
+  SetSystemInstructionsOptions,
+  SidebarPinnedItem,
   StreamCompleteResult,
   SubmitPromptOptions,
   TurnActionButtonState,
@@ -125,6 +129,358 @@ export function getPromptInputElement(doc: Document = document): HTMLTextAreaEle
     best = el;
   }
   return best;
+}
+
+const SYSTEM_INSTRUCTIONS_TEXTAREA_SELECTORS = [
+  'ms-system-instructions textarea',
+  'textarea[aria-label*="system instruction" i]',
+  'textarea[placeholder*="system instruction" i]',
+  'textarea[placeholder*="optional tone and style instructions" i]',
+  '[data-test-id*="system-instruction" i] textarea',
+  '[class*="system-instruction" i] textarea',
+] as const;
+
+/**
+ * Discovers an existing System Instructions `<textarea>` passively without expanding
+ * collapsed panels or touching the main prompt input.
+ */
+export function getSystemInstructionsInput(doc: Document = document): HTMLTextAreaElement | null {
+  for (const sel of SYSTEM_INSTRUCTIONS_TEXTAREA_SELECTORS) {
+    const candidates = Array.from(doc.querySelectorAll<HTMLTextAreaElement>(sel));
+    for (const ta of candidates) {
+      if (ta.closest('#aispp-shadow-host, [data-aispp-root="1"]')) continue;
+      if (ta.disabled || ta.readOnly) continue;
+      return ta;
+    }
+  }
+
+  // Fallback: inspect dialogs / expansion panels labeled "System Instructions"
+  const containers = Array.from(
+    doc.querySelectorAll<HTMLElement>(
+      'ms-system-instructions, mat-expansion-panel, [role="dialog"], mat-dialog-container, .cdk-overlay-pane'
+    )
+  );
+  for (const box of containers) {
+    if (box.closest('#aispp-shadow-host, [data-aispp-root="1"]')) continue;
+    const heading = box.querySelector('h1, h2, h3, h4, label, mat-expansion-panel-header, [mat-dialog-title]');
+    const headingText = (heading?.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!headingText.includes('system instruction')) continue;
+    const ta = box.querySelector<HTMLTextAreaElement>('textarea');
+    if (ta && !ta.disabled && !ta.readOnly && !ta.closest('#aispp-shadow-host, [data-aispp-root="1"]')) {
+      return ta;
+    }
+  }
+
+  return null;
+}
+
+export function readSystemInstructionsValue(doc: Document = document): string | null {
+  const ta = getSystemInstructionsInput(doc);
+  if (!ta) return null;
+  return ta.value ?? '';
+}
+
+function writeTextareaValueAngularSafe(textarea: HTMLTextAreaElement, text: string): void {
+  const proto =
+    textarea.ownerDocument?.defaultView?.HTMLTextAreaElement?.prototype ??
+    window.HTMLTextAreaElement.prototype;
+  const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  if (nativeSetter) {
+    nativeSetter.call(textarea, text);
+  } else {
+    textarea.value = text;
+  }
+
+  try {
+    textarea.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        cancelable: true,
+        inputType: 'insertText',
+        data: text,
+      })
+    );
+  } catch {
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  textarea.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+/**
+ * Sets AI Studio's System Instructions textarea using Angular-safe native value setter
+ * + `input`/`change` events. Expands a collapsed System Instructions panel ONLY when
+ * explicitly applying a value.
+ */
+export async function setSystemInstructionsValue(
+  text: string,
+  doc: Document = document,
+  opts: SetSystemInstructionsOptions = {}
+): Promise<boolean> {
+  const signal = opts.signal;
+  if (signal?.aborted) return false;
+
+  let textarea = getSystemInstructionsInput(doc);
+  if (!textarea) {
+    const toggle = findSystemInstructionsToggle(doc);
+    if (toggle) {
+      toggle.click();
+      const timeoutMs = opts.expandTimeoutMs ?? 1200;
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        if (signal?.aborted) return false;
+        textarea = getSystemInstructionsInput(doc);
+        if (textarea) break;
+        await sleep(60, signal);
+      }
+    }
+  }
+
+  if (!textarea || signal?.aborted) return false;
+  if (opts.onlyIfEmpty && (textarea.value || '').trim().length > 0) {
+    return false;
+  }
+
+  writeTextareaValueAngularSafe(textarea, text);
+  return true;
+}
+
+const SIDEBAR_PINS_ATTR = 'data-aispp-sidebar-pins';
+const SIDEBAR_PINS_STYLE_ATTR = 'data-aispp-sidebar-pins-style';
+
+const SIDEBAR_PINS_CSS = `
+section[${SIDEBAR_PINS_ATTR}="1"] {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 6px 8px 8px;
+  padding: 6px 4px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-family: inherit;
+}
+.aispp-sp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 8px 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: rgba(232, 234, 237, 0.62);
+}
+.aispp-sp-manage {
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1;
+}
+.aispp-sp-manage:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #e8eaed;
+}
+.aispp-sp-link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  color: inherit;
+  text-decoration: none;
+  font-size: 12.5px;
+  line-height: 1.3;
+  transition: background 0.12s ease;
+}
+.aispp-sp-link:hover {
+  background: rgba(138, 180, 248, 0.14);
+}
+.aispp-sp-link.is-active {
+  background: rgba(138, 180, 248, 0.18);
+  font-weight: 600;
+}
+.aispp-sp-icon {
+  font-size: 11.5px;
+  flex-shrink: 0;
+  line-height: 1;
+}
+.aispp-sp-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.aispp-sp-follow {
+  font-size: 11px;
+  color: #8ab4f8;
+  flex-shrink: 0;
+  font-weight: 600;
+}
+`;
+
+function ensureSidebarPinsStyle(): void {
+  if (document.querySelector(`style[${SIDEBAR_PINS_STYLE_ATTR}="1"]`)) return;
+  const parent = document.head || document.documentElement;
+  if (!parent) return;
+  const style = document.createElement('style');
+  style.setAttribute(SIDEBAR_PINS_STYLE_ATTR, '1');
+  style.textContent = SIDEBAR_PINS_CSS;
+  parent.appendChild(style);
+}
+
+function findNativeSidebarLinkForChat(chatId: string): HTMLAnchorElement | null {
+  const sidebar = findLeftSidebar();
+  if (!sidebar) return null;
+  const links = Array.from(sidebar.querySelectorAll<HTMLAnchorElement>('a[href]'));
+  const targetPath = `/prompts/${chatId}`;
+  for (const link of links) {
+    if (link.closest(`[${SIDEBAR_PINS_ATTR}="1"]`)) continue;
+    const href = link.getAttribute('href') || '';
+    if (href === targetPath || href.endsWith(targetPath)) {
+      return link;
+    }
+  }
+  return null;
+}
+
+export function removeSidebarPinnedSection(): void {
+  document.querySelectorAll(`section[${SIDEBAR_PINS_ATTR}="1"]`).forEach((el) => el.remove());
+  document.querySelectorAll(`style[${SIDEBAR_PINS_STYLE_ATTR}="1"]`).forEach((el) => el.remove());
+}
+
+/**
+ * Mounts or updates a compact native-styled "Pinned" section inside AI Studio's
+ * expanded left sidebar. Returns true when mounted, false if sidebar is collapsed/absent
+ * or item list is empty. Zero innerHTML usage.
+ */
+export function mountSidebarPinnedSection(
+  items: readonly SidebarPinnedItem[],
+  onManageClick?: () => void
+): boolean {
+  if (items.length === 0) {
+    removeSidebarPinnedSection();
+    return false;
+  }
+
+  const anchor = findSidebarPinsAnchor();
+  if (!anchor) {
+    document.querySelectorAll(`section[${SIDEBAR_PINS_ATTR}="1"]`).forEach((el) => el.remove());
+    return false;
+  }
+
+  ensureSidebarPinsStyle();
+
+  const signature = JSON.stringify(
+    items.map((it) => [it.targetId, it.label, it.movedToChild, it.active, it.depthLabel ?? ''])
+  );
+
+  let section = document.querySelector<HTMLElement>(`section[${SIDEBAR_PINS_ATTR}="1"]`);
+  if (
+    section &&
+    section.parentElement === anchor.container &&
+    section.dataset.aisppPinsSig === signature
+  ) {
+    return true;
+  }
+
+  if (!section) {
+    section = document.createElement('section');
+    section.setAttribute(SIDEBAR_PINS_ATTR, '1');
+    section.setAttribute('aria-label', 'Pinned chats');
+  } else {
+    while (section.firstChild) {
+      section.removeChild(section.firstChild);
+    }
+  }
+  section.dataset.aisppPinsSig = signature;
+
+  const head = document.createElement('div');
+  head.className = 'aispp-sp-head';
+  const titleSpan = document.createElement('span');
+  titleSpan.textContent = 'Pinned';
+  head.appendChild(titleSpan);
+
+  if (onManageClick) {
+    const manageBtn = document.createElement('button');
+    manageBtn.type = 'button';
+    manageBtn.className = 'aispp-sp-manage';
+    manageBtn.title = 'Manage pinned chats';
+    manageBtn.setAttribute('aria-label', 'Manage pinned chats');
+    manageBtn.textContent = '⚙';
+    manageBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      onManageClick();
+    });
+    head.appendChild(manageBtn);
+  }
+  section.appendChild(head);
+
+  for (const item of items) {
+    const link = document.createElement('a');
+    link.href = item.href;
+    link.className = `aispp-sp-link${item.active ? ' is-active' : ''}`;
+    link.title = item.title;
+    link.dataset.aisppPinTarget = item.targetId;
+    link.dataset.aisppPinOriginal = item.originalId;
+
+    const iconSpan = document.createElement('span');
+    iconSpan.className = 'aispp-sp-icon';
+    iconSpan.setAttribute('aria-hidden', 'true');
+    iconSpan.textContent = '📌';
+
+    const labelSpan = document.createElement('span');
+    labelSpan.className = 'aispp-sp-label';
+    labelSpan.textContent = item.label;
+
+    link.append(iconSpan, labelSpan);
+
+    if (item.movedToChild) {
+      const followSpan = document.createElement('span');
+      followSpan.className = 'aispp-sp-follow';
+      followSpan.title = item.depthLabel
+        ? `Following latest continuation (${item.depthLabel})`
+        : 'Following latest continuation';
+      followSpan.textContent = '↳';
+      link.appendChild(followSpan);
+    }
+
+    // Middle-click / modifier-click -> native browser link behavior;
+    // Plain left-click -> preserve SPA navigation when a sidebar link exists or no-op if active.
+    link.addEventListener('click', (e) => {
+      if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) {
+        e.stopPropagation();
+        return;
+      }
+      if (item.active) {
+        e.preventDefault();
+        return;
+      }
+      const existingSpaLink = findNativeSidebarLinkForChat(item.targetId);
+      if (existingSpaLink) {
+        e.preventDefault();
+        existingSpaLink.click();
+      }
+    });
+
+    section.appendChild(link);
+  }
+
+  if (section.parentElement !== anchor.container) {
+    if (anchor.insertBefore && anchor.insertBefore.parentElement === anchor.container) {
+      anchor.container.insertBefore(section, anchor.insertBefore);
+    } else {
+      anchor.container.prepend(section);
+    }
+  }
+
+  return true;
 }
 
 export function replacePromptRange(
@@ -1400,6 +1756,11 @@ export function mountModelTurnActionButtons(
 export const aistudioActions: AiStudioActions = {
   readPromptText,
   getPromptInputElement,
+  getSystemInstructionsInput,
+  readSystemInstructionsValue,
+  setSystemInstructionsValue,
+  mountSidebarPinnedSection,
+  removeSidebarPinnedSection,
   replacePromptRange,
   setPromptText,
   writePromptTextSync,

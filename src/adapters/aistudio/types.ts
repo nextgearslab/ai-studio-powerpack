@@ -153,6 +153,25 @@ export interface TranscriptTurn {
   element?: HTMLElement;
 }
 
+export interface SidebarPinnedItem {
+  originalId: string;
+  targetId: string;
+  label: string;
+  href: string;
+  title: string;
+  movedToChild: boolean;
+  depthLabel?: string;
+  active: boolean;
+}
+
+export interface SetSystemInstructionsOptions {
+  /** When true, aborts without writing if the System Instructions textarea already has non-whitespace text. */
+  onlyIfEmpty?: boolean;
+  /** Maximum time to wait after expanding a collapsed System Instructions panel (ms). */
+  expandTimeoutMs?: number;
+  signal?: AbortSignal;
+}
+
 export interface HydrateTurnsOptions {
   onProgress?: (loaded: number, total: number) => void;
   signal?: AbortSignal;
@@ -190,10 +209,12 @@ export interface AiStudioSelectors {
   isNewChatTriggerClick(target: EventTarget | null): boolean;
   isRunSettingsInteraction(target: EventTarget | null): boolean;
   findLeftSidebar(): HTMLElement | null;
+  isLeftSidebarExpanded(sidebar?: HTMLElement | null): boolean;
   getSidebarItemCandidates(sidebar: HTMLElement): HTMLElement[];
   getCleanSidebarLabel(el: HTMLElement): string;
   isAlreadyNativeLink(el: HTMLElement): boolean;
   getAngularRouterLink(el: HTMLElement): string | null;
+  findSystemInstructionsToggle(doc?: Document): HTMLElement | null;
   findMicButton(): HTMLButtonElement | null;
   getMicSnapshot(btn: HTMLElement | null): MicSnapshot | null;
   isMicActive(btn: HTMLElement | null, restingSnapshot: MicSnapshot | null, fallbackKnown: boolean): boolean;
@@ -230,6 +251,18 @@ export interface AiStudioSelectors {
 export interface AiStudioActions {
   readPromptText(el?: HTMLElement | null): string;
   getPromptInputElement(doc?: Document): HTMLTextAreaElement | null;
+  getSystemInstructionsInput(doc?: Document): HTMLTextAreaElement | null;
+  readSystemInstructionsValue(doc?: Document): string | null;
+  setSystemInstructionsValue(
+    text: string,
+    doc?: Document,
+    opts?: SetSystemInstructionsOptions
+  ): Promise<boolean>;
+  mountSidebarPinnedSection(
+    items: readonly SidebarPinnedItem[],
+    onManageClick?: () => void
+  ): boolean;
+  removeSidebarPinnedSection(): void;
   replacePromptRange(
     textarea: HTMLTextAreaElement,
     start: number,

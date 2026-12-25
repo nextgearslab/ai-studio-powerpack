@@ -8,7 +8,12 @@ export {
 };
 export {
   getPromptInputElement,
+  getSystemInstructionsInput,
+  mountSidebarPinnedSection,
+  readSystemInstructionsValue,
+  removeSidebarPinnedSection,
   replacePromptRange,
+  setSystemInstructionsValue,
 } from './actions';
 export {
   hydrateAndReadAllTurns,

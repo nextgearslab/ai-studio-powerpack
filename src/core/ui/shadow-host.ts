@@ -617,7 +617,11 @@ export class ShadowHostManager implements ShadowUiHost {
   }
 
   private hasQuickMenuItems(): boolean {
-    return Boolean(this.onOpenCommandPaletteCb) || this.quickActions.size > 0;
+    if (this.onOpenCommandPaletteCb) return true;
+    for (const def of this.quickActions.values()) {
+      if (!def.paletteOnly) return true;
+    }
+    return false;
   }
 
   private syncQuickActionsUi(): void {
@@ -633,6 +637,8 @@ export class ShadowHostManager implements ShadowUiHost {
   private renderQuickMenu(): void {
     if (!this.quickMenuEl) return;
     clearChildren(this.quickMenuEl);
+
+    const menuActions = Array.from(this.quickActions.values()).filter((def) => !def.paletteOnly);
 
     if (this.onOpenCommandPaletteCb) {
       const openPalette = this.onOpenCommandPaletteCb;
@@ -652,14 +658,17 @@ export class ShadowHostManager implements ShadowUiHost {
         h('span', { className: 'aispp-quick-item-label' }, 'Command Palette (Alt+K)')
       );
       this.quickMenuEl.appendChild(paletteItem);
-      if (this.quickActions.size > 0) {
+      if (menuActions.length > 0) {
         this.quickMenuEl.appendChild(
           h('div', { className: 'aispp-quick-divider', role: 'separator' })
         );
       }
     }
 
-    for (const def of this.quickActions.values()) {
+    for (const def of menuActions) {
+      const hasInlineShortcut =
+        Boolean(def.shortcut) &&
+        def.label.toLowerCase().endsWith(` (${def.shortcut!.toLowerCase()})`);
       const item = h(
         'button',
         {
@@ -675,7 +684,10 @@ export class ShadowHostManager implements ShadowUiHost {
           },
         },
         def.icon ? h('span', { className: 'aispp-quick-item-icon', 'aria-hidden': 'true' }, def.icon) : null,
-        h('span', { className: 'aispp-quick-item-label' }, def.label)
+        h('span', { className: 'aispp-quick-item-label' }, def.label),
+        def.shortcut && !hasInlineShortcut
+          ? h('kbd', { className: 'aispp-quick-item-kbd' }, def.shortcut)
+          : null
       );
       this.quickMenuEl.appendChild(item);
     }
