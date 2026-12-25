@@ -142,8 +142,13 @@ export interface AiStudioSelectors {
   isNewChatPath(pathname?: string): boolean;
   isPromptPagePath(pathname?: string): boolean;
   getUrlModel(urlStr?: string): string | null;
+  getPromptIdFromLocation(url?: string): string | null;
   getCurrentChatId(urlStr?: string): string;
   getCurrentChatTitle(): string;
+  getChatTurnCount(root?: Document): number;
+  getHeaderTokenCount(root?: Document): number | null;
+  getUnsentPromptText(root?: Document): string;
+  isMutatingChatControl(target: EventTarget | null): boolean;
   findRunSettingsPanel(): HTMLElement | null;
   detectModelFromDom(panel?: HTMLElement | null): string | null;
   findThinkingLevelControl(panel?: HTMLElement | null): HTMLElement | null;

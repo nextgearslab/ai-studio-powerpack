@@ -4,6 +4,13 @@ import type { AiStudioAdapter } from './types';
 
 export { aistudioActions, aistudioSelectors };
 export {
+  getChatTurnCount,
+  getHeaderTokenCount,
+  getPromptIdFromLocation,
+  getUnsentPromptText,
+  isMutatingChatControl,
+} from './selectors';
+export {
   extractMarkdownFromRpcPayload,
   extractReadableTurnText,
   extractResponseMarkdown,

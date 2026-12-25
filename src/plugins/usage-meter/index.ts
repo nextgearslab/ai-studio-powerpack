@@ -1,3 +1,4 @@
+import { STALE_TAB_BLOCKED_ERROR_NAME } from '../../core/bridge';
 import { StorageMutationAbort } from '../../core/storage';
 import type {
   HookStatsSnapshot,
@@ -302,7 +303,23 @@ class UsageMeterController {
 
     // Bridge network events from MAIN world
     ctx.bus.on('net:rpc-complete', (ev) => {
+      if (
+        ev.resText.includes(STALE_TAB_BLOCKED_ERROR_NAME) ||
+        ev.resText.includes('Stale Tab Guard')
+      ) {
+        return;
+      }
       this.handleRpcComplete(ev);
+    });
+
+    // Clear armed attempt / DOM fallback trigger if the stale-tab firewall blocked the send
+    ctx.bus.on('aispp:stale-net-blocked', (ev) => {
+      if (this.activeGenerationAttempt && this.activeGenerationAttempt.chatId === ev.chatId) {
+        this.activeGenerationAttempt = null;
+      }
+      if (this.domFallbackState.chatId === ev.chatId) {
+        this.domFallbackState.userTriggeredAt = 0;
+      }
     });
 
     // Dual cancel signals: adapter Stop-button click + MAIN-world network AbortError
@@ -344,6 +361,12 @@ class UsageMeterController {
     ctx.timers.addEventListener(window, 'focus', handleTabFocus);
 
     ctx.bus.on('net:hook-error', (ev) => {
+      if (
+        ev.message.includes(STALE_TAB_BLOCKED_ERROR_NAME) ||
+        ev.message.includes('Stale Tab Guard')
+      ) {
+        return;
+      }
       this.hookStats.errors++;
       this.pushDebug({
         kind: `ERR (${ev.transport})`,

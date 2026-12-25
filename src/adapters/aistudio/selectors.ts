@@ -70,6 +70,39 @@ export function isPromptPagePath(pathname: string = location.pathname): boolean 
   return /^\/prompts\//.test(pathname);
 }
 
+const NON_CHAT_PROMPT_SEGMENTS = new Set([
+  'new_chat',
+  'library',
+  'history',
+  'shared',
+  'gallery',
+  'templates',
+  'create',
+  'import',
+]);
+
+/**
+ * Extracts a persistent prompt/chat ID from `/prompts/<id>`, returning `null`
+ * for non-chat routes (`new_chat`, `library`, `history`, etc.) or non-prompt paths.
+ */
+export function getPromptIdFromLocation(url?: string): string | null {
+  let pathname = location.pathname;
+  if (typeof url === 'string' && url.length > 0) {
+    try {
+      pathname = new URL(url, location.origin).pathname;
+    } catch {
+      pathname = url.split(/[?#]/)[0] || '';
+    }
+  }
+  const m = pathname.match(/^\/prompts\/([^/?#]+)/i);
+  if (!m) return null;
+  const segment = m[1].trim();
+  if (!segment || NON_CHAT_PROMPT_SEGMENTS.has(segment.toLowerCase())) {
+    return null;
+  }
+  return segment;
+}
+
 export function getUrlModel(urlStr: string = location.href): string | null {
   try {
     return new URL(urlStr, location.origin).searchParams.get('model') || null;
@@ -672,6 +705,194 @@ function filterOutermost(elements: Element[]): Element[] {
   return elements.filter((el) => !elements.some((other) => other !== el && other.contains(el)));
 }
 
+export function getChatTurnCount(root: Document = document): number {
+  const msTurns = Array.from(root.querySelectorAll('ms-chat-turn')).filter(
+    (t) => !isOwnUiNode(t)
+  );
+  if (msTurns.length > 0) {
+    return filterOutermost(msTurns).length;
+  }
+
+  const roleTurns = Array.from(
+    root.querySelectorAll('[data-turn-role="User"], [data-turn-role="Model"]')
+  ).filter((t) => !isOwnUiNode(t));
+  if (roleTurns.length > 0) {
+    return filterOutermost(roleTurns).length;
+  }
+
+  const containerTurns = Array.from(
+    root.querySelectorAll(
+      '.chat-turn-container.user, .chat-turn-container.model, .user-prompt-container, .model-prompt-container'
+    )
+  ).filter((t) => !isOwnUiNode(t));
+  return filterOutermost(containerTurns).length;
+}
+
+export function getUnsentPromptText(root: Document = document): string {
+  try {
+    let target: HTMLElement | null = root === document ? findPromptTextarea() : null;
+    if (!target) {
+      const candidates = root.querySelectorAll<HTMLElement>(
+        'ms-prompt-box textarea, textarea[placeholder*="prompt" i], textarea[placeholder*="Start typing" i], textarea[placeholder*="Type something" i], textarea[aria-label*="prompt" i], footer textarea, ms-prompt-box [contenteditable="true"]'
+      );
+      for (const el of candidates) {
+        if (isOwnUiNode(el)) continue;
+        if (el.closest('[role="dialog"], .cdk-overlay-container, mat-dialog-container')) continue;
+        const placeholder = (el.getAttribute('placeholder') || '').toLowerCase();
+        const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+        if (placeholder.includes('search') || aria.includes('search')) continue;
+        if (placeholder.includes('system instruction') || aria.includes('system instruction')) {
+          continue;
+        }
+        target = el;
+      }
+    }
+    if (!target) return '';
+    return target.tagName === 'TEXTAREA'
+      ? (target as HTMLTextAreaElement).value || ''
+      : target.textContent || '';
+  } catch {
+    return '';
+  }
+}
+
+export function isMutatingChatControl(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (isOwnUiNode(target)) return false;
+  if (target.closest('[data-aispp-turn-action], [data-aispp-turn-fallback-bar]')) return false;
+
+  // Never block left-sidebar navigation links so users can safely leave a stale tab
+  if (target.closest('nav, aside, ms-navbar, mat-sidenav, [role="navigation"]')) return false;
+  const sidebar = findLeftSidebar();
+  if (sidebar && sidebar.contains(target)) return false;
+
+  const ctrl = target.closest<HTMLElement>(
+    'ms-run-button, button, [role="button"], [role="switch"], [role="menuitem"], [role="option"], [role="slider"], [role="combobox"], input, select, mat-select, mat-slide-toggle'
+  );
+  if (!ctrl || isOwnUiNode(ctrl)) return false;
+  if (ctrl.closest('a[href]')) return false;
+
+  // Read-only thought expansion controls are always safe
+  if (
+    ctrl.closest(
+      'ms-thought-chunk, [class*="thought-chunk"], [class*="thought-container"], [class*="thought-panel"]'
+    )
+  ) {
+    return false;
+  }
+  const expansionHeader = ctrl.closest('mat-expansion-panel-header');
+  if (expansionHeader && /\b(thought|thoughts|thinking)\b/i.test(expansionHeader.textContent || '')) {
+    return false;
+  }
+
+  const iconParts = Array.from(
+    ctrl.querySelectorAll(
+      'mat-icon, .material-symbols-outlined, .material-symbols-rounded, .material-icons'
+    )
+  )
+    .map((n) => (n.textContent || '').trim().toLowerCase())
+    .filter(Boolean);
+
+  const meta = [
+    ctrl.getAttribute('aria-label'),
+    ctrl.getAttribute('title'),
+    ctrl.getAttribute('mattooltip'),
+    ctrl.getAttribute('data-tooltip'),
+    ctrl.getAttribute('data-test-id'),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+
+  const txt = (ctrl.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const iconTxt = iconParts.join(' ');
+  const combined = `${meta} ${txt} ${iconTxt}`;
+
+  // Explicit read-only controls: Copy, Thought expand/collapse, Download, Cancel/Close/Dismiss
+  if (/\b(copy|copied|content_copy|download|scroll\s+to\s+bottom)\b/i.test(combined)) {
+    return false;
+  }
+  if (
+    /\b(thought|thoughts|thinking)\b/i.test(combined) &&
+    !/\b(edit|delete|remove|rerun|re-run|save)\b/i.test(combined)
+  ) {
+    return false;
+  }
+
+  // 1. Run / Send / Submit / Stop controls
+  if (
+    ctrl.matches('ms-run-button, button.run-button') ||
+    Boolean(ctrl.closest('ms-run-button')) ||
+    isSubmitTriggerClick(ctrl) ||
+    isStopButtonElement(ctrl)
+  ) {
+    return true;
+  }
+
+  // 2. Rerun / Retry / Regenerate turn controls
+  if (/\b(rerun|re-run|retry|regenerate)\b/i.test(combined)) {
+    return true;
+  }
+  if (
+    ctrl.closest('ms-chat-turn, ms-chat-turn-options, .cdk-overlay-container') &&
+    (iconParts.includes('refresh') ||
+      iconParts.includes('replay') ||
+      txt === 'refresh' ||
+      txt === 'replay')
+  ) {
+    return true;
+  }
+
+  // 3. Edit / Rename / Delete / Remove / Clear / Branch / Fork controls
+  if (
+    /\b(edit|mode_edit|rename|drive_file_rename_outline|delete|delete_outline|remove|trash|clear\s+chat|clear\s+all|branch|fork)\b/i.test(
+      combined
+    )
+  ) {
+    return true;
+  }
+
+  // 4. Save prompt / Save changes controls
+  if (/\b(save|save\s+prompt|save\s+changes)\b/i.test(combined) && !/\bunsaved\b/i.test(combined)) {
+    return true;
+  }
+
+  // 5. Run Settings toggles, sliders, selects, model selector & overlay options
+  const runPanel = findRunSettingsPanel();
+  const inRunSettings = Boolean(
+    ctrl.closest('ms-run-settings, ms-model-selector, ms-model-selector-v3, ms-system-instructions') ||
+      (runPanel && runPanel.contains(ctrl))
+  );
+  if (inRunSettings) {
+    if (
+      ctrl.matches(
+        '[role="switch"], input, select, mat-select, mat-slide-toggle, [role="combobox"], [role="slider"], [role="option"]'
+      ) ||
+      Boolean(
+        ctrl.closest(
+          'ms-model-selector, ms-model-selector-v3, div.settings-model-selector, [data-test-model-selector], [data-test-id*="model-selector"]'
+        )
+      )
+    ) {
+      return true;
+    }
+    if (
+      ctrl.matches('button, [role="button"]') &&
+      !/\b(close|collapse|expand|info|help|learn\s+more)\b/i.test(combined)
+    ) {
+      return true;
+    }
+  }
+
+  if (ctrl.closest('.cdk-overlay-container') && ctrl.matches('mat-option, [role="option"]')) {
+    return true;
+  }
+
+  return false;
+}
+
 export function findModelTurns(): Element[] {
   let turns = Array.from(document.querySelectorAll('ms-chat-turn')).filter((t) => {
     if (isOwnUiNode(t)) return false;
@@ -1222,26 +1443,46 @@ export function readModelForMeter(fallback = 'unknown'): string {
   return fallback || 'unknown';
 }
 
-export function readTokenCountFromDom(): number | null {
-  const candidates = document.querySelectorAll(
+function parseTokenCountText(txt: string): number | null {
+  if (!txt) return null;
+  const slashMatch = txt.match(/([\d,]+)\s*\/\s*[\d,]+/);
+  if (slashMatch) {
+    const val = parseInt(slashMatch[1].replace(/,/g, ''), 10);
+    if (Number.isFinite(val) && val >= 0) return val;
+  }
+  const tokMatch = txt.match(/([\d,]+)\s*tokens?\b/i);
+  if (tokMatch) {
+    const val = parseInt(tokMatch[1].replace(/,/g, ''), 10);
+    if (Number.isFinite(val) && val >= 0) return val;
+  }
+  return null;
+}
+
+export function getHeaderTokenCount(root: Document = document): number | null {
+  const candidates = root.querySelectorAll(
     'ms-token-count .v3-token-count-value, ms-token-count, .v3-token-count-value, .token-count-container, .token-count'
   );
   for (const node of candidates) {
-    if (isOwnUiNode(node)) continue;
+    if (isOwnUiNode(node) || isHiddenAlertNode(node)) continue;
     const txt = (node.textContent || '').replace(/\s+/g, ' ').trim();
-    if (!txt) continue;
-    const slashMatch = txt.match(/([\d,]+)\s*\/\s*[\d,]+/);
-    if (slashMatch) {
-      const val = parseInt(slashMatch[1].replace(/,/g, ''), 10);
-      if (Number.isFinite(val) && val >= 0) return val;
-    }
-    const tokMatch = txt.match(/([\d,]+)\s*tokens?\b/i);
-    if (tokMatch) {
-      const val = parseInt(tokMatch[1].replace(/,/g, ''), 10);
-      if (Number.isFinite(val) && val >= 0) return val;
-    }
+    const parsed = parseTokenCountText(txt);
+    if (parsed !== null) return parsed;
+  }
+
+  const headerNodes = root.querySelectorAll(
+    'ms-prompt-header, ms-header, header, .prompt-header, [class*="prompt-header"]'
+  );
+  for (const header of headerNodes) {
+    if (isOwnUiNode(header) || isHiddenAlertNode(header)) continue;
+    const txt = (header.textContent || '').replace(/\s+/g, ' ').trim();
+    const parsed = parseTokenCountText(txt);
+    if (parsed !== null) return parsed;
   }
   return null;
+}
+
+export function readTokenCountFromDom(): number | null {
+  return getHeaderTokenCount(document);
 }
 
 const TOAST_ALERT_SELECTOR =
@@ -1713,8 +1954,13 @@ export const aistudioSelectors: AiStudioSelectors = {
   isNewChatPath,
   isPromptPagePath,
   getUrlModel,
+  getPromptIdFromLocation,
   getCurrentChatId,
   getCurrentChatTitle,
+  getChatTurnCount,
+  getHeaderTokenCount,
+  getUnsentPromptText,
+  isMutatingChatControl,
   findRunSettingsPanel,
   detectModelFromDom,
   findThinkingLevelControl,

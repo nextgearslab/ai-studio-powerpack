@@ -41,6 +41,15 @@ export interface NetHookErrorEvent {
   message: string;
 }
 
+export type StaleBlockedEndpoint = 'GenerateContent' | 'UpdatePrompt';
+
+/** Emitted from MAIN world when the stale-tab firewall blocks an outbound write/generation RPC. */
+export interface NetStaleBlockedEvent {
+  chatId: string;
+  endpoint: StaleBlockedEndpoint;
+  ts: number;
+}
+
 export interface HookStatsSnapshot {
   fetchCalls: number;
   xhrCalls: number;
@@ -80,6 +89,7 @@ export interface PowerpackEvents {
   'net:hook-error': NetHookErrorEvent;
   'net:aborted': NetAbortedEvent;
   'net:stats': HookStatsSnapshot;
+  'aispp:stale-net-blocked': NetStaleBlockedEvent;
   'quota:limit-hit': QuotaLimitHitEvent;
   'aistudio:generation-attempt': GenerationAttemptEvent;
   'ui:open-settings': { pluginId?: string };
@@ -237,6 +247,7 @@ export interface MainBridgeClient {
   setFlag(flag: MainWorldFlagKey, enabled: boolean): void;
   setFlags(partial: Partial<MainWorldFlags>): void;
   requestStats(): void;
+  setStaleLock?(chatId: string | null, locked: boolean): void;
 }
 
 export type StorageReadResult<T> =

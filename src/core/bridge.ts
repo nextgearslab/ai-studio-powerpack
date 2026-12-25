@@ -8,12 +8,27 @@ import {
   type NetDriveSaveEvent,
   type NetHookErrorEvent,
   type NetRpcCompleteEvent,
+  type NetStaleBlockedEvent,
   type RouteChangeEvent,
+  type StaleBlockedEndpoint,
   type TypedEventBus,
 } from './types';
 
 const CHANNEL_TAG = 'aispp-bridge-v1';
 const MAX_EARLY_QUEUE = 100;
+
+export const STALE_TAB_BLOCKED_ERROR_NAME = 'StaleTabBlockedError';
+
+export function isStaleTabBlockedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { name?: unknown; message?: unknown };
+  return (
+    rec.name === STALE_TAB_BLOCKED_ERROR_NAME ||
+    (typeof rec.message === 'string' &&
+      (rec.message.includes(STALE_TAB_BLOCKED_ERROR_NAME) ||
+        rec.message.includes('Stale Tab Guard')))
+  );
+}
 
 export const DEFAULT_MAIN_FLAGS: MainWorldFlags = {
   noIdleMatchMedia: true,
@@ -52,13 +67,29 @@ export type MainToIsoMessage =
   | { type: 'net:drive-save'; payload: NetDriveSaveEvent }
   | { type: 'net:hook-error'; payload: NetHookErrorEvent }
   | { type: 'net:aborted'; payload: NetAbortedEvent }
-  | { type: 'net:stats'; payload: HookStatsSnapshot };
+  | { type: 'net:stats'; payload: HookStatsSnapshot }
+  | { type: 'aispp:stale-net-blocked'; payload: NetStaleBlockedEvent };
 
 export type IsoToMainMessage =
   | { type: 'bridge:ready'; payload: { flags: MainWorldFlags } }
   | { type: 'bridge:set-flag'; payload: { flag: MainWorldFlagKey; enabled: boolean } }
   | { type: 'bridge:set-flags'; payload: { flags: Partial<MainWorldFlags> } }
-  | { type: 'bridge:request-stats'; payload: Record<string, never> };
+  | { type: 'bridge:request-stats'; payload: Record<string, never> }
+  | { type: 'aispp:stale-lock'; payload: { chatId: string | null; locked: boolean } };
+
+interface DirectStaleLockMessage {
+  source: 'aispp-content';
+  type: 'aispp:stale-lock';
+  chatId: string | null;
+  locked: boolean;
+}
+
+interface DirectStaleBlockedMessage {
+  type: 'aispp:stale-net-blocked';
+  chatId: string;
+  endpoint: StaleBlockedEndpoint;
+  ts: number;
+}
 
 interface WireEnvelope<TDir extends 'main->iso' | 'iso->main', TMsg> {
   __channel: typeof CHANNEL_TAG;
@@ -83,21 +114,36 @@ export class MainBridgeHost {
   private flags: MainWorldFlags;
   private readonly onFlagsChange: (flags: MainWorldFlags) => void;
   private readonly onStatsRequest: () => HookStatsSnapshot;
+  private readonly onStaleLock?: (chatId: string | null, locked: boolean) => void;
 
   constructor(opts: {
     initialFlags: MainWorldFlags;
     onFlagsChange: (flags: MainWorldFlags) => void;
     onStatsRequest: () => HookStatsSnapshot;
+    onStaleLock?: (chatId: string | null, locked: boolean) => void;
   }) {
     this.flags = { ...opts.initialFlags };
     this.onFlagsChange = opts.onFlagsChange;
     this.onStatsRequest = opts.onStatsRequest;
+    this.onStaleLock = opts.onStaleLock;
 
     window.addEventListener('message', (event) => {
-      if (!isValidBridgeEvent(event)) return;
-      const env = event.data as WireEnvelope<'iso->main', IsoToMainMessage>;
-      if (env.dir !== 'iso->main' || !env.msg) return;
-      this.handleIsoMessage(env.msg);
+      if (event.source !== window || event.origin !== window.location.origin) return;
+      if (isValidBridgeEvent(event)) {
+        const env = event.data as WireEnvelope<'iso->main', IsoToMainMessage>;
+        if (env.dir !== 'iso->main' || !env.msg) return;
+        this.handleIsoMessage(env.msg);
+        return;
+      }
+      const raw = event.data as Partial<DirectStaleLockMessage> | null;
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        raw.source === 'aispp-content' &&
+        raw.type === 'aispp:stale-lock'
+      ) {
+        this.onStaleLock?.(typeof raw.chatId === 'string' ? raw.chatId : null, Boolean(raw.locked));
+      }
     });
   }
 
@@ -147,6 +193,8 @@ export class MainBridgeHost {
       this.onFlagsChange(this.flags);
     } else if (msg.type === 'bridge:request-stats') {
       this.postRaw({ type: 'net:stats', payload: this.onStatsRequest() });
+    } else if (msg.type === 'aispp:stale-lock') {
+      this.onStaleLock?.(msg.payload.chatId, Boolean(msg.payload.locked));
     }
   }
 }
@@ -162,10 +210,27 @@ export class IsolatedBridgeClient implements MainBridgeClient {
   constructor(bus: TypedEventBus) {
     this.bus = bus;
     this.listener = (event: MessageEvent) => {
-      if (!isValidBridgeEvent(event)) return;
-      const env = event.data as WireEnvelope<'main->iso', MainToIsoMessage>;
-      if (env.dir !== 'main->iso' || !env.msg) return;
-      this.dispatchToBus(env.msg);
+      if (event.source !== window || event.origin !== window.location.origin) return;
+      if (isValidBridgeEvent(event)) {
+        const env = event.data as WireEnvelope<'main->iso', MainToIsoMessage>;
+        if (env.dir !== 'main->iso' || !env.msg) return;
+        this.dispatchToBus(env.msg);
+        return;
+      }
+      const raw = event.data as Partial<DirectStaleBlockedMessage> | null;
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        raw.type === 'aispp:stale-net-blocked' &&
+        typeof raw.chatId === 'string' &&
+        (raw.endpoint === 'GenerateContent' || raw.endpoint === 'UpdatePrompt')
+      ) {
+        this.bus.emit('aispp:stale-net-blocked', {
+          chatId: raw.chatId,
+          endpoint: raw.endpoint,
+          ts: typeof raw.ts === 'number' ? raw.ts : Date.now(),
+        });
+      }
     };
     window.addEventListener('message', this.listener);
   }
@@ -187,6 +252,10 @@ export class IsolatedBridgeClient implements MainBridgeClient {
 
   requestStats(): void {
     this.post({ type: 'bridge:request-stats', payload: {} });
+  }
+
+  setStaleLock(chatId: string | null, locked: boolean): void {
+    this.post({ type: 'aispp:stale-lock', payload: { chatId, locked } });
   }
 
   dispose(): void {
@@ -225,6 +294,9 @@ export class IsolatedBridgeClient implements MainBridgeClient {
         break;
       case 'net:stats':
         this.bus.emit('net:stats', msg.payload);
+        break;
+      case 'aispp:stale-net-blocked':
+        this.bus.emit('aispp:stale-net-blocked', msg.payload);
         break;
     }
   }

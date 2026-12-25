@@ -4,8 +4,13 @@ import {
   readModelForMeter,
   readTokenCountFromDom,
 } from '../adapters/aistudio/selectors';
-import { MainBridgeHost, readMainFlagsSync } from '../core/bridge';
-import type { HookStatsSnapshot, MainWorldFlags } from '../core/types';
+import {
+  MainBridgeHost,
+  STALE_TAB_BLOCKED_ERROR_NAME,
+  isStaleTabBlockedError,
+  readMainFlagsSync,
+} from '../core/bridge';
+import type { HookStatsSnapshot, MainWorldFlags, StaleBlockedEndpoint } from '../core/types';
 import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
 
 (() => {
@@ -28,6 +33,13 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
   };
 
   let keepAliveTimerId: number | null = null;
+  let staleLockedChatId: string | null = null;
+
+  function isStaleLockActiveForCurrentPath(): boolean {
+    if (!staleLockedChatId) return false;
+    const normalizedPath = window.location.pathname.replace(/\/+$/, '');
+    return normalizedPath === `/prompts/${staleLockedChatId}`;
+  }
 
   function syncKeepAliveInterval(): void {
     if (flags.noIdleKeepAlive) {
@@ -59,6 +71,9 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
       syncKeepAliveInterval();
     },
     onStatsRequest: () => ({ ...hookStats }),
+    onStaleLock: (chatId, locked) => {
+      staleLockedChatId = locked && chatId ? chatId : null;
+    },
   });
 
   syncKeepAliveInterval();
@@ -229,6 +244,32 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     return url.includes('clients6.google.com') && /(?:UpdatePrompt|CreatePrompt)/i.test(url);
   }
 
+  function getStaleBlockedEndpoint(url: string): StaleBlockedEndpoint | null {
+    if (isGenerateUrl(url)) return 'GenerateContent';
+    if (
+      (url.includes('clients6.google.com') || url.includes('googleapis.com')) &&
+      /UpdatePrompt/i.test(url)
+    ) {
+      return 'UpdatePrompt';
+    }
+    return null;
+  }
+
+  function notifyStaleNetBlocked(chatId: string, endpoint: StaleBlockedEndpoint): void {
+    bridge.send({
+      type: 'aispp:stale-net-blocked',
+      payload: { chatId, endpoint, ts: Date.now() },
+    });
+  }
+
+  function createNetEvent(type: string): Event {
+    try {
+      return new ProgressEvent(type);
+    } catch {
+      return new Event(type);
+    }
+  }
+
   function isDriveSaveUrl(url: string): boolean {
     return (
       url.includes('googleapis.com/upload/drive/') || url.includes('googleapis.com/drive/v3/files')
@@ -243,6 +284,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
   }
 
   function reportHookError(transport: string, url: string, err: unknown): void {
+    if (isStaleTabBlockedError(err)) return;
     hookStats.errors++;
     const message = err instanceof Error ? err.message : String(err || 'unknown error');
     bridge.send({ type: 'net:hook-error', payload: { transport, url, message } });
@@ -365,12 +407,25 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
       input: RequestInfo | URL,
       init?: RequestInit
     ): Promise<Response> {
+      const url = extractUrlString(input);
+      if (isStaleLockActiveForCurrentPath() && staleLockedChatId) {
+        const blockedEndpoint = getStaleBlockedEndpoint(url);
+        if (blockedEndpoint) {
+          notifyStaleNetBlocked(staleLockedChatId, blockedEndpoint);
+          return Promise.reject(
+            new DOMException(
+              'Blocked by AI Studio Powerpack Stale Tab Guard',
+              STALE_TAB_BLOCKED_ERROR_NAME
+            )
+          );
+        }
+      }
+
       if (!flags.usageMeterNet) {
         return origFetch.call(this, input, init);
       }
 
       hookStats.fetchCalls++;
-      const url = extractUrlString(input);
       const reqBodyText = init && init.body ? decodeBodySync(init.body) : '';
       let reqBodyPromise: Promise<string> | null = null;
       if (!reqBodyText && input instanceof Request) {
@@ -662,13 +717,30 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     this: TrackedXhr,
     body?: Document | XMLHttpRequestBodyInit | null
   ): void {
+    const url = this.__asumUrl || '';
+    if (isStaleLockActiveForCurrentPath() && staleLockedChatId) {
+      const blockedEndpoint = getStaleBlockedEndpoint(url);
+      if (blockedEndpoint) {
+        this.__asumDone = true;
+        notifyStaleNetBlocked(staleLockedChatId, blockedEndpoint);
+        queueMicrotask(() => {
+          try {
+            this.dispatchEvent(createNetEvent('error'));
+          } catch {}
+          try {
+            this.dispatchEvent(createNetEvent('loadend'));
+          } catch {}
+        });
+        return;
+      }
+    }
+
     if (!flags.usageMeterNet) {
       origXhrSend.call(this, body);
       return;
     }
 
     hookStats.xhrCalls++;
-    const url = this.__asumUrl || '';
     const reqBodyText = decodeBodySync(body);
 
     if (isDriveSaveUrl(url) && reqBodyText) {
