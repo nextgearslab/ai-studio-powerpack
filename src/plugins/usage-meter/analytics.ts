@@ -4,6 +4,7 @@ import type {
   AnalyticsSnapshot,
   LearnedCapEntry,
   LockoutRecord,
+  ModelPricingRate,
   PlanTier,
   ResolvedCap,
   TurnRecord,
@@ -292,6 +293,19 @@ export function canonicalizeMeterStateAliases(state: UsageMeterState): boolean {
     }
   }
 
+  if (state.settings.customPricing && typeof state.settings.customPricing === 'object') {
+    for (const key of Object.keys(state.settings.customPricing)) {
+      const canonical = normalizeModel(key);
+      if (canonical !== 'unknown' && canonical !== key) {
+        if (!state.settings.customPricing[canonical]) {
+          state.settings.customPricing[canonical] = state.settings.customPricing[key];
+        }
+        delete state.settings.customPricing[key];
+        changed = true;
+      }
+    }
+  }
+
   if (positiveLockoutRenamed) {
     recomputeLearnedCapsFromLockouts(state);
   }
@@ -299,7 +313,12 @@ export function canonicalizeMeterStateAliases(state: UsageMeterState): boolean {
   return changed;
 }
 
-function addTurnToBucket(b: UsageBucket, t: TurnRecord, countsForQuota: boolean): void {
+function addTurnToBucket(
+  b: UsageBucket,
+  t: TurnRecord,
+  countsForQuota: boolean,
+  customPricing?: Record<string, ModelPricingRate>
+): void {
   if (t.chatId) b.chats.add(t.chatId);
   if (t.status === 'safety_block') b.safetyBlocks += 1;
   if (t.status === 'crash_5xx') b.crashes += 1;
@@ -311,7 +330,7 @@ function addTurnToBucket(b: UsageBucket, t: TurnRecord, countsForQuota: boolean)
   const thT = t.thinkTok || 0;
   const raw = inT + outT + thT;
   const w5 = inT + 5 * (outT + thT);
-  const costs = computeCosts(t.model, inT, outT, thT);
+  const costs = computeCosts(t.model, inT, outT, thT, customPricing);
 
   b.turns += 1;
   b.inTok += inT;
@@ -341,6 +360,8 @@ export function computeAnalytics(
   const preCycle = newBucket();
   const activeCycleDays = new Set<string>();
 
+  const customPricing = settings.customPricing;
+
   for (const t of state.turns) {
     const counts = turnCountsTowardQuota(t, settings);
     const day = t.pstDay || getPacificParts(t.ts, settings.timezoneMode).dayStr;
@@ -351,22 +372,22 @@ export function computeAnalytics(
     if (!weekly[wk]) weekly[wk] = newBucket();
     if (!byModel[model]) byModel[model] = newBucket();
 
-    addTurnToBucket(daily[day], t, counts);
-    addTurnToBucket(weekly[wk], t, counts);
-    addTurnToBucket(byModel[model], t, counts);
+    addTurnToBucket(daily[day], t, counts, customPricing);
+    addTurnToBucket(weekly[wk], t, counts, customPricing);
+    addTurnToBucket(byModel[model], t, counts, customPricing);
 
     if (day >= settings.billingStart) {
-      addTurnToBucket(inCycle, t, counts);
+      addTurnToBucket(inCycle, t, counts, customPricing);
       if (counts) activeCycleDays.add(day);
     } else {
-      addTurnToBucket(preCycle, t, counts);
+      addTurnToBucket(preCycle, t, counts, customPricing);
     }
 
     if (day === today) {
       todayTurns.push(t);
       if (!todayByModel[model]) todayByModel[model] = newBucket();
-      addTurnToBucket(todayByModel[model], t, counts);
-      addTurnToBucket(todayCombined, t, counts);
+      addTurnToBucket(todayByModel[model], t, counts, customPricing);
+      addTurnToBucket(todayCombined, t, counts, customPricing);
     }
   }
 

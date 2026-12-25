@@ -27,7 +27,9 @@ import {
   parseDrivePromptJson,
 } from '../../src/plugins/usage-meter/parsers';
 import {
+  computeCosts,
   createEmptyMeterState,
+  getModelPricing,
   parseAndValidateMeterState,
 } from '../../src/plugins/usage-meter/pricing';
 import { USAGE_METER_CSS } from '../../src/plugins/usage-meter/styles';
@@ -3077,5 +3079,563 @@ describe('Usage Meter network-drift anomaly threshold & reconciliation', () => {
     });
     await flushMutationsAndTimers(200);
     expect(hasNetworkDrift()).toBe(false);
+  });
+});
+
+describe('Usage Meter editable per-model API pricing', () => {
+  let manager: PluginManager | null = null;
+  let storage: StorageManager;
+  let bus: EventBus;
+  let ui: ReturnType<typeof createMockUi>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.textContent = '';
+    storage = new StorageManager(createMemoryBackend());
+    bus = new EventBus();
+    ui = createMockUi();
+  });
+
+  afterEach(async () => {
+    if (manager) {
+      await manager.setEnabled('usage-meter', false);
+      manager = null;
+    }
+    document.body.textContent = '';
+    vi.useRealTimers();
+  });
+
+  it('applies custom pricing overrides to turn costs, daily Est. API Value, ~75% cache, and Billing Audit with alias normalization', () => {
+    const fixedDate = new Date('2026-12-21T16:30:00Z');
+    const today = getPacificParts(fixedDate, 'pacific').dayStr;
+
+    // Alias lookup: customPricing keyed by "gemini-neon" applies to "gemini-4-neon" and vice versa
+    const customMap = {
+      'gemini-neon': { inputPer1M: 6.0, outputPer1M: 30.0 },
+    };
+    const resolved = getModelPricing('gemini-4-neon', customMap);
+    expect(resolved.isCustom).toBe(true);
+    expect(resolved.inputPer1M).toBe(6.0);
+    expect(resolved.outputPer1M).toBe(30.0);
+    // Preserves neon's 5% cached input ratio (0.15 / 3.0 = 0.05 -> 6.0 * 0.05 = 0.30)
+    expect(resolved.cachedInputPer1M).toBeCloseTo(0.3, 6);
+
+    const aliasResolved = getModelPricing('gemini-neon', {
+      'gemini-4-neon': { inputPer1M: 6.0, outputPer1M: 30.0 },
+    });
+    expect(aliasResolved.isCustom).toBe(true);
+    expect(aliasResolved.inputPer1M).toBe(6.0);
+    expect(aliasResolved.outputPer1M).toBe(30.0);
+
+    // Turn cost calculation: 1M in, 500K out, 500K think -> 1M * $6 + 1M * $30 = $36 uncached
+    const turnCosts = computeCosts('gemini-neon', 1_000_000, 500_000, 500_000, customMap);
+    expect(turnCosts.costUncached).toBeCloseTo(36.0, 6);
+    // ~75% cache: (0.25 * $6 + 0.75 * $0.30) + $30 = $1.50 + $0.225 + $30 = $31.725
+    expect(turnCosts.costCached75).toBeCloseTo(31.725, 6);
+
+    // Full analytics check (Today + History & Billing Audit)
+    const state = createEmptyMeterState();
+    state.settings.billingStart = '2026-12-01';
+    state.turns.push({
+      id: 'price-t1',
+      ts: fixedDate.getTime(),
+      pstDay: today,
+      isWeekend: false,
+      model: 'gemini-neon',
+      chatId: 'pricing-chat-1',
+      chatTitle: 'Pricing Chat',
+      inTok: 1_000_000,
+      outTok: 500_000,
+      thinkTok: 500_000,
+      status: 'ok',
+      source: 'usage_metadata',
+      note: '',
+    });
+
+    // Built-in default pricing first: 1M * $3 + 1M * $15 = $18 uncached
+    const defaultAn = computeAnalytics(state, fixedDate);
+    expect(defaultAn.todayCombined.costUncached).toBeCloseTo(18.0, 6);
+    expect(defaultAn.todayCombined.costCached75).toBeCloseTo(15.8625, 6);
+    expect(defaultAn.inCycle.costUncached).toBeCloseTo(18.0, 6);
+
+    // Apply custom override -> doubles immediately everywhere
+    state.settings.customPricing = {
+      'gemini-4-neon': { inputPer1M: 6.0, outputPer1M: 30.0 },
+    };
+    const customAn = computeAnalytics(state, fixedDate);
+    expect(customAn.todayCombined.costUncached).toBeCloseTo(36.0, 6);
+    expect(customAn.todayCombined.costCached75).toBeCloseTo(31.725, 6);
+    expect(customAn.todayByModel['gemini-4-neon'].costUncached).toBeCloseTo(36.0, 6);
+    expect(customAn.inCycle.costUncached).toBeCloseTo(36.0, 6);
+    expect(customAn.inCycle.costCached75).toBeCloseTo(31.725, 6);
+
+    // Removing/resetting custom override cleanly falls back to built-in default
+    delete state.settings.customPricing['gemini-4-neon'];
+    const resetPricing = getModelPricing('gemini-4-neon', state.settings.customPricing);
+    expect(resetPricing.isCustom).toBe(false);
+    expect(resetPricing.inputPer1M).toBe(3.0);
+    expect(resetPricing.outputPer1M).toBe(15.0);
+
+    const resetAn = computeAnalytics(state, fixedDate);
+    expect(resetAn.todayCombined.costUncached).toBeCloseTo(18.0, 6);
+    expect(resetAn.todayCombined.costCached75).toBeCloseTo(15.8625, 6);
+  });
+
+  it('parseAndValidateMeterState preserves valid customPricing, normalizes aliases, drops invalid/negative values, and stays backward-compatible', () => {
+    // Backward compatibility: older saved state without customPricing
+    const legacy = createEmptyMeterState();
+    delete legacy.settings.customPricing;
+    const legacyRes = parseAndValidateMeterState(JSON.parse(JSON.stringify(legacy)));
+    expect(legacyRes.ok).toBe(true);
+    if (legacyRes.ok) {
+      expect(legacyRes.state.settings.customPricing).toEqual({});
+    }
+
+    // Mix of valid, alias, negative, NaN, and malformed entries
+    const mixedRaw = {
+      ...createEmptyMeterState(),
+      settings: {
+        ...createEmptyMeterState().settings,
+        customPricing: {
+          'gemini-neon': { inputPer1M: 4.5, outputPer1M: 22.5 },
+          'gemini-2.5-pro': { inputPer1M: 1.25, outputPer1M: 10, cachedInputPer1M: 0.1 },
+          'gemini-4-hydrogen': { inputPer1M: -2, outputPer1M: 7.5 },
+          'gemini-2.5-flash': { inputPer1M: Number.NaN, outputPer1M: 3.75 },
+          'gemini-4-carbon': { inputPer1M: 4, outputPer1M: -1 },
+          'gemini-4-argon': { inputPer1M: Number.POSITIVE_INFINITY, outputPer1M: 20 },
+          'gemini-5-zero': { inputPer1M: 0, outputPer1M: 0 },
+          'bad-null': null,
+          'bad-str': 'invalid',
+        },
+      },
+    };
+    const parsed = parseAndValidateMeterState(mixedRaw);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.state.settings.customPricing).toEqual({
+        'gemini-4-neon': { inputPer1M: 4.5, outputPer1M: 22.5 },
+        'gemini-2.5-pro': { inputPer1M: 1.25, outputPer1M: 10, cachedInputPer1M: 0.1 },
+        'gemini-5-zero': { inputPer1M: 0, outputPer1M: 0 },
+      });
+    }
+  });
+
+  it('renders Model API Pricing in Settings, persists edits/add/reset, and recalculates Live + History views immediately', async () => {
+    const now = Date.now();
+    const today = getPacificParts(now, 'pacific').dayStr;
+    const seed = createEmptyMeterState();
+    seed.settings.billingStart = today;
+    seed.turns.push({
+      id: 'ui-pricing-turn-1',
+      ts: now,
+      pstDay: today,
+      isWeekend: false,
+      model: 'gemini-helium',
+      chatId: 'chat-ui-pricing',
+      chatTitle: 'UI Pricing Chat',
+      inTok: 1_000_000,
+      outTok: 0,
+      thinkTok: 0,
+      status: 'ok',
+      source: 'usage_metadata',
+      note: '',
+    });
+    const meterKey = STORAGE_KEYS.dataKey('usage-meter', 'state');
+    await storage.set(meterKey, seed);
+
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager.register(usageMeterPlugin);
+    await manager.boot();
+    await flushMutationsAndTimers(100);
+
+    const dlg = ui.mountedDialogs.get('usage-meter:dashboard');
+    expect(dlg).toBeDefined();
+    if (!dlg) return;
+    dlg.showModal = vi.fn(() => dlg.setAttribute('open', ''));
+    dlg.close = vi.fn(() => dlg.removeAttribute('open'));
+
+    // Open dashboard via HUD click -> defaults to Live tab showing $3.00 (default fallback rate)
+    const hudBody = ui.mountedPanels.get('usage-meter:hud')?.querySelector<HTMLElement>('.asum-hud-body');
+    hudBody?.click();
+    expect(dlg.textContent).toContain('$3.00');
+
+    // Switch to Settings tab
+    const settingsTab = Array.from(dlg.querySelectorAll<HTMLButtonElement>('.asum-tab')).find(
+      (b) => b.textContent === 'Settings'
+    );
+    settingsTab?.click();
+
+    const pricingSection = dlg.querySelector<HTMLElement>('[data-section="model-api-pricing"]');
+    expect(pricingSection).not.toBeNull();
+
+    // Recently used model (gemini-helium) must be sorted first at the top of the pricing list
+    const rows = Array.from(dlg.querySelectorAll<HTMLElement>('[data-pricing-model]'));
+    expect(rows[0]?.getAttribute('data-pricing-model')).toBe('gemini-helium');
+
+    // Edit gemini-helium In ($/1M) from 3.00 -> 10.00
+    const heliumIn = rows[0].querySelector<HTMLInputElement>(
+      'input[aria-label="gemini-helium input price per 1M tokens"]'
+    );
+    expect(heliumIn).not.toBeNull();
+    if (heliumIn) {
+      heliumIn.value = '10';
+      heliumIn.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    await flushMutationsAndTimers(100);
+
+    // Persisted state should have customPricing['gemini-helium'] and show Custom badge + Reset All Pricing
+    let persisted = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
+    expect(persisted.settings.customPricing?.['gemini-helium']).toEqual({
+      inputPer1M: 10,
+      outputPer1M: 15,
+    });
+    expect(dlg.textContent).toContain('Reset All Pricing');
+
+    // Add a newly released model via "+ Add Model"
+    const addModelInput = dlg.querySelector<HTMLInputElement>(
+      'input[aria-label="Add custom pricing model ID"]'
+    );
+    const addInInput = dlg.querySelector<HTMLInputElement>(
+      'input[aria-label="New model input price per 1M tokens"]'
+    );
+    const addOutInput = dlg.querySelector<HTMLInputElement>(
+      'input[aria-label="New model output and thinking price per 1M tokens"]'
+    );
+    const addBtn = Array.from(dlg.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent === 'Add'
+    );
+    if (addModelInput && addInInput && addOutInput && addBtn) {
+      addModelInput.value = 'gemini-5-preview';
+      addInInput.value = '2.5';
+      addOutInput.value = '12.5';
+      addBtn.click();
+    }
+    await flushMutationsAndTimers(100);
+
+    persisted = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
+    expect(persisted.settings.customPricing?.['gemini-5-preview']).toEqual({
+      inputPer1M: 2.5,
+      outputPer1M: 12.5,
+    });
+
+    // Switch back to Live Today Meter -> Est. API Value Today must immediately reflect $10.00!
+    const liveTab = Array.from(dlg.querySelectorAll<HTMLButtonElement>('.asum-tab')).find(
+      (b) => b.textContent === 'Live Today Meter'
+    );
+    liveTab?.click();
+    expect(dlg.textContent).toContain('$10.00');
+
+    // Switch to History & Billing Audit -> must also reflect $10.00 and $10/$15 rate!
+    const historyTab = Array.from(dlg.querySelectorAll<HTMLButtonElement>('.asum-tab')).find(
+      (b) => b.textContent === 'History & Billing Audit'
+    );
+    historyTab?.click();
+    expect(dlg.textContent).toContain('$10.00');
+    expect(dlg.textContent).toContain('$10/$15');
+
+    // Switch back to Settings and click "Reset All Pricing"
+    Array.from(dlg.querySelectorAll<HTMLButtonElement>('.asum-tab'))
+      .find((b) => b.textContent === 'Settings')
+      ?.click();
+    const resetAllBtn = Array.from(dlg.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent === 'Reset All Pricing'
+    );
+    resetAllBtn?.click();
+    await flushMutationsAndTimers(100);
+
+    persisted = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
+    expect(persisted.settings.customPricing).toEqual({});
+  });
+});
+
+describe('Usage Meter grace-buffer turn status classification', () => {
+  let manager: PluginManager | null = null;
+  let storage: StorageManager;
+  let bus: EventBus;
+  let ui: ReturnType<typeof createMockUi>;
+  const GEN_URL =
+    'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent';
+  const UPDATE_URL =
+    'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/UpdatePrompt';
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.textContent = '';
+    storage = new StorageManager(createMemoryBackend());
+    bus = new EventBus();
+    ui = createMockUi();
+  });
+
+  afterEach(async () => {
+    if (manager) {
+      await manager.setEnabled('usage-meter', false);
+      manager = null;
+    }
+    document.body.textContent = '';
+    vi.useRealTimers();
+  });
+
+  async function boot(): Promise<void> {
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager.register(usageMeterPlugin);
+    await manager.boot();
+  }
+
+  async function readState(): Promise<UsageMeterState> {
+    return await storage.get<UsageMeterState>(
+      STORAGE_KEYS.dataKey('usage-meter', 'state'),
+      createEmptyMeterState()
+    );
+  }
+
+  function buildUpdatePromptPayload(opts: {
+    chatId: string;
+    model: string;
+    inTok: number;
+    outTok: number;
+    thinkTok: number;
+    replyText: string;
+    tsSec: number;
+    errorMeta?: string;
+  }): string {
+    const makeChunk = (
+      role: string,
+      text: string,
+      toks: number,
+      isThought: boolean,
+      extraMeta?: string
+    ) => {
+      const ch: unknown[] = new Array(33).fill(null);
+      ch[0] = text;
+      ch[8] = role;
+      ch[18] = toks;
+      ch[19] = isThought;
+      if (extraMeta) ch[25] = extraMeta;
+      ch[32] = [opts.tsSec];
+      return ch;
+    };
+    const chunks: unknown[] = [makeChunk('user', 'grace prompt', opts.inTok, false)];
+    if (opts.thinkTok > 0) {
+      chunks.push(makeChunk('model', 'thinking about rate limit behavior', opts.thinkTok, true));
+    }
+    chunks.push(makeChunk('model', opts.replyText, opts.outTok, false, opts.errorMeta));
+
+    const root: unknown[] = new Array(14).fill(null);
+    root[0] = `prompts/${opts.chatId}`;
+    root[3] = [null, null, `models/${opts.model}`];
+    root[4] = ['Grace Buffer Chat'];
+    root[13] = [chunks];
+    return JSON.stringify(root);
+  }
+
+  it('logs a successful grace-buffer turn (outTok > 0) as ok — NOT quota — even while model is locked today and after a prior 0-out quota failure', async () => {
+    const now = Date.now();
+    const todayParts = getPacificParts(now, 'pacific');
+    const seed = createEmptyMeterState();
+    seed.settings.plan = 'PRO';
+    seed.lockouts.push({
+      id: 'lo-existing-today',
+      ts: now - 300_000,
+      pstDay: todayParts.dayStr,
+      dayOfWeek: 'Fri',
+      isWeekend: todayParts.isWeekend,
+      plan: 'PRO',
+      model: 'gemini-4-neon',
+      chats: 1,
+      turns: 25,
+      safetyBlocks: 0,
+      crashes: 0,
+      inTok: 3_500_000,
+      outTok: 200_000,
+      thinkTok: 100_000,
+      rawTok: 3_800_000,
+      w5Tok: 5_000_000,
+      attemptedInTok: 0,
+      triggerSource: 'rpc_daily_limit',
+      reasonText: 'Daily limit reached',
+      ignored: false,
+    });
+    await storage.set(STORAGE_KEYS.dataKey('usage-meter', 'state'), seed);
+
+    mountModelSelector('gemini-4-neon');
+    await boot();
+    await flushMutationsAndTimers(100);
+
+    // 1. A 0-output quota failure hits first -> must still log as rate_limited / quota
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: GEN_URL,
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'retry 1']]]),
+      status: 429,
+      resText: JSON.stringify({
+        error: {
+          code: 8,
+          status: 'RESOURCE_EXHAUSTED',
+          message: 'Quota exceeded: you have reached the daily limit of requests for this model.',
+        },
+      }),
+      preDomTokens: 74_420,
+      preModel: 'gemini-4-neon',
+      chatId: 'grace-chat-1',
+      chatTitle: 'Grace Buffer Chat',
+      transport: 'fetch',
+    });
+
+    const tsSec1 = Math.floor(Date.now() / 1000);
+    bus.emit('net:rpc-complete', {
+      kind: 'update_prompt',
+      url: UPDATE_URL,
+      reqBodyText: '',
+      status: 200,
+      resText: buildUpdatePromptPayload({
+        chatId: 'grace-chat-1',
+        model: 'gemini-4-neon',
+        inTok: 74_420,
+        outTok: 0,
+        thinkTok: 0,
+        replyText: '',
+        tsSec: tsSec1,
+      }),
+      preDomTokens: null,
+      preModel: 'gemini-4-neon',
+      chatId: 'grace-chat-1',
+      chatTitle: 'Grace Buffer Chat',
+      transport: 'xhr',
+    });
+    await flushMutationsAndTimers(150);
+
+    let st = await readState();
+    expect(st.turns).toHaveLength(1);
+    expect(st.turns[0].status).toBe('rate_limited');
+    expect(st.turns[0].note).toBe('quota');
+
+    // 2. Immediately after (within 10s, while recentLimitByChat is still hot and prior turn was rate_limited),
+    //    a grace-buffer turn succeeds with real output tokens (74,420 in | 1,423 out | 1,342 think)
+    //    AND reply text mentions "daily quota" / "rate limit"!
+    await vi.advanceTimersByTimeAsync(10_000);
+    const tsSec2 = Math.floor(Date.now() / 1000);
+    bus.emit('net:rpc-complete', {
+      kind: 'update_prompt',
+      url: UPDATE_URL,
+      reqBodyText: '',
+      status: 200,
+      resText: buildUpdatePromptPayload({
+        chatId: 'grace-chat-1',
+        model: 'gemini-4-neon',
+        inTok: 74_420,
+        outTok: 1_423,
+        thinkTok: 1_342,
+        replyText: 'Here is how to handle rate limit and daily quota errors cleanly.',
+        tsSec: tsSec2,
+      }),
+      preDomTokens: null,
+      preModel: 'gemini-4-neon',
+      chatId: 'grace-chat-1',
+      chatTitle: 'Grace Buffer Chat',
+      transport: 'xhr',
+    });
+    await flushMutationsAndTimers(150);
+
+    st = await readState();
+    const graceTurn1 = st.turns[st.turns.length - 1];
+    expect(graceTurn1).toMatchObject({
+      inTok: 74_420,
+      outTok: 1_423,
+      thinkTok: 1_342,
+      status: 'ok',
+      note: '',
+    });
+
+    // 3. Another successful grace-buffer turn via GenerateContent (HTTP 200) whose reply prose
+    //    mentions "Quota exceeded" / "daily limit of tokens" must log as ok, NOT quota!
+    await vi.advanceTimersByTimeAsync(60_000);
+    bus.emit('net:rpc-complete', {
+      kind: 'generate',
+      url: GEN_URL,
+      reqBodyText: JSON.stringify(['models/gemini-4-neon', [['user', 'explain quotas']]]),
+      status: 200,
+      resText: JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: 'When you see Quota exceeded or daily limit of tokens, wait until midnight Pacific.',
+                },
+              ],
+            },
+          },
+        ],
+        usageMetadata: {
+          promptTokenCount: 83_656,
+          candidatesTokenCount: 777,
+          thoughtsTokenCount: 1_838,
+          totalTokenCount: 86_271,
+        },
+      }),
+      preDomTokens: 83_656,
+      preModel: 'gemini-4-neon',
+      chatId: 'grace-chat-1',
+      chatTitle: 'Grace Buffer Chat',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(150);
+
+    st = await readState();
+    const graceTurn2 = st.turns[st.turns.length - 1];
+    expect(graceTurn2).toMatchObject({
+      inTok: 83_656,
+      outTok: 777,
+      thinkTok: 1_838,
+      status: 'ok',
+      note: '',
+      source: 'usage_metadata',
+    });
+
+    // 4. A subsequent 0-output quota failure (without output tokens) still logs as rate_limited / quota
+    await vi.advanceTimersByTimeAsync(60_000);
+    const tsSec3 = Math.floor(Date.now() / 1000);
+    bus.emit('net:rpc-complete', {
+      kind: 'update_prompt',
+      url: UPDATE_URL,
+      reqBodyText: '',
+      status: 200,
+      resText: buildUpdatePromptPayload({
+        chatId: 'grace-chat-2',
+        model: 'gemini-4-neon',
+        inTok: 50_000,
+        outTok: 0,
+        thinkTok: 0,
+        replyText: '',
+        tsSec: tsSec3,
+        errorMeta: 'Quota exceeded: daily limit of requests reached',
+      }),
+      preDomTokens: null,
+      preModel: 'gemini-4-neon',
+      chatId: 'grace-chat-2',
+      chatTitle: 'Grace Buffer Chat 2',
+      transport: 'xhr',
+    });
+    await flushMutationsAndTimers(150);
+
+    st = await readState();
+    const zeroOutQuotaTurn = st.turns.find((t) => t.chatId === 'grace-chat-2');
+    expect(zeroOutQuotaTurn).toMatchObject({
+      inTok: 50_000,
+      outTok: 0,
+      thinkTok: 0,
+      status: 'rate_limited',
+      note: 'quota',
+    });
   });
 });

@@ -15,8 +15,10 @@ import {
 } from './exporter';
 import { parseDrivePromptJson } from './parsers';
 import {
+  CORE_PRICING_MODELS,
   createEmptyMeterState,
   DEFAULT_PLAN_CAPS,
+  getModelPricing,
   getModelRates,
   normalizeModel,
   parseAndValidateMeterState,
@@ -57,6 +59,18 @@ export interface DashboardCallbacks {
   };
   requestMainStats: () => void;
   toast: (msg: string, opts?: ToastOptions) => void;
+}
+
+function formatRateInput(val: number): string {
+  if (!Number.isFinite(val) || val < 0) return '0.00';
+  const rounded4 = Number(val.toFixed(4));
+  const decimals = String(rounded4).split('.')[1]?.length ?? 0;
+  return decimals > 2 ? String(rounded4) : rounded4.toFixed(2);
+}
+
+function formatRateCompact(val: number): string {
+  if (!Number.isFinite(val) || val < 0) return '0';
+  return String(Number(val.toFixed(4)));
 }
 
 export class UsageMeterDashboard {
@@ -1023,12 +1037,16 @@ export class UsageMeterDashboard {
               'tbody',
               {},
               modelEntries.map(([m, s]) => {
-                const [ir, , or] = getModelRates(m);
+                const [ir, , or] = getModelRates(m, state.settings.customPricing);
                 return h(
                   'tr',
                   {},
                   h('td', {}, m),
-                  h('td', { className: 'asum-mono asum-muted' }, `$${ir}/$${or}`),
+                  h(
+                    'td',
+                    { className: 'asum-mono asum-muted' },
+                    `$${formatRateCompact(ir)}/$${formatRateCompact(or)}`
+                  ),
                   h('td', { className: 'asum-num asum-mono' }, s.chats.size),
                   h('td', { className: 'asum-num asum-mono' }, s.turns),
                   h('td', { className: 'asum-num asum-mono' }, fmtInt(s.inTok)),
@@ -1584,6 +1602,8 @@ export class UsageMeterDashboard {
     }
     container.appendChild(capsCard);
 
+    container.appendChild(this.renderModelPricingCard(state));
+
     container.appendChild(
       h(
         'div',
@@ -1648,5 +1668,327 @@ export class UsageMeterDashboard {
         )
       )
     );
+  }
+
+  private renderModelPricingCard(state: UsageMeterState): HTMLElement {
+    const customPricing = state.settings.customPricing ?? {};
+    const customKeys = Object.keys(customPricing);
+
+    const lastUsedTs = new Map<string, number>();
+    const trackedModels = new Set<string>();
+    const customModels = new Set<string>();
+
+    const recordSeen = (rawModel: string | undefined, ts = 0): void => {
+      const m = normalizeModel(rawModel);
+      if (!m || m === 'unknown') return;
+      trackedModels.add(m);
+      if (ts > 0 && ts > (lastUsedTs.get(m) ?? 0)) {
+        lastUsedTs.set(m, ts);
+      }
+    };
+
+    for (const t of state.turns) recordSeen(t.model, t.ts || 0);
+    for (const lo of state.lockouts) recordSeen(lo.model, lo.ts || 0);
+    for (const key of Object.keys(state.customCaps)) recordSeen(key.split('::')[1]);
+    for (const key of Object.keys(state.learnedCaps)) recordSeen(key.split('::')[1]);
+    for (const key of customKeys) {
+      const m = normalizeModel(key);
+      if (m && m !== 'unknown') customModels.add(m);
+    }
+
+    const coreIndex = new Map<string, number>();
+    CORE_PRICING_MODELS.forEach((m, idx) => coreIndex.set(m, idx));
+
+    const unionModels = Array.from(
+      new Set<string>([...trackedModels, ...customModels, ...CORE_PRICING_MODELS])
+    );
+
+    const modelPriority = (m: string): number => {
+      if ((lastUsedTs.get(m) ?? 0) > 0) return 3;
+      if (customModels.has(m)) return 2;
+      if (trackedModels.has(m)) return 1;
+      return 0;
+    };
+
+    unionModels.sort((a, b) => {
+      const pa = modelPriority(a);
+      const pb = modelPriority(b);
+      if (pa !== pb) return pb - pa;
+      if (pa === 3) {
+        const tsDiff = (lastUsedTs.get(b) ?? 0) - (lastUsedTs.get(a) ?? 0);
+        if (tsDiff !== 0) return tsDiff;
+        if (customModels.has(a) !== customModels.has(b)) return customModels.has(a) ? -1 : 1;
+      }
+      if (pa === 0) {
+        return (coreIndex.get(a) ?? 999) - (coreIndex.get(b) ?? 999);
+      }
+      return a.localeCompare(b);
+    });
+
+    const card = h(
+      'div',
+      { className: 'asum-card', 'data-section': 'model-api-pricing' },
+      h(
+        'div',
+        { className: 'asum-card-title' },
+        h('span', {}, 'Model API Pricing ($ per 1M tokens)'),
+        customKeys.length > 0
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'asum-btn asum-btn-sm asum-btn-danger',
+                onClick: () => {
+                  void this.cb.mutateState(
+                    (st) => {
+                      st.settings.customPricing = {};
+                    },
+                    { immediateRender: true }
+                  );
+                  this.cb.toast('Reset all custom model pricing to defaults.', {
+                    level: 'info',
+                    durationMs: 3000,
+                  });
+                },
+              },
+              'Reset All Pricing'
+            )
+          : null
+      ),
+      h(
+        'div',
+        { className: 'asum-muted', style: { marginBottom: '8px', lineHeight: '1.4' } },
+        'Edits update Est. API Value Today, ~75% cache estimates, and 30-day Billing Audit immediately. Out/Think applies to output and thinking tokens.'
+      )
+    );
+
+    const listEl = h('div', { className: 'asum-pricing-list' });
+    for (const modelId of unionModels) {
+      const pricing = getModelPricing(modelId, customPricing);
+
+      const saveRateChange = (field: 'inputPer1M' | 'outputPer1M', rawValue: string) => {
+        const parsed = parseFloat(rawValue);
+        if (!Number.isFinite(parsed) || parsed < 0) {
+          this.render();
+          return;
+        }
+        void this.cb.mutateState(
+          (st) => {
+            if (!st.settings.customPricing) st.settings.customPricing = {};
+            const current = getModelPricing(modelId, st.settings.customPricing);
+            st.settings.customPricing[modelId] = {
+              inputPer1M: field === 'inputPer1M' ? parsed : current.inputPer1M,
+              outputPer1M: field === 'outputPer1M' ? parsed : current.outputPer1M,
+            };
+          },
+          { immediateRender: true }
+        );
+      };
+
+      const inInput = h('input', {
+        className: 'asum-input asum-mono asum-pricing-input',
+        type: 'number',
+        step: '0.01',
+        min: '0',
+        'aria-label': `${modelId} input price per 1M tokens`,
+        value: formatRateInput(pricing.inputPer1M),
+        onChange: (e: Event) => {
+          saveRateChange('inputPer1M', (e.target as HTMLInputElement).value);
+        },
+      });
+
+      const outInput = h('input', {
+        className: 'asum-input asum-mono asum-pricing-input',
+        type: 'number',
+        step: '0.01',
+        min: '0',
+        'aria-label': `${modelId} output and thinking price per 1M tokens`,
+        value: formatRateInput(pricing.outputPer1M),
+        onChange: (e: Event) => {
+          saveRateChange('outputPer1M', (e.target as HTMLInputElement).value);
+        },
+      });
+
+      const actionSlot = h(
+        'div',
+        { className: 'asum-pricing-action-slot' },
+        pricing.isCustom
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'asum-btn asum-btn-sm',
+                title: `Revert ${modelId} to built-in default pricing`,
+                onClick: () => {
+                  void this.cb.mutateState(
+                    (st) => {
+                      if (st.settings.customPricing) {
+                        delete st.settings.customPricing[modelId];
+                      }
+                    },
+                    { immediateRender: true }
+                  );
+                  this.cb.toast(`Reverted ${modelId} pricing to default.`, {
+                    level: 'info',
+                    durationMs: 2500,
+                  });
+                },
+              },
+              'Reset'
+            )
+          : null
+      );
+
+      listEl.appendChild(
+        h(
+          'div',
+          { className: 'asum-pricing-row', 'data-pricing-model': modelId },
+          h(
+            'div',
+            { className: 'asum-pricing-meta' },
+            h('span', { className: 'asum-mono asum-pricing-model' }, modelId),
+            h(
+              'span',
+              {
+                className: pricing.isCustom
+                  ? 'asum-badge asum-badge-amber'
+                  : 'asum-badge asum-badge-slate',
+              },
+              pricing.isCustom ? 'Custom' : 'Default'
+            )
+          ),
+          h(
+            'div',
+            { className: 'asum-pricing-controls' },
+            h(
+              'label',
+              { className: 'asum-pricing-field' },
+              h('span', { className: 'asum-muted' }, 'In ($/1M)'),
+              inInput
+            ),
+            h(
+              'label',
+              { className: 'asum-pricing-field' },
+              h('span', { className: 'asum-muted' }, 'Out/Think ($/1M)'),
+              outInput
+            ),
+            actionSlot
+          )
+        )
+      );
+    }
+    card.appendChild(listEl);
+
+    // Inline "+ Add Model" row
+    const newModelInput = h('input', {
+      className: 'asum-input asum-mono asum-pricing-model-input',
+      type: 'text',
+      placeholder: 'Model ID (e.g. gemini-5-pro)',
+      'aria-label': 'Add custom pricing model ID',
+    });
+    const newInInput = h('input', {
+      className: 'asum-input asum-mono asum-pricing-input',
+      type: 'number',
+      step: '0.01',
+      min: '0',
+      placeholder: '3.00',
+      'aria-label': 'New model input price per 1M tokens',
+    });
+    const newOutInput = h('input', {
+      className: 'asum-input asum-mono asum-pricing-input',
+      type: 'number',
+      step: '0.01',
+      min: '0',
+      placeholder: '15.00',
+      'aria-label': 'New model output and thinking price per 1M tokens',
+    });
+
+    const handleAddModel = () => {
+      const canonical = normalizeModel(newModelInput.value);
+      if (!canonical || canonical === 'unknown') {
+        this.cb.toast('Enter a valid model ID (e.g. gemini-5-pro).', {
+          level: 'warn',
+          durationMs: 3000,
+        });
+        return;
+      }
+      const inVal = parseFloat(newInInput.value);
+      const outVal = parseFloat(newOutInput.value);
+      if (!Number.isFinite(inVal) || inVal < 0 || !Number.isFinite(outVal) || outVal < 0) {
+        this.cb.toast('Enter valid non-negative In and Out/Think rates.', {
+          level: 'warn',
+          durationMs: 3000,
+        });
+        return;
+      }
+      void this.cb.mutateState(
+        (st) => {
+          if (!st.settings.customPricing) st.settings.customPricing = {};
+          st.settings.customPricing[canonical] = {
+            inputPer1M: inVal,
+            outputPer1M: outVal,
+          };
+        },
+        { immediateRender: true }
+      );
+      this.cb.toast(
+        `Saved custom pricing for ${canonical} ($${formatRateCompact(inVal)}/$${formatRateCompact(outVal)} per 1M).`,
+        { level: 'info', durationMs: 3000 }
+      );
+    };
+
+    const onAddKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        handleAddModel();
+      }
+    };
+    newModelInput.addEventListener('keydown', onAddKeyDown);
+    newInInput.addEventListener('keydown', onAddKeyDown);
+    newOutInput.addEventListener('keydown', onAddKeyDown);
+
+    card.appendChild(
+      h(
+        'div',
+        { className: 'asum-pricing-add-row' },
+        h(
+          'div',
+          { className: 'asum-pricing-meta' },
+          h('span', { className: 'asum-muted', style: { fontWeight: '600' } }, '+ Add Model'),
+          newModelInput
+        ),
+        h(
+          'div',
+          { className: 'asum-pricing-controls' },
+          h(
+            'label',
+            { className: 'asum-pricing-field' },
+            h('span', { className: 'asum-muted' }, 'In ($/1M)'),
+            newInInput
+          ),
+          h(
+            'label',
+            { className: 'asum-pricing-field' },
+            h('span', { className: 'asum-muted' }, 'Out/Think ($/1M)'),
+            newOutInput
+          ),
+          h(
+            'div',
+            { className: 'asum-pricing-action-slot' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'asum-btn asum-btn-primary asum-btn-sm',
+                onClick: handleAddModel,
+              },
+              'Add'
+            )
+          )
+        )
+      )
+    );
+
+    return card;
   }
 }

@@ -11,6 +11,12 @@ export interface PlanCapConfig {
   monthlyUsd: number;
 }
 
+export interface ModelPricingRate {
+  inputPer1M: number;
+  outputPer1M: number;
+  cachedInputPer1M?: number;
+}
+
 export interface UsageMeterSettings {
   plan: PlanTier;
   planSource: 'auto' | 'manual';
@@ -22,6 +28,7 @@ export interface UsageMeterSettings {
   countCrashes5xx: boolean;
   autoSaveLockout: boolean;
   planCaps: Record<PlanTier, PlanCapConfig>;
+  customPricing?: Record<string, ModelPricingRate>;
   hudPos: StoredPosition | null;
   hudCollapsed: boolean;
 }

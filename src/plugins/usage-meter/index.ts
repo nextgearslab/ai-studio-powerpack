@@ -1594,20 +1594,28 @@ class UsageMeterController {
 
     const parsed = extractUsageAndContentFromResponse(resText);
 
+    const parsedOutTok = parsed.outTok ?? Math.ceil(parsed.estOutChars / 4);
+    const hasExplicitQuotaRpcError =
+      status === 429 ||
+      Boolean(parsed.errorMessage && (parsed.dailyLimitHit || parsed.rateLimitHit));
+    const isQuotaRpcFailure =
+      hasExplicitQuotaRpcError ||
+      (parsedOutTok === 0 && (parsed.dailyLimitHit || parsed.rateLimitHit));
+
     this.pushDebug({
       kind: `GenerateContent (${transport})`,
       model,
       http: status,
       inTok: parsed.inTok ?? bestFallbackIn,
-      outTok: parsed.outTok ?? Math.ceil(parsed.estOutChars / 4),
+      outTok: parsedOutTok,
       thinkTok: parsed.thinkTok ?? Math.ceil(parsed.estThinkChars / 4),
       source: parsed.source || fallbackSource,
-      dailyLimit: parsed.dailyLimitHit,
-      rateLimit: parsed.rateLimitHit || status === 429,
+      dailyLimit: isQuotaRpcFailure && parsed.dailyLimitHit,
+      rateLimit: isQuotaRpcFailure,
       safety: parsed.safetyBlocked,
     });
 
-    if (status === 429 || parsed.dailyLimitHit || parsed.rateLimitHit) {
+    if (isQuotaRpcFailure) {
       const limitKind: QuotaLimitKind = parsed.dailyLimitHit ? 'daily' : 'rate';
       const limitMsg =
         parsed.errorMessage ||
@@ -1668,6 +1676,10 @@ class UsageMeterController {
     const outTok = parsed.outTok !== null ? parsed.outTok : Math.ceil(parsed.estOutChars / 4);
     const thinkTok =
       parsed.thinkTok !== null ? parsed.thinkTok : Math.ceil(parsed.estThinkChars / 4);
+    if (outTok > 0) {
+      delete this.recentLimitByChat[targetChatId];
+      if (chatId) delete this.recentLimitByChat[chatId];
+    }
     const source = parsed.source || fallbackSource;
     const isSafety =
       parsed.safetyBlocked ||
@@ -1789,7 +1801,7 @@ class UsageMeterController {
           lastModelChunkError = null;
           pendingUser = false;
         }
-        const chunkErr = findChunkErrorString(ch);
+        const chunkErr = findChunkErrorString(ch.slice(1));
         if (chunkErr) {
           lastModelChunkError = chunkErr;
         }
@@ -1803,10 +1815,16 @@ class UsageMeterController {
       }
     });
 
+    const hasRealOutput = lastOut > 0;
     const isEmptyFailedOutput = lastOut === 0 && lastThink === 0;
     if (isEmptyFailedOutput) {
       // Check DOM lockout signals synchronously in case the modal/toast/banner is already rendered
       this.checkDomLockoutFallback();
+    } else if (hasRealOutput) {
+      delete this.recentLimitByChat[chatId];
+      if (this.activeGenerationAttempt && this.doesAttemptMatch(chatId, resolvedModel)) {
+        this.activeGenerationAttempt.succeeded = true;
+      }
     } else if (
       !lastModelChunkError &&
       this.activeGenerationAttempt &&
@@ -1826,7 +1844,7 @@ class UsageMeterController {
             this.activeGenerationAttempt.domRateLockoutHandled))
     );
 
-    if (lastModelChunkError && resolvedModel !== 'unknown') {
+    if (!hasRealOutput && lastModelChunkError && resolvedModel !== 'unknown') {
       const chunkKind: QuotaLimitKind = isDailyQuotaErrorText(lastModelChunkError) ? 'daily' : 'rate';
       const chunkReset = extractResetCountdownFromText(lastModelChunkError);
       this.emitQuotaLimitHit({
@@ -1850,7 +1868,7 @@ class UsageMeterController {
     }
 
     const turnStatus: TurnRecord['status'] =
-      (isEmptyFailedOutput && hasActiveLimit) || Boolean(lastModelChunkError)
+      !hasRealOutput && ((isEmptyFailedOutput && hasActiveLimit) || Boolean(lastModelChunkError))
         ? 'rate_limited'
         : 'ok';
     const turnNote = turnStatus === 'rate_limited' ? 'quota' : '';
@@ -1899,6 +1917,11 @@ class UsageMeterController {
             if (turnStatus === 'rate_limited') {
               t.status = 'rate_limited';
               t.note = turnNote;
+            } else if (hasRealOutput && t.status === 'rate_limited') {
+              t.status = this.consumeUserCancel(chatId, now) ? 'canceled' : 'ok';
+              if (t.note === 'quota' || t.note === 'limit') {
+                t.note = '';
+              }
             } else if (
               (t.status === 'ok' || t.status === 'safety_block') &&
               this.consumeUserCancel(chatId, now)
@@ -1947,6 +1970,11 @@ class UsageMeterController {
             if (turnStatus === 'rate_limited') {
               t.status = 'rate_limited';
               t.note = turnNote;
+            } else if (hasRealOutput && t.status === 'rate_limited') {
+              t.status = this.consumeUserCancel(chatId, now) ? 'canceled' : 'ok';
+              if (t.note === 'quota' || t.note === 'limit') {
+                t.note = '';
+              }
             }
           }
           if (resolvedModel !== 'unknown') {

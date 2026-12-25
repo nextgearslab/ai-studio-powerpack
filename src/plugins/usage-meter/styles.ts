@@ -277,4 +277,64 @@ dialog.asum-modal-dialog[open] {
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   gap: 12px;
 }
+
+.asum-pricing-list {
+  display: flex;
+  flex-direction: column;
+}
+.asum-pricing-row,
+.asum-pricing-add-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 8px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.asum-pricing-add-row {
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.14);
+  border-bottom: none;
+}
+.asum-pricing-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 200px;
+  min-width: 180px;
+  flex-wrap: wrap;
+}
+.asum-pricing-model {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #e8eaed;
+}
+.asum-pricing-model-input {
+  flex: 1 1 160px;
+  min-width: 150px;
+  max-width: 240px;
+}
+.asum-pricing-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.asum-pricing-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.asum-pricing-input {
+  width: 78px;
+  text-align: right;
+}
+.asum-pricing-action-slot {
+  min-width: 56px;
+  display: inline-flex;
+  justify-content: flex-end;
+}
 `;

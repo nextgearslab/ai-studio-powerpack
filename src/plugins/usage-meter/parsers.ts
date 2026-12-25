@@ -314,14 +314,6 @@ export function extractUsageAndContentFromResponse(rawText: string): ParsedGener
   if (!rawText || typeof rawText !== 'string') return out;
   const lower = rawText.toLowerCase();
 
-  if (isDailyQuotaErrorText(rawText)) {
-    out.dailyLimitHit = true;
-    out.rateLimitHit = true;
-  } else if (isRateQuotaErrorText(rawText)) {
-    out.rateLimitHit = true;
-  }
-  out.resetText = extractResetCountdownFromText(rawText);
-
   if (
     lower.includes('"finishreason":"safety"') ||
     lower.includes('"blockreason":"safety"') ||
@@ -461,6 +453,12 @@ export function extractUsageAndContentFromResponse(rawText: string): ParsedGener
         const errRec = rec.error as { code?: unknown; status?: unknown; message?: unknown };
         if (typeof errRec.message === 'string' && errRec.message) {
           out.errorMessage = errRec.message;
+          if (isDailyQuotaErrorText(errRec.message)) {
+            out.dailyLimitHit = true;
+            out.rateLimitHit = true;
+          } else if (isRateQuotaErrorText(errRec.message)) {
+            out.rateLimitHit = true;
+          }
         }
         const errCode = Number(errRec.code);
         const errStatus = typeof errRec.status === 'string' ? errRec.status.toUpperCase() : '';
@@ -534,6 +532,19 @@ export function extractUsageAndContentFromResponse(rawText: string): ParsedGener
     out.outTok = found.outTok;
     out.thinkTok = found.thinkTok;
     out.source = 'usage_metadata';
+  }
+
+  const hasRealOutput = (out.outTok !== null && out.outTok > 0) || out.estOutChars > 0;
+  if (!hasRealOutput) {
+    if (isDailyQuotaErrorText(rawText)) {
+      out.dailyLimitHit = true;
+      out.rateLimitHit = true;
+    } else if (isRateQuotaErrorText(rawText)) {
+      out.rateLimitHit = true;
+    }
+    if (!out.resetText) {
+      out.resetText = extractResetCountdownFromText(rawText);
+    }
   }
 
   if (out.errorMessage && !out.resetText) {
