@@ -153,6 +153,55 @@ class ReadAloudController {
       this.turnButtonsHandle = null;
     });
 
+    ctx.health.registerCheck({
+      id: 'plugin:read-aloud-buttons',
+      name: 'Read Aloud Turn Buttons',
+      category: 'plugin',
+      applies: () => {
+        if (!ctx.adapter.selectors.getPromptIdFromLocation()) return false;
+        if (ctx.adapter.selectors.isGenerating()) return false;
+        return ctx.adapter.selectors
+          .findModelTurns()
+          .some((t) => ctx.adapter.selectors.hasCompletedModelTurnFooter(t));
+      },
+      run: () => {
+        const inspect = () => {
+          const completed = ctx.adapter.selectors
+            .findModelTurns()
+            .filter((t) => ctx.adapter.selectors.hasCompletedModelTurnFooter(t));
+          let missing = 0;
+          let duplicates = 0;
+          for (const turn of completed) {
+            const root = turn.closest('ms-chat-turn') || turn;
+            const btns = root.querySelectorAll(
+              `button[data-aispp-turn-action="${TURN_ACTION_ID}"]`
+            );
+            if (btns.length === 0) missing++;
+            else if (btns.length > 1) duplicates++;
+          }
+          return { total: completed.length, missing, duplicates };
+        };
+
+        let result = inspect();
+        if (result.missing > 0 || result.duplicates > 0) {
+          this.turnButtonsHandle?.refresh();
+          result = inspect();
+        }
+
+        if (result.missing === 0 && result.duplicates === 0) {
+          return {
+            status: 'ok',
+            details: `1 speaker button mounted cleanly across ${result.total} completed model turn(s)`,
+          };
+        }
+
+        return {
+          status: 'warn',
+          details: `${result.missing} completed turn(s) missing speaker button, ${result.duplicates} with duplicates (total ${result.total})`,
+        };
+      },
+    });
+
     ctx.ui.registerQuickAction({
       id: QUICK_READ_LATEST_ID,
       label: 'Read Latest Reply',

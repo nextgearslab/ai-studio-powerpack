@@ -1,5 +1,6 @@
 import {
   LOCAL_MIRROR_KEYS,
+  type BridgePongPayload,
   type HookStatsSnapshot,
   type MainBridgeClient,
   type MainWorldFlagKey,
@@ -68,14 +69,16 @@ export type MainToIsoMessage =
   | { type: 'net:hook-error'; payload: NetHookErrorEvent }
   | { type: 'net:aborted'; payload: NetAbortedEvent }
   | { type: 'net:stats'; payload: HookStatsSnapshot }
-  | { type: 'aispp:stale-net-blocked'; payload: NetStaleBlockedEvent };
+  | { type: 'aispp:stale-net-blocked'; payload: NetStaleBlockedEvent }
+  | { type: 'aispp:pong'; payload: BridgePongPayload };
 
 export type IsoToMainMessage =
   | { type: 'bridge:ready'; payload: { flags: MainWorldFlags } }
   | { type: 'bridge:set-flag'; payload: { flag: MainWorldFlagKey; enabled: boolean } }
   | { type: 'bridge:set-flags'; payload: { flags: Partial<MainWorldFlags> } }
   | { type: 'bridge:request-stats'; payload: Record<string, never> }
-  | { type: 'aispp:stale-lock'; payload: { chatId: string | null; locked: boolean } };
+  | { type: 'aispp:stale-lock'; payload: { chatId: string | null; locked: boolean } }
+  | { type: 'aispp:ping'; payload: { nonce: string; ts: number } };
 
 interface DirectStaleLockMessage {
   source: 'aispp-content';
@@ -115,17 +118,20 @@ export class MainBridgeHost {
   private readonly onFlagsChange: (flags: MainWorldFlags) => void;
   private readonly onStatsRequest: () => HookStatsSnapshot;
   private readonly onStaleLock?: (chatId: string | null, locked: boolean) => void;
+  private readonly onPing?: () => BridgePongPayload;
 
   constructor(opts: {
     initialFlags: MainWorldFlags;
     onFlagsChange: (flags: MainWorldFlags) => void;
     onStatsRequest: () => HookStatsSnapshot;
     onStaleLock?: (chatId: string | null, locked: boolean) => void;
+    onPing?: () => BridgePongPayload;
   }) {
     this.flags = { ...opts.initialFlags };
     this.onFlagsChange = opts.onFlagsChange;
     this.onStatsRequest = opts.onStatsRequest;
     this.onStaleLock = opts.onStaleLock;
+    this.onPing = opts.onPing;
 
     window.addEventListener('message', (event) => {
       if (event.source !== window || event.origin !== window.location.origin) return;
@@ -195,6 +201,18 @@ export class MainBridgeHost {
       this.postRaw({ type: 'net:stats', payload: this.onStatsRequest() });
     } else if (msg.type === 'aispp:stale-lock') {
       this.onStaleLock?.(msg.payload.chatId, Boolean(msg.payload.locked));
+    } else if (msg.type === 'aispp:ping') {
+      const pong = this.onPing
+        ? this.onPing()
+        : {
+            ok: true,
+            hooks: { fetch: false, xhr: false, history: false, matchMedia: false },
+            ts: Date.now(),
+          };
+      this.postRaw({
+        type: 'aispp:pong',
+        payload: { ...pong, nonce: msg.payload.nonce },
+      });
     }
   }
 }
@@ -206,6 +224,11 @@ export class MainBridgeHost {
 export class IsolatedBridgeClient implements MainBridgeClient {
   private readonly bus: TypedEventBus;
   private readonly listener: (event: MessageEvent) => void;
+  private readonly pendingPings = new Map<
+    string,
+    { resolve: (pong: BridgePongPayload | null) => void; timerId: number }
+  >();
+  private pingSeq = 0;
 
   constructor(bus: TypedEventBus) {
     this.bus = bus;
@@ -258,8 +281,27 @@ export class IsolatedBridgeClient implements MainBridgeClient {
     this.post({ type: 'aispp:stale-lock', payload: { chatId, locked } });
   }
 
+  ping(timeoutMs = 500): Promise<BridgePongPayload | null> {
+    const nonce = `p_${Date.now()}_${++this.pingSeq}`;
+    return new Promise((resolve) => {
+      const timerId = window.setTimeout(() => {
+        if (this.pendingPings.delete(nonce)) {
+          resolve(null);
+        }
+      }, Math.max(50, timeoutMs));
+
+      this.pendingPings.set(nonce, { resolve, timerId });
+      this.post({ type: 'aispp:ping', payload: { nonce, ts: Date.now() } });
+    });
+  }
+
   dispose(): void {
     window.removeEventListener('message', this.listener);
+    for (const pending of this.pendingPings.values()) {
+      window.clearTimeout(pending.timerId);
+      pending.resolve(null);
+    }
+    this.pendingPings.clear();
   }
 
   private post(msg: IsoToMainMessage): void {
@@ -298,6 +340,26 @@ export class IsolatedBridgeClient implements MainBridgeClient {
       case 'aispp:stale-net-blocked':
         this.bus.emit('aispp:stale-net-blocked', msg.payload);
         break;
+      case 'aispp:pong':
+        this.resolvePong(msg.payload);
+        break;
+    }
+  }
+
+  private resolvePong(payload: BridgePongPayload): void {
+    if (payload.nonce) {
+      const pending = this.pendingPings.get(payload.nonce);
+      if (pending) {
+        window.clearTimeout(pending.timerId);
+        this.pendingPings.delete(payload.nonce);
+        pending.resolve(payload);
+        return;
+      }
+    }
+    for (const [key, pending] of Array.from(this.pendingPings.entries())) {
+      window.clearTimeout(pending.timerId);
+      this.pendingPings.delete(key);
+      pending.resolve(payload);
     }
   }
 }

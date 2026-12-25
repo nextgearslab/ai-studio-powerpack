@@ -2566,6 +2566,14 @@ class HandoffWorkflowController {
           hasNativeCopy,
           usedRpc: Boolean(this.rpcCapturedRawText),
         });
+        ctx.health.reportAnomaly({
+          id: 'handoff-workflow:extraction-failed',
+          source: 'handoff-workflow',
+          category: 'plugin',
+          severity: 'warn',
+          message: `Handoff brief extraction failed (${check.reason})`,
+          details: `extractedChars=${brief.trim().length}, usedRpc=${Boolean(this.rpcCapturedRawText)}, hasNativeCopy=${hasNativeCopy}`,
+        });
         keepPanelVisible = true;
         this.showProgressError(
           hasNativeCopy
@@ -2724,6 +2732,14 @@ class HandoffWorkflowController {
             ctx.logger.warn('Handoff brief injection length mismatch after retry:', {
               expected: expectedText.length,
               actual: actualText.length,
+            });
+            ctx.health.reportAnomaly({
+              id: 'handoff-workflow:injection-length-mismatch',
+              source: 'handoff-workflow',
+              category: 'plugin',
+              severity: 'warn',
+              message: 'Handoff brief injection aborted due to length mismatch after retry',
+              details: `expectedChars=${expectedText.length}, actualChars=${actualText.length}`,
             });
             ctx.ui.toast(
               'Handoff brief injection was clipped — copy the full brief from Recent Handoffs before sending.',

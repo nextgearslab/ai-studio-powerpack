@@ -10,7 +10,12 @@ import {
   isStaleTabBlockedError,
   readMainFlagsSync,
 } from '../core/bridge';
-import type { HookStatsSnapshot, MainWorldFlags, StaleBlockedEndpoint } from '../core/types';
+import type {
+  HookStatsSnapshot,
+  MainWorldFlags,
+  MainWorldHooksStatus,
+  StaleBlockedEndpoint,
+} from '../core/types';
 import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
 
 (() => {
@@ -30,6 +35,13 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     matchedCount: 0,
     matchedUpdate: 0,
     errors: 0,
+  };
+
+  const installedHooks: MainWorldHooksStatus = {
+    fetch: false,
+    xhr: false,
+    history: false,
+    matchMedia: false,
   };
 
   let keepAliveTimerId: number | null = null;
@@ -74,6 +86,11 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     onStaleLock: (chatId, locked) => {
       staleLockedChatId = locked && chatId ? chatId : null;
     },
+    onPing: () => ({
+      ok: true,
+      hooks: { ...installedHooks },
+      ts: Date.now(),
+    }),
   });
 
   syncKeepAliveInterval();
@@ -133,30 +150,35 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     });
   }
 
-  const origPushState = history.pushState.bind(history);
-  const origReplaceState = history.replaceState.bind(history);
+  try {
+    const origPushState = history.pushState.bind(history);
+    const origReplaceState = history.replaceState.bind(history);
 
-  history.pushState = function (
-    data: unknown,
-    unused: string,
-    url?: string | URL | null
-  ): void {
-    origPushState(data, unused, url);
-    emitRouteChange('pushState', url);
-  };
+    history.pushState = function (
+      data: unknown,
+      unused: string,
+      url?: string | URL | null
+    ): void {
+      origPushState(data, unused, url);
+      emitRouteChange('pushState', url);
+    };
 
-  history.replaceState = function (
-    data: unknown,
-    unused: string,
-    url?: string | URL | null
-  ): void {
-    origReplaceState(data, unused, url);
-    emitRouteChange('replaceState', url);
-  };
+    history.replaceState = function (
+      data: unknown,
+      unused: string,
+      url?: string | URL | null
+    ): void {
+      origReplaceState(data, unused, url);
+      emitRouteChange('replaceState', url);
+    };
 
-  window.addEventListener('popstate', () => {
-    emitRouteChange('popstate');
-  });
+    window.addEventListener('popstate', () => {
+      emitRouteChange('popstate');
+    });
+    installedHooks.history = true;
+  } catch (err) {
+    console.warn('[AISPP:main] history hook failed:', err);
+  }
 
   // =========================================================================
   // 2. No-Idle-FX Layer 1: Toggleable prefers-reduced-motion matchMedia Spoof
@@ -185,6 +207,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
       }
       return mql;
     };
+    installedHooks.matchMedia = true;
   } catch (err) {
     console.warn('[AISPP:main] matchMedia hook failed:', err);
   }
@@ -403,6 +426,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
   // Layer 1: window.fetch
   const origFetch = window.fetch;
   if (typeof origFetch === 'function') {
+    installedHooks.fetch = true;
     window.fetch = function (
       input: RequestInfo | URL,
       init?: RequestInit
@@ -698,6 +722,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
 
   const origXhrOpen = XMLHttpRequest.prototype.open;
   const origXhrSend = XMLHttpRequest.prototype.send;
+  installedHooks.xhr = true;
 
   XMLHttpRequest.prototype.open = function (
     this: TrackedXhr,

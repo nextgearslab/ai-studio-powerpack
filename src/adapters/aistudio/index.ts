@@ -27,6 +27,12 @@ export {
   tagWideChatContainers,
   type WideChatRole,
 } from './layout';
+export {
+  collectSanitizedDomHints,
+  getSanitizedRoutePattern,
+  registerAiStudioHealthProbes,
+  type AiStudioHealthProbeOptions,
+} from './health-probes';
 export * from './types';
 
 export const aistudioAdapter: AiStudioAdapter = {

@@ -14,19 +14,27 @@ function formatRangeValue(value: number, step?: number): string {
   return decimals > 1 ? fixed.replace(/(\.\d)0+$/, '$1') : fixed;
 }
 
+export interface SettingsDrawerOptions {
+  onOpenHealth?: () => void;
+}
+
 export class SettingsDrawer {
   private readonly manager: PluginManager;
   private readonly ui: ShadowHostManager;
   private readonly backupModal: BackupPortModal;
+  private readonly onOpenHealth?: () => void;
   private dialogEl: HTMLDialogElement | null = null;
   private bodyEl: HTMLDivElement | null = null;
+  private healthDotEl: HTMLSpanElement | null = null;
   private expandedIds = new Set<string>();
   private unsubStatus: (() => void) | null = null;
+  private unsubHealth: (() => void) | null = null;
   private renderSeq = 0;
 
-  constructor(manager: PluginManager, ui: ShadowHostManager) {
+  constructor(manager: PluginManager, ui: ShadowHostManager, opts: SettingsDrawerOptions = {}) {
     this.manager = manager;
     this.ui = ui;
+    this.onOpenHealth = opts.onOpenHealth;
     this.backupModal = new BackupPortModal(manager, ui);
 
     this.ui.setSettingsDrawerHandlers({
@@ -38,6 +46,10 @@ export class SettingsDrawer {
       if (this.dialogEl?.open) {
         void this.renderBody();
       }
+    });
+
+    this.unsubHealth = this.manager.getHealth().subscribe((summary) => {
+      this.syncHealthDot(summary.overall);
     });
   }
 
@@ -73,10 +85,18 @@ export class SettingsDrawer {
   dispose(): void {
     this.unsubStatus?.();
     this.unsubStatus = null;
+    this.unsubHealth?.();
+    this.unsubHealth = null;
     this.backupModal.dispose();
     this.ui.unmountDialog(DRAWER_DIALOG_ID);
     this.dialogEl = null;
     this.bodyEl = null;
+    this.healthDotEl = null;
+  }
+
+  private syncHealthDot(overall: 'ok' | 'warn' | 'error'): void {
+    if (!this.healthDotEl) return;
+    this.healthDotEl.className = `aispp-health-dot is-${overall}`;
   }
 
   private ensureDialog(): void {
@@ -109,6 +129,29 @@ export class SettingsDrawer {
 
     this.bodyEl = h('div', { className: 'aispp-drawer-body' });
 
+    this.healthDotEl = h('span', {
+      className: `aispp-health-dot is-${this.manager.getHealth().getSummary().overall}`,
+      'aria-hidden': 'true',
+    });
+
+    const healthBtn = this.onOpenHealth
+      ? h(
+          'button',
+          {
+            type: 'button',
+            className: 'aispp-btn aispp-btn-sm',
+            title: 'Inspect runtime health, drift probes, and copy diagnostic report',
+            onClick: () => {
+              this.close();
+              this.onOpenHealth?.();
+            },
+          },
+          h('span', { 'aria-hidden': 'true' }, '🩺'),
+          h('span', {}, 'Health'),
+          this.healthDotEl
+        )
+      : null;
+
     const backupBtn = h(
       'button',
       {
@@ -128,13 +171,14 @@ export class SettingsDrawer {
       {
         type: 'button',
         className: 'aispp-btn aispp-btn-sm',
+        title: 'Reset floating launcher and widget positions',
         onClick: async () => {
           await this.ui.resetLauncherPosition();
           this.manager.resetFloatingPositions();
           this.ui.toast('Floating widget positions reset', { level: 'info', durationMs: 2000 });
         },
       },
-      'Reset Launcher Pos'
+      'Reset Pos'
     );
 
     const footer = h(
@@ -145,7 +189,7 @@ export class SettingsDrawer {
         { className: 'aispp-drawer-foot-meta', title: 'Local-only MV3 • Zero external calls' },
         'Local-only MV3'
       ),
-      h('div', { className: 'aispp-drawer-foot-actions' }, backupBtn, resetPosBtn)
+      h('div', { className: 'aispp-drawer-foot-actions' }, healthBtn, backupBtn, resetPosBtn)
     );
 
     const dialog = h(

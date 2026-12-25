@@ -351,7 +351,13 @@ export class ShadowHostManager implements ShadowUiHost {
 
     this.ensureMounted();
     const toneClass =
-      badge.tone === 'accent' ? 'aispp-pill-badge--accent' : 'aispp-pill-badge--neutral';
+      badge.tone === 'error'
+        ? 'aispp-pill-badge--error'
+        : badge.tone === 'warn'
+          ? 'aispp-pill-badge--warn'
+          : badge.tone === 'accent'
+            ? 'aispp-pill-badge--accent'
+            : 'aispp-pill-badge--neutral';
     const existing = this.pillBadges.get(id);
 
     if (existing) {

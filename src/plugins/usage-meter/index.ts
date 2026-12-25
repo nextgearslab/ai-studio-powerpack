@@ -205,6 +205,8 @@ class UsageMeterController {
   private lastGenSignature = { key: '', ts: 0 };
   private lastUserCancel: { ts: number; chatId: string } | null = null;
   private stopWatcherDispose: (() => void) | null = null;
+  private consecutiveDomFallbacks = 0;
+  private consecutiveUnknownModels = 0;
 
   private domFallbackState = {
     chatId: '',
@@ -225,6 +227,8 @@ class UsageMeterController {
     this.storageCorrupted = false;
     this.corruptedBackupSaved = false;
     this.invalidatedNoticeShown = false;
+    this.consecutiveDomFallbacks = 0;
+    this.consecutiveUnknownModels = 0;
 
     let needsAliasCleanupPersist = false;
     const loadTask = (async () => {
@@ -577,6 +581,8 @@ class UsageMeterController {
     this.storageCorrupted = false;
     this.corruptedBackupSaved = false;
     this.invalidatedNoticeShown = false;
+    this.consecutiveDomFallbacks = 0;
+    this.consecutiveUnknownModels = 0;
     this.appState = createEmptyMeterState();
   }
 
@@ -1019,6 +1025,14 @@ class UsageMeterController {
     const fullKey = `aispp:data:usage-meter:${backupSubKey}`;
     try {
       await this.ctx.storage.setData(backupSubKey, raw);
+      this.ctx.health.reportAnomaly({
+        id: 'usage-meter:storage-corrupted',
+        source: 'usage-meter',
+        category: 'core',
+        severity: 'warn',
+        message: `Usage Meter state validation failed (${reason}); raw backup preserved`,
+        details: `Backup key: ${fullKey}`,
+      });
       this.ctx.logger.error(
         `Usage Meter state validation failed (${reason}). Preserved raw payload under "${fullKey}" and paused writes so existing data is not overwritten.`
       );
@@ -1227,7 +1241,55 @@ class UsageMeterController {
       ts: now,
       source: record.source,
     };
+    this.trackCaptureHealth(record.source, record.model);
     return record;
+  }
+
+  private trackCaptureHealth(source: string, model: string): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    if (source === 'dom_fallback') {
+      this.consecutiveDomFallbacks++;
+      if (this.consecutiveDomFallbacks >= 2) {
+        ctx.health.reportAnomaly({
+          id: 'usage-meter:network-drift',
+          source: 'usage-meter',
+          category: 'network',
+          severity: 'warn',
+          message:
+            'Network capture missed 2+ consecutive turns — AI Studio API format may have changed',
+          details: `Consecutive DOM fallback turns: ${this.consecutiveDomFallbacks}`,
+        });
+      }
+    } else if (
+      source === 'usage_metadata' ||
+      source === 'update_prompt' ||
+      source === 'count_tokens' ||
+      source === 'ui_counter' ||
+      source === 'estimate'
+    ) {
+      this.consecutiveDomFallbacks = 0;
+      ctx.health.clearAnomaly('usage-meter:network-drift');
+    }
+
+    if (normalizeModel(model) === 'unknown') {
+      this.consecutiveUnknownModels++;
+      if (this.consecutiveUnknownModels >= 2) {
+        ctx.health.reportAnomaly({
+          id: 'usage-meter:unknown-model-drift',
+          source: 'usage-meter',
+          category: 'network',
+          severity: 'warn',
+          message:
+            'Model attribution resolved to "unknown" for 2+ consecutive turns — AI Studio payload or DOM selector may have changed',
+          details: `Consecutive unknown model turns: ${this.consecutiveUnknownModels}`,
+        });
+      }
+    } else {
+      this.consecutiveUnknownModels = 0;
+      ctx.health.clearAnomaly('usage-meter:unknown-model-drift');
+    }
   }
 
   private async recordLockoutEvent(opts: {
@@ -1808,6 +1870,7 @@ class UsageMeterController {
 
     if (recent && now - recent.ts < 45_000) {
       this.seenUpdatePromptTurns.add(turnKey);
+      this.trackCaptureHealth('update_prompt', resolvedModel);
       void this.mutateState((st) => {
         const t = st.turns.find((x) => x.id === recent.id);
         if (t) {

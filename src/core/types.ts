@@ -79,6 +79,96 @@ export interface GenerationAttemptEvent {
   source: 'user' | 'programmatic' | 'rerun';
 }
 
+export interface MainWorldHooksStatus {
+  fetch: boolean;
+  xhr: boolean;
+  history: boolean;
+  matchMedia: boolean;
+}
+
+export interface BridgePongPayload {
+  ok: boolean;
+  hooks: MainWorldHooksStatus;
+  ts: number;
+  nonce?: string;
+}
+
+export type HealthSeverity = 'ok' | 'warn' | 'error';
+export type HealthCheckStatus = HealthSeverity | 'skipped';
+export type HealthCategory = 'core' | 'dom' | 'network' | 'plugin';
+
+export interface HealthCheckResult {
+  status: HealthSeverity;
+  details?: string;
+  hint?: string;
+}
+
+export interface HealthCheckDefinition {
+  id: string;
+  name: string;
+  category: HealthCategory;
+  /** Optional predicate so route-specific probes skip cleanly when not applicable */
+  applies?: () => boolean;
+  /** Runs the probe and returns ok/warn/error with concise details + optional sanitized hint */
+  run: () => Promise<HealthCheckResult> | HealthCheckResult;
+}
+
+export interface HealthCheckSnapshot {
+  id: string;
+  name: string;
+  category: HealthCategory;
+  status: HealthCheckStatus;
+  details?: string;
+  hint?: string;
+  ts: number;
+  retried?: boolean;
+}
+
+export interface HealthAnomaly {
+  id: string;
+  source: string;
+  category: HealthCategory;
+  severity: 'warn' | 'error';
+  message: string;
+  details?: string;
+  hint?: string;
+  ts: number;
+  count: number;
+}
+
+export type HealthAnomalyInput = Omit<HealthAnomaly, 'ts' | 'count'>;
+
+export interface HealthSummary {
+  overall: HealthSeverity;
+  activeIssueCount: number;
+  checks: HealthCheckSnapshot[];
+  anomalies: HealthAnomaly[];
+  dismissedIds: string[];
+  lastRunAt: number | null;
+  running: boolean;
+}
+
+export interface DiagnosticReportMeta {
+  version: string;
+  routePattern: string;
+  enabledPlugins: string[];
+  domSnapshot?: string;
+  now?: Date;
+}
+
+export interface HealthMonitorApi {
+  registerCheck(def: HealthCheckDefinition): () => void;
+  reportAnomaly(input: HealthAnomalyInput): HealthAnomaly;
+  clearAnomaly(id: string): void;
+  clearAllAnomalies(): void;
+  dismissIssue(id: string): void;
+  undismissAll(): void;
+  runAllChecks(): Promise<HealthSummary>;
+  getSummary(): HealthSummary;
+  subscribe(listener: (summary: HealthSummary) => void): () => void;
+  buildDiagnosticReport(meta: DiagnosticReportMeta): string;
+}
+
 export interface PowerpackEvents {
   'route:change': RouteChangeEvent;
   'config:model-changed': { model: string | null };
@@ -134,7 +224,7 @@ export interface QuickActionDef {
 export interface PillBadgeOptions {
   text: string;
   title?: string;
-  tone?: 'neutral' | 'accent';
+  tone?: 'neutral' | 'accent' | 'warn' | 'error';
   onClick: (anchorEl: HTMLElement) => void | Promise<void>;
 }
 
@@ -248,6 +338,7 @@ export interface MainBridgeClient {
   setFlags(partial: Partial<MainWorldFlags>): void;
   requestStats(): void;
   setStaleLock?(chatId: string | null, locked: boolean): void;
+  ping?(timeoutMs?: number): Promise<BridgePongPayload | null>;
 }
 
 export type StorageReadResult<T> =
@@ -307,6 +398,7 @@ export interface PluginContext<TSettings extends Record<string, unknown> = Recor
   readonly adapter: AiStudioAdapter;
   readonly timers: DisposableTracker;
   readonly logger: PluginLogger;
+  readonly health: HealthMonitorApi;
 }
 
 export type DataPortability = 'portable' | 'account';

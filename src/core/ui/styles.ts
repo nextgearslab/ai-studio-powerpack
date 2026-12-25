@@ -285,6 +285,30 @@ export const CORE_SHADOW_CSS = `
   color: #eef6ff;
 }
 
+.aispp-pill-badge--warn {
+  background: rgba(253, 214, 99, 0.16);
+  border: 1px solid rgba(253, 214, 99, 0.55);
+  color: var(--aispp-amber);
+}
+
+.aispp-pill-badge--warn:hover {
+  background: rgba(253, 214, 99, 0.26);
+  border-color: rgba(253, 214, 99, 0.85);
+  color: #fff3c4;
+}
+
+.aispp-pill-badge--error {
+  background: rgba(242, 139, 130, 0.18);
+  border: 1px solid rgba(242, 139, 130, 0.6);
+  color: var(--aispp-red);
+}
+
+.aispp-pill-badge--error:hover {
+  background: rgba(242, 139, 130, 0.28);
+  border-color: rgba(242, 139, 130, 0.9);
+  color: #ffe2df;
+}
+
 /* Shared Buttons & Form Controls */
 .aispp-btn {
   background: #2b2d33;
@@ -1007,5 +1031,280 @@ dialog.aispp-backup-dialog[open] {
   background: var(--aispp-surface);
   border: 1px solid var(--aispp-border-soft);
   border-radius: 10px;
+}
+
+/* Health Status Dot (Settings Drawer Footer) */
+.aispp-health-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.aispp-health-dot.is-ok {
+  background: var(--aispp-green);
+  box-shadow: 0 0 6px rgba(129, 201, 149, 0.55);
+}
+
+.aispp-health-dot.is-warn {
+  background: var(--aispp-amber);
+  box-shadow: 0 0 6px rgba(253, 214, 99, 0.55);
+}
+
+.aispp-health-dot.is-error {
+  background: var(--aispp-red);
+  box-shadow: 0 0 6px rgba(242, 139, 130, 0.65);
+}
+
+/* Diagnostics Modal (<dialog>) */
+dialog.aispp-health-dialog {
+  width: min(640px, 94vw);
+  max-height: min(88dvh, 780px);
+  background: var(--aispp-bg);
+  border: 1px solid var(--aispp-border);
+  border-radius: 14px;
+  box-shadow: 0 22px 58px rgba(0, 0, 0, 0.72);
+  display: none;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+dialog.aispp-health-dialog[open] {
+  display: flex;
+}
+
+.aispp-health-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--aispp-border-soft);
+  background: #1e1f23;
+}
+
+.aispp-health-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.aispp-health-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.aispp-health-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.aispp-health-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.aispp-health-status-pill.is-ok {
+  background: rgba(129, 201, 149, 0.16);
+  border: 1px solid rgba(129, 201, 149, 0.4);
+  color: var(--aispp-green);
+}
+
+.aispp-health-status-pill.is-warn {
+  background: rgba(253, 214, 99, 0.15);
+  border: 1px solid rgba(253, 214, 99, 0.45);
+  color: var(--aispp-amber);
+}
+
+.aispp-health-status-pill.is-error {
+  background: rgba(242, 139, 130, 0.16);
+  border: 1px solid rgba(242, 139, 130, 0.48);
+  color: var(--aispp-red);
+}
+
+.aispp-health-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.aispp-health-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.aispp-health-meta-text {
+  font-size: 11.5px;
+  color: var(--aispp-muted);
+  font-family: var(--aispp-mono);
+}
+
+.aispp-health-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.aispp-health-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.aispp-health-section-title {
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--aispp-muted);
+}
+
+.aispp-health-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aispp-health-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--aispp-surface);
+  border: 1px solid #303238;
+}
+
+.aispp-health-row.is-warn {
+  border-color: rgba(253, 214, 99, 0.42);
+  background: rgba(253, 214, 99, 0.05);
+}
+
+.aispp-health-row.is-error {
+  border-color: rgba(242, 139, 130, 0.48);
+  background: rgba(242, 139, 130, 0.06);
+}
+
+.aispp-health-row.is-skipped,
+.aispp-health-row.is-dismissed {
+  opacity: 0.65;
+}
+
+.aispp-health-row-icon {
+  font-size: 13px;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+
+.aispp-health-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.aispp-health-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.aispp-health-row-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--aispp-text);
+  word-break: break-word;
+}
+
+.aispp-health-row-meta {
+  font-size: 11px;
+  color: var(--aispp-muted);
+  font-family: var(--aispp-mono);
+}
+
+.aispp-health-row-detail {
+  font-size: 11.5px;
+  color: var(--aispp-muted);
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.aispp-health-row-hint {
+  font-size: 11px;
+  color: var(--aispp-accent);
+  font-family: var(--aispp-mono);
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.aispp-health-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: #2b2d33;
+  color: var(--aispp-muted);
+}
+
+.aispp-health-count-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  font-family: var(--aispp-mono);
+  background: rgba(253, 214, 99, 0.18);
+  color: var(--aispp-amber);
+}
+
+.aispp-health-empty {
+  padding: 14px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--aispp-muted);
+  background: var(--aispp-surface);
+  border: 1px solid var(--aispp-border-soft);
+  border-radius: 10px;
+}
+
+.aispp-health-foot {
+  flex-shrink: 0;
+  padding: 10px 16px;
+  border-top: 1px solid var(--aispp-border-soft);
+  background: #1b1c20;
+  font-size: 11px;
+  color: var(--aispp-muted);
+  line-height: 1.35;
+}
+
+.aispp-health-privacy {
+  display: block;
 }
 `;

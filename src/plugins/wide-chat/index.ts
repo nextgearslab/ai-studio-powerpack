@@ -130,6 +130,33 @@ class WideChatController {
       this.scheduleRouteFollowUp();
     });
 
+    ctx.health.registerCheck({
+      id: 'plugin:wide-chat-targets',
+      name: 'Wide Chat Layout Targets',
+      category: 'plugin',
+      applies: () =>
+        Boolean(ctx.adapter.selectors.getPromptIdFromLocation()) &&
+        ctx.adapter.selectors.getChatTurnCount(document) > 0,
+      run: () => {
+        let count = document.querySelectorAll(`[${WIDE_CHAT_ATTR}]`).length;
+        if (count === 0) {
+          this.scanNow();
+          count = document.querySelectorAll(`[${WIDE_CHAT_ATTR}]`).length;
+        }
+        if (count > 0) {
+          return {
+            status: 'ok',
+            details: `Matched ${count} constrained layout container(s)`,
+          };
+        }
+        return {
+          status: 'warn',
+          details:
+            '0 containers matched data-aispp-wide-chat — AI Studio may have changed its chat wrapper layout',
+        };
+      },
+    });
+
     const startDiscovery = () => {
       if (!this.ctx) return;
       this.scanNow();

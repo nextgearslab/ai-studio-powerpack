@@ -1,4 +1,9 @@
-import { STORAGE_KEYS, type ScopedPluginStorage, type StorageReadResult } from './types';
+import {
+  STORAGE_KEYS,
+  type HealthMonitorApi,
+  type ScopedPluginStorage,
+  type StorageReadResult,
+} from './types';
 
 type ChangeListener = (next: unknown, prev: unknown) => void;
 
@@ -85,6 +90,7 @@ export class StorageManager {
   private readonly cache = new Map<string, unknown>();
   private readonly removeBackendListener: () => void;
   private contextInvalidated = false;
+  private health: HealthMonitorApi | null = null;
 
   constructor(backend: StorageBackend = createChromeLocalBackend()) {
     this.backend = backend;
@@ -106,6 +112,10 @@ export class StorageManager {
         }
       }
     });
+  }
+
+  setHealthMonitor(health: HealthMonitorApi | null): void {
+    this.health = health;
   }
 
   isAvailable(): boolean {
@@ -131,6 +141,11 @@ export class StorageManager {
         return { status: 'invalidated' };
       }
       console.error(`[AI Studio Powerpack] Storage get failed for "${key}":`, err);
+      this.reportStorageWarning(
+        `core:storage-read:${key}`,
+        `Storage read error for "${key}"`,
+        err instanceof Error ? err.message : String(err ?? 'Unknown error')
+      );
       return { status: 'error', error: err };
     }
   }
@@ -152,6 +167,11 @@ export class StorageManager {
         this.contextInvalidated = true;
       } else {
         console.error(`[AI Studio Powerpack] Storage get failed for "${key}":`, err);
+        this.reportStorageWarning(
+          `core:storage-read:${key}`,
+          `Storage read fallback used for "${key}"`,
+          err instanceof Error ? err.message : String(err ?? 'Unknown error')
+        );
       }
       return this.cache.has(key) ? structuredCloneSafe(this.cache.get(key) as T) : fallback;
     }
@@ -163,6 +183,13 @@ export class StorageManager {
       try {
         await this.backend.set({ [key]: value });
         this.cache.set(key, structuredCloneSafe(value));
+        if (/_backup_/i.test(key)) {
+          this.reportStorageWarning(
+            `core:storage-backup:${key}`,
+            `Storage backup key created ("${key}")`,
+            'A backup key was written after a state parse/validation fallback.'
+          );
+        }
       } catch (err) {
         if (isContextInvalidatedError(err)) {
           this.contextInvalidated = true;
@@ -374,6 +401,21 @@ export class StorageManager {
   dispose(): void {
     this.removeBackendListener();
     this.listeners.clear();
+  }
+
+  private reportStorageWarning(id: string, message: string, details?: string): void {
+    try {
+      this.health?.reportAnomaly({
+        id,
+        source: 'storage',
+        category: 'core',
+        severity: 'warn',
+        message,
+        details,
+      });
+    } catch {
+      // Never allow diagnostic reporting to break storage operations
+    }
   }
 
   private enqueue<T>(key: string, task: () => Promise<T>): Promise<T> {

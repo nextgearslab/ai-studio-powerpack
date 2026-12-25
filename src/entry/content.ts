@@ -1,16 +1,24 @@
-import { aistudioAdapter } from '../adapters/aistudio';
+import {
+  aistudioAdapter,
+  collectSanitizedDomHints,
+  getSanitizedRoutePattern,
+  registerAiStudioHealthProbes,
+} from '../adapters/aistudio';
 import { getUrlModel, isNewChatPath } from '../adapters/aistudio/selectors';
 import { IsolatedBridgeClient } from '../core/bridge';
 import { EventBus } from '../core/event-bus';
+import { HealthMonitor } from '../core/health';
 import { runMigrationIfNeeded } from '../core/migration';
 import { PluginManager } from '../core/plugin-manager';
 import { StorageManager } from '../core/storage';
 import {
   LOCAL_MIRROR_KEYS,
   STORAGE_KEYS,
+  type HealthSummary,
   type MainWorldFlags,
   type PowerpackPlugin,
 } from '../core/types';
+import { HealthDiagnosticsModal } from '../core/ui/health-modal';
 import { SettingsDrawer } from '../core/ui/settings-drawer';
 import { ShadowHostManager } from '../core/ui/shadow-host';
 import { redirectToSavedModel } from '../plugins/config-save';
@@ -69,6 +77,7 @@ async function bootstrap(): Promise<void> {
   const storage = new StorageManager();
   const bridge = new IsolatedBridgeClient(bus);
   const ui = new ShadowHostManager(storage);
+  const health = new HealthMonitor();
 
   // One-time non-destructive migration of legacy Tampermonkey localStorage data
   await runMigrationIfNeeded(storage);
@@ -79,7 +88,54 @@ async function bootstrap(): Promise<void> {
     storage,
     ui,
     adapter: aistudioAdapter,
+    health,
   });
+
+  // Register core runtime checks (main-world bridge heartbeat & storage availability)
+  health.registerCheck({
+    id: 'core:main-world-bridge',
+    name: 'Main-World Bridge & Hooks',
+    category: 'core',
+    run: async () => {
+      const pong = await bridge.ping(450);
+      if (!pong || !pong.ok) {
+        return {
+          status: 'error',
+          details: 'Main-world bridge did not respond within 450ms',
+          hint: 'Verify main-world.js injected cleanly at document_start',
+        };
+      }
+      const missingHooks = (['fetch', 'xhr', 'history', 'matchMedia'] as const).filter(
+        (key) => !pong.hooks[key]
+      );
+      if (missingHooks.length > 0) {
+        return {
+          status: 'warn',
+          details: `Main-world bridge online, but missing hook(s): ${missingHooks.join(', ')}`,
+        };
+      }
+      return {
+        status: 'ok',
+        details: 'Main-world bridge online (fetch, xhr, history, matchMedia active)',
+      };
+    },
+  });
+
+  health.registerCheck({
+    id: 'core:storage-available',
+    name: 'Extension Storage Availability',
+    category: 'core',
+    run: () =>
+      storage.isAvailable()
+        ? { status: 'ok', details: 'chrome.storage.local is accessible' }
+        : {
+            status: 'error',
+            details: 'Extension context invalidated — refresh AI Studio tab to restore persistence',
+          },
+  });
+
+  // Register AI Studio route-aware DOM contract probes
+  registerAiStudioHealthProbes(health);
 
   for (const mod of Object.values(discoveredModules)) {
     if (mod && mod.plugin) {
@@ -104,9 +160,68 @@ async function bootstrap(): Promise<void> {
   // Connect MAIN <-> ISOLATED bridge (flushes queued early RPCs + syncs __aispp_main_flags)
   bridge.connect(initialMainFlags);
 
-  // Mount Shadow DOM UI host & auto-generated Settings Drawer
-  const drawer = new SettingsDrawer(manager, ui);
+  // Mount Shadow DOM UI host, Diagnostics modal, & auto-generated Settings Drawer
+  const getExtensionVersion = (): string => {
+    try {
+      return chrome.runtime?.getManifest?.().version || 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  };
+
+  const healthModal = new HealthDiagnosticsModal({
+    health,
+    ui,
+    getReportMeta: (includeDomSnapshot) => {
+      const summary = health.getSummary();
+      const shouldIncludeSnapshot = includeDomSnapshot || summary.activeIssueCount > 0;
+      return {
+        version: getExtensionVersion(),
+        routePattern: getSanitizedRoutePattern(location.pathname),
+        enabledPlugins: manager
+          .getPlugins()
+          .filter((p) => manager.isEnabled(p.id))
+          .map((p) => p.id),
+        domSnapshot: shouldIncludeSnapshot ? collectSanitizedDomHints(document) : undefined,
+      };
+    },
+  });
+
+  const syncHealthPillBadge = (summary: HealthSummary): void => {
+    if (summary.activeIssueCount === 0) {
+      ui.setPillBadge('health', null);
+      return;
+    }
+    const dismissedSet = new Set(summary.dismissedIds);
+    const issueLabels: string[] = [];
+    for (const check of summary.checks) {
+      if ((check.status === 'warn' || check.status === 'error') && !dismissedSet.has(check.id)) {
+        issueLabels.push(check.name);
+      }
+    }
+    for (const anomaly of summary.anomalies) {
+      if (!dismissedSet.has(anomaly.id)) {
+        issueLabels.push(anomaly.message);
+      }
+    }
+    const preview = issueLabels.slice(0, 3).join('; ');
+    const more = issueLabels.length > 3 ? ` (+${issueLabels.length - 3} more)` : '';
+    const isErr = summary.overall === 'error';
+    ui.setPillBadge('health', {
+      text: `${isErr ? '🛑' : '⚠️'} ${summary.activeIssueCount}`,
+      tone: isErr ? 'error' : 'warn',
+      title: `Powerpack Health (${summary.activeIssueCount}): ${preview}${more}`,
+      onClick: () => healthModal.open(),
+    });
+  };
+
+  health.subscribe(syncHealthPillBadge);
+
+  const drawer = new SettingsDrawer(manager, ui, {
+    onOpenHealth: () => healthModal.open(),
+  });
   await ui.mount();
+  syncHealthPillBadge(health.getSummary());
 
   if (document.readyState === 'loading') {
     document.addEventListener(
@@ -124,6 +239,39 @@ async function bootstrap(): Promise<void> {
 
   // Boot all enabled plugins (with per-plugin error isolation + registry sync for popup)
   await manager.boot();
+
+  // Route-aware scheduled health checks (~3.5s after initial load & route changes, visible tabs only)
+  const SCHEDULED_CHECK_DELAY_MS = 3500;
+  let scheduledHealthTimer: number | null = null;
+  let pendingCheckWhileHidden = false;
+
+  const scheduleHealthCheck = (delayMs = SCHEDULED_CHECK_DELAY_MS): void => {
+    if (scheduledHealthTimer !== null) {
+      window.clearTimeout(scheduledHealthTimer);
+    }
+    scheduledHealthTimer = window.setTimeout(() => {
+      scheduledHealthTimer = null;
+      if (document.visibilityState !== 'visible') {
+        pendingCheckWhileHidden = true;
+        return;
+      }
+      pendingCheckWhileHidden = false;
+      void health.runAllChecks();
+    }, delayMs);
+  };
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && pendingCheckWhileHidden) {
+      pendingCheckWhileHidden = false;
+      scheduleHealthCheck(800);
+    }
+  });
+
+  bus.on('route:change', () => {
+    scheduleHealthCheck(SCHEDULED_CHECK_DELAY_MS);
+  });
+
+  scheduleHealthCheck(SCHEDULED_CHECK_DELAY_MS);
 
   // Listen for toolbar popup open-drawer and live plugin toggle sync messages
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {

@@ -1,0 +1,541 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  aistudioAdapter,
+  collectSanitizedDomHints,
+  getSanitizedRoutePattern,
+  registerAiStudioHealthProbes,
+} from '../../src/adapters/aistudio';
+import { IsolatedBridgeClient, MainBridgeHost } from '../../src/core/bridge';
+import { EventBus } from '../../src/core/event-bus';
+import {
+  DEFAULT_MAX_ANOMALIES,
+  HealthMonitor,
+  sanitizeDiagnosticText,
+} from '../../src/core/health';
+import { PluginManager } from '../../src/core/plugin-manager';
+import { StorageManager, type StorageBackend } from '../../src/core/storage';
+import type { MainBridgeClient, PowerpackPlugin } from '../../src/core/types';
+import { HealthDiagnosticsModal } from '../../src/core/ui/health-modal';
+import { ShadowHostManager } from '../../src/core/ui/shadow-host';
+
+function createMemoryBackend(): StorageBackend {
+  const store = new Map<string, unknown>();
+  const listeners = new Set<
+    (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>) => void
+  >();
+
+  return {
+    async get(keys) {
+      const out: Record<string, unknown> = {};
+      if (keys === null) {
+        for (const [k, v] of store.entries()) out[k] = v;
+        return out;
+      }
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) {
+        if (store.has(k)) out[k] = store.get(k);
+      }
+      return out;
+    },
+    async set(items) {
+      const changes: Record<string, { oldValue?: unknown; newValue?: unknown }> = {};
+      for (const [k, v] of Object.entries(items)) {
+        changes[k] = { oldValue: store.get(k), newValue: v };
+        store.set(k, v);
+      }
+      for (const fn of listeners) fn(changes);
+    },
+    async remove(keys) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      const changes: Record<string, { oldValue?: unknown; newValue?: unknown }> = {};
+      for (const k of list) {
+        if (store.has(k)) {
+          changes[k] = { oldValue: store.get(k), newValue: undefined };
+          store.delete(k);
+        }
+      }
+      for (const fn of listeners) fn(changes);
+    },
+    addChangeListener(cb) {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+  };
+}
+
+const mockBridge: MainBridgeClient = {
+  setFlag: vi.fn(),
+  setFlags: vi.fn(),
+  requestStats: vi.fn(),
+};
+
+describe('HealthMonitor core engine', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    document.body.innerHTML = '';
+  });
+
+  it('supports check registration, applies() skipping, and clean disposal', async () => {
+    const health = new HealthMonitor({ retryDelayMs: 0 });
+    let onChatRoute = false;
+
+    const unsub1 = health.registerCheck({
+      id: 'core:ok',
+      name: 'Core OK',
+      category: 'core',
+      run: () => ({ status: 'ok', details: 'Healthy' }),
+    });
+
+    health.registerCheck({
+      id: 'dom:chat-only',
+      name: 'Chat Only Probe',
+      category: 'dom',
+      applies: () => onChatRoute,
+      run: () => ({ status: 'ok', details: 'Chat matched' }),
+    });
+
+    const first = await health.runAllChecks();
+    expect(first.overall).toBe('ok');
+    expect(first.activeIssueCount).toBe(0);
+    expect(first.checks.find((c) => c.id === 'core:ok')?.status).toBe('ok');
+    expect(first.checks.find((c) => c.id === 'dom:chat-only')?.status).toBe('skipped');
+
+    onChatRoute = true;
+    const second = await health.runAllChecks();
+    expect(second.checks.find((c) => c.id === 'dom:chat-only')?.status).toBe('ok');
+
+    // Disposing a registered check removes it and its snapshot cleanly
+    unsub1();
+    const afterDispose = health.getSummary();
+    expect(afterDispose.checks.map((c) => c.id)).toEqual(['dom:chat-only']);
+  });
+
+  it('retries failing DOM probes once after 2s: transient failure stays healthy, persistent failure escalates', async () => {
+    vi.useFakeTimers();
+
+    const health = new HealthMonitor({ retryDelayMs: 2000 });
+    let transientCalls = 0;
+    let persistentCalls = 0;
+
+    health.registerCheck({
+      id: 'dom:transient',
+      name: 'Transient Hydration Probe',
+      category: 'dom',
+      run: () => {
+        transientCalls++;
+        if (transientCalls === 1) {
+          return { status: 'error', details: 'Not hydrated yet' };
+        }
+        return { status: 'ok', details: 'Hydrated on retry' };
+      },
+    });
+
+    health.registerCheck({
+      id: 'dom:persistent',
+      name: 'Broken Selector Probe',
+      category: 'dom',
+      run: () => {
+        persistentCalls++;
+        return { status: 'error', details: 'Selector permanently missing' };
+      },
+    });
+
+    const observedSummaries: Array<{ running: boolean; overall: string; issues: number }> = [];
+    health.subscribe((s) => {
+      observedSummaries.push({ running: s.running, overall: s.overall, issues: s.activeIssueCount });
+    });
+
+    const runPromise = health.runAllChecks();
+
+    // Let first pass finish and enter the 2s retry delay
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(transientCalls).toBe(1);
+    expect(persistentCalls).toBe(1);
+    // Must NOT have escalated to an active issue before the 2s retry completes
+    expect(health.getSummary().activeIssueCount).toBe(0);
+    expect(health.getSummary().overall).toBe('ok');
+
+    // Advance past 2000ms retry window
+    await vi.advanceTimersByTimeAsync(1100);
+    const summary = await runPromise;
+
+    expect(transientCalls).toBe(2);
+    expect(persistentCalls).toBe(2);
+
+    const transientSnap = summary.checks.find((c) => c.id === 'dom:transient');
+    const persistentSnap = summary.checks.find((c) => c.id === 'dom:persistent');
+
+    expect(transientSnap?.status).toBe('ok');
+    expect(transientSnap?.retried).toBe(true);
+    expect(persistentSnap?.status).toBe('error');
+    expect(persistentSnap?.retried).toBe(true);
+
+    // Only the persistent failure escalates
+    expect(summary.activeIssueCount).toBe(1);
+    expect(summary.overall).toBe('error');
+    expect(observedSummaries[observedSummaries.length - 1]).toEqual({
+      running: false,
+      overall: 'error',
+      issues: 1,
+    });
+  });
+
+  it('deduplicates anomalies with count/ts updates, caps ring buffer at 40, and supports dismiss/undismiss', async () => {
+    let clock = 1000;
+    const health = new HealthMonitor({ now: () => (clock += 100) });
+
+    const first = health.reportAnomaly({
+      id: 'net:drift',
+      source: 'usage-meter',
+      category: 'network',
+      severity: 'warn',
+      message: 'Network capture missed 2+ turns',
+    });
+    expect(first.count).toBe(1);
+    const firstTs = first.ts;
+
+    const second = health.reportAnomaly({
+      id: 'net:drift',
+      source: 'usage-meter',
+      category: 'network',
+      severity: 'warn',
+      message: 'Network capture missed 2+ turns',
+    });
+    expect(second.count).toBe(2);
+    expect(second.ts).toBeGreaterThan(firstTs);
+    expect(health.getSummary().anomalies).toHaveLength(1);
+    expect(health.getSummary().activeIssueCount).toBe(1);
+    expect(health.getSummary().overall).toBe('warn');
+
+    // Dismiss hides from active count and returns overall to ok
+    health.dismissIssue('net:drift');
+    expect(health.getSummary().activeIssueCount).toBe(0);
+    expect(health.getSummary().overall).toBe('ok');
+    expect(health.getSummary().dismissedIds).toContain('net:drift');
+
+    // Undismiss restores it
+    health.undismissAll();
+    expect(health.getSummary().activeIssueCount).toBe(1);
+    expect(health.getSummary().overall).toBe('warn');
+
+    // Ring buffer caps cleanly at DEFAULT_MAX_ANOMALIES (40)
+    for (let i = 0; i < 55; i++) {
+      health.reportAnomaly({
+        id: `ring:item-${i}`,
+        source: 'test',
+        category: 'plugin',
+        severity: 'warn',
+        message: `Anomaly ${i}`,
+      });
+    }
+    const summary = health.getSummary();
+    expect(summary.anomalies).toHaveLength(DEFAULT_MAX_ANOMALIES);
+    // Newest kept, oldest evicted
+    expect(summary.anomalies[0].id).toBe('ring:item-54');
+    expect(summary.anomalies.some((a) => a.id === 'net:drift')).toBe(false);
+    expect(summary.anomalies.some((a) => a.id === 'ring:item-0')).toBe(false);
+
+    // clearAnomaly removes a single item; clearAllAnomalies empties the log
+    health.clearAnomaly('ring:item-54');
+    expect(health.getSummary().anomalies).toHaveLength(DEFAULT_MAX_ANOMALIES - 1);
+    health.clearAllAnomalies();
+    expect(health.getSummary().anomalies).toHaveLength(0);
+  });
+
+  it('strictly scrubs emails, real prompt IDs, and local Windows/POSIX paths in sanitizeDiagnosticText and buildDiagnosticReport', async () => {
+    const raw = [
+      'Contact jane.doe+work@example.com about https://aistudio.google.com/prompts/1AbCdEfGhIjKlMnOpQrStUvWx',
+      'Static routes /prompts/new_chat and /prompts/library must stay readable',
+      'Stack: at C:\\Users\\itsne\\Documents\\Code\\secret-project\\src\\app.ts:42:10',
+      'Also C:/Users/alice/Desktop/private.txt and /Users/bob/notes.md',
+    ].join('\n');
+
+    const scrubbed = sanitizeDiagnosticText(raw);
+    expect(scrubbed).not.toContain('jane.doe+work@example.com');
+    expect(scrubbed).toContain('<redacted-email>');
+    expect(scrubbed).not.toContain('1AbCdEfGhIjKlMnOpQrStUvWx');
+    expect(scrubbed).toContain('/prompts/<redacted>');
+    expect(scrubbed).toContain('/prompts/new_chat');
+    expect(scrubbed).toContain('/prompts/library');
+    expect(scrubbed).not.toContain('C:\\Users\\itsne');
+    expect(scrubbed).not.toContain('C:/Users/alice');
+    expect(scrubbed).not.toContain('/Users/bob');
+    expect(scrubbed).toContain('<redacted-path>');
+
+    const health = new HealthMonitor({ retryDelayMs: 0 });
+    health.registerCheck({
+      id: 'dom:test-fail',
+      name: 'Test Probe',
+      category: 'dom',
+      run: () => ({
+        status: 'error',
+        details: 'Failed for user@secret.org on /prompts/9z8y7x6w5v4u3t2s',
+        hint: 'Source C:\\Users\\developer\\repo\\file.ts',
+      }),
+    });
+    await health.runAllChecks();
+    health.reportAnomaly({
+      id: 'plugin:leaky-err',
+      source: 'demo',
+      category: 'plugin',
+      severity: 'error',
+      message: 'Crash for admin@private.io at C:\\Users\\private\\ext\\index.js',
+    });
+
+    const report = health.buildDiagnosticReport({
+      version: '1.1.0',
+      routePattern: '/prompts/1AbCdEfGhIjKlMnOpQrStUvWx',
+      enabledPlugins: ['usage-meter', 'wide-chat'],
+      domSnapshot: 'route: /prompts/1AbCdEfGhIjKlMnOpQrStUvWx\nms-elements (1 distinct): ms-chat-turn (2)',
+      now: new Date('2026-01-15T12:00:00.000Z'),
+    });
+
+    expect(report).toContain('# AI Studio Powerpack Diagnostic Report');
+    expect(report).toContain('1.1.0');
+    expect(report).toContain('/prompts/<redacted>');
+    expect(report).toContain('<redacted-email>');
+    expect(report).toContain('<redacted-path>');
+    expect(report).not.toContain('user@secret.org');
+    expect(report).not.toContain('admin@private.io');
+    expect(report).not.toContain('1AbCdEfGhIjKlMnOpQrStUvWx');
+    expect(report).not.toContain('9z8y7x6w5v4u3t2s');
+    expect(report).not.toContain('C:\\Users\\developer');
+    expect(report).not.toContain('C:\\Users\\private');
+  });
+});
+
+describe('AI Studio sanitized DOM hints & route-aware probes', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  it('collectSanitizedDomHints captures ms-* tags, aria-labels, and Material icons while NEVER capturing chat prose, titles, prompts, or emails', () => {
+    const header = document.createElement('ms-prompt-header');
+    const titleInput = document.createElement('input');
+    titleInput.value = 'CONFIDENTIAL Q4 ACQUISITION STRATEGY';
+    const accountBtn = document.createElement('button');
+    accountBtn.setAttribute('aria-label', 'Google Account: Secret Person (ceo@secretcorp.com)');
+    const shareBtn = document.createElement('button');
+    shareBtn.setAttribute('aria-label', 'Share prompt');
+    const shareIcon = document.createElement('mat-icon');
+    shareIcon.textContent = 'share';
+    shareBtn.appendChild(shareIcon);
+    header.append(titleInput, accountBtn, shareBtn);
+
+    const turn = document.createElement('ms-chat-turn');
+    const modelWrap = document.createElement('div');
+    modelWrap.setAttribute('data-turn-role', 'Model');
+    const p = document.createElement('p');
+    p.textContent = 'TOP SECRET MEDICAL RECORD AND PRIVATE PASSWORD 998877';
+    const footer = document.createElement('div');
+    footer.className = 'turn-footer';
+
+    const thumbUpBtn = document.createElement('button');
+    thumbUpBtn.setAttribute('aria-label', 'Good response');
+    const thumbUpIcon = document.createElement('mat-icon');
+    thumbUpIcon.textContent = 'thumb_up';
+    thumbUpBtn.appendChild(thumbUpIcon);
+
+    const copyBtn = document.createElement('button');
+    copyBtn.setAttribute('aria-label', 'Copy');
+    const copyIcon = document.createElement('span');
+    copyIcon.className = 'material-symbols-outlined';
+    copyIcon.textContent = 'content_copy';
+    copyBtn.appendChild(copyIcon);
+
+    footer.append(thumbUpBtn, copyBtn);
+    modelWrap.append(p, footer);
+    turn.appendChild(modelWrap);
+
+    const composer = document.createElement('ms-prompt-box');
+    const ta = document.createElement('textarea');
+    ta.setAttribute('placeholder', 'Type something');
+    ta.value = 'MY PRIVATE UNSENT USER PROMPT WITH SSN 123-45-6789';
+    const runBtn = document.createElement('button');
+    runBtn.setAttribute('aria-label', 'Run');
+    const runIcon = document.createElement('mat-icon');
+    runIcon.textContent = 'arrow_upward';
+    runBtn.appendChild(runIcon);
+    composer.append(ta, runBtn);
+
+    document.body.append(header, turn, composer);
+
+    const snapshot = collectSanitizedDomHints(document, '/prompts/1z9y8x7w6v5u4t3s2r1q');
+
+    // Structural metadata IS captured
+    expect(snapshot).toContain('route: /prompts/<redacted>');
+    expect(snapshot).toContain('ms-chat-turn (1)');
+    expect(snapshot).toContain('ms-prompt-box (1)');
+    expect(snapshot).toContain('ms-prompt-header (1)');
+    expect(snapshot).toContain('aria="Share prompt" icon=share');
+    expect(snapshot).toContain('aria="Google Account"');
+    expect(snapshot).toContain('aria="Good response" icon=thumb_up');
+    expect(snapshot).toContain('aria="Copy" icon=content_copy');
+    expect(snapshot).toContain('aria="Run" icon=arrow_upward');
+
+    // Zero PII / chat text / titles / prompts / emails / prompt IDs
+    expect(snapshot).not.toContain('TOP SECRET MEDICAL RECORD');
+    expect(snapshot).not.toContain('PRIVATE PASSWORD');
+    expect(snapshot).not.toContain('CONFIDENTIAL Q4 ACQUISITION');
+    expect(snapshot).not.toContain('MY PRIVATE UNSENT USER PROMPT');
+    expect(snapshot).not.toContain('123-45-6789');
+    expect(snapshot).not.toContain('ceo@secretcorp.com');
+    expect(snapshot).not.toContain('Secret Person');
+    expect(snapshot).not.toContain('1z9y8x7w6v5u4t3s2r1q');
+  });
+
+  it('sanitizes routes properly and skips chat-turn probes on /prompts/new_chat', async () => {
+    expect(getSanitizedRoutePattern('/prompts/new_chat')).toBe('/prompts/new_chat');
+    expect(getSanitizedRoutePattern('/prompts/abc123XYZ789')).toBe('/prompts/<redacted>');
+    expect(getSanitizedRoutePattern('/history')).toBe('/history');
+
+    const health = new HealthMonitor({ retryDelayMs: 0 });
+    const dispose = registerAiStudioHealthProbes(health, {
+      doc: document,
+      getPathname: () => '/prompts/new_chat',
+      getHref: () => 'https://aistudio.google.com/prompts/new_chat',
+    });
+
+    const summary = await health.runAllChecks();
+    expect(summary.checks.find((c) => c.id === 'dom:model-turns')?.status).toBe('skipped');
+    expect(summary.checks.find((c) => c.id === 'dom:turn-footer')?.status).toBe('skipped');
+    expect(summary.checks.find((c) => c.id === 'dom:chat-title-and-tokens')?.status).toBe('skipped');
+    // Core prompt input check DOES apply on /prompts/new_chat
+    expect(summary.checks.find((c) => c.id === 'dom:prompt-input')?.status).toBe('error');
+
+    dispose();
+  });
+});
+
+describe('Bridge ping/pong heartbeat & PluginManager/Modal integration', () => {
+  afterEach(() => {
+    document.getElementById('aispp-shadow-host')?.remove();
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('completes aispp:ping -> aispp:pong handshake reporting all 4 hooks', async () => {
+    // In jsdom, window.postMessage delivers MessageEvent with source: null and origin: '';
+    // bridge it to match real Chrome same-window MAIN <-> ISOLATED postMessage semantics.
+    vi.spyOn(window, 'postMessage').mockImplementation((data: unknown) => {
+      queueMicrotask(() => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            data,
+            source: window,
+            origin: window.location.origin,
+          })
+        );
+      });
+    });
+
+    const bus = new EventBus();
+    const host = new MainBridgeHost({
+      initialFlags: { noIdleMatchMedia: true, noIdleKeepAlive: true, usageMeterNet: true },
+      onFlagsChange: () => {},
+      onStatsRequest: () => ({
+        fetchCalls: 0,
+        xhrCalls: 0,
+        responseStreams: 0,
+        responseMethods: 0,
+        matchedGen: 0,
+        matchedCount: 0,
+        matchedUpdate: 0,
+        errors: 0,
+      }),
+      onPing: () => ({
+        ok: true,
+        hooks: { fetch: true, xhr: true, history: true, matchMedia: true },
+        ts: Date.now(),
+      }),
+    });
+
+    const client = new IsolatedBridgeClient(bus);
+    const pong = await client.ping(400);
+
+    expect(host).toBeTruthy();
+    expect(pong).not.toBeNull();
+    expect(pong?.ok).toBe(true);
+    expect(pong?.hooks).toEqual({
+      fetch: true,
+      xhr: true,
+      history: true,
+      matchMedia: true,
+    });
+
+    client.dispose();
+  });
+
+  it('reports plugin init errors and storage backup warnings into HealthMonitor and renders Diagnostics dialog', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const health = new HealthMonitor({ retryDelayMs: 0 });
+    const ui = new ShadowHostManager(storage);
+    await ui.mount();
+
+    const manager = new PluginManager({
+      bus,
+      bridge: mockBridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+      health,
+    });
+
+    const broken: PowerpackPlugin = {
+      id: 'broken-demo',
+      name: 'Broken Demo',
+      description: 'Crashes on init',
+      defaultEnabled: true,
+      defaultSettings: {},
+      settingsSchema: [],
+      init() {
+        throw new Error('Failed for dev@example.com');
+      },
+      dispose() {},
+    };
+
+    manager.register(broken);
+    await manager.boot();
+
+    // Backup-key write triggers a core storage warning
+    await storage.set('aispp:data:usage-meter:state_backup_123', { raw: true });
+
+    const summary = health.getSummary();
+    expect(summary.overall).toBe('error');
+    expect(summary.activeIssueCount).toBe(2);
+    expect(summary.anomalies.some((a) => a.id === 'plugin:broken-demo:lifecycle-error')).toBe(true);
+    expect(
+      summary.anomalies.find((a) => a.id === 'plugin:broken-demo:lifecycle-error')?.message
+    ).not.toContain('dev@example.com');
+    expect(summary.anomalies.some((a) => a.id.startsWith('core:storage-backup:'))).toBe(true);
+
+    // Open Diagnostics modal and verify pure DOM rendering
+    const modal = new HealthDiagnosticsModal({
+      health,
+      ui,
+      getReportMeta: () => ({
+        version: '1.1.0',
+        routePattern: '/prompts/new_chat',
+        enabledPlugins: [],
+      }),
+    });
+    modal.open();
+
+    const shadow = document.getElementById('aispp-shadow-host')?.shadowRoot;
+    const dialog = shadow?.querySelector('dialog.aispp-health-dialog');
+    expect(dialog).toBeTruthy();
+    expect(dialog?.textContent).toContain('Diagnostics');
+    expect(dialog?.textContent).toContain('Copy AI Fix Report');
+    expect(dialog?.textContent).toContain(
+      'Diagnostic reports include structural tags & error details only — zero chat text, emails, or prompt IDs.'
+    );
+
+    modal.dispose();
+    await manager.disposeAll();
+    storage.dispose();
+    errSpy.mockRestore();
+  });
+});

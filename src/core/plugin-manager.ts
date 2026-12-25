@@ -1,8 +1,10 @@
 import type { AiStudioAdapter } from '../adapters/aistudio/types';
 import { PluginDisposables } from './disposables';
+import { HealthMonitor, formatDiagnosticError } from './health';
 import type { StorageManager } from './storage';
 import {
   STORAGE_KEYS,
+  type HealthMonitorApi,
   type MainBridgeClient,
   type PluginContext,
   type PluginLogger,
@@ -30,6 +32,7 @@ export class PluginManager {
   private readonly storage: StorageManager;
   private readonly ui: ShadowUiHost;
   private readonly adapter: AiStudioAdapter;
+  private readonly health: HealthMonitor;
   private readonly statusListeners = new Set<() => void>();
   private readonly pluginQueues = new Map<string, Promise<void>>();
   private unsubEnabledWatcher: (() => void) | null = null;
@@ -40,12 +43,15 @@ export class PluginManager {
     storage: StorageManager;
     ui: ShadowUiHost;
     adapter: AiStudioAdapter;
+    health?: HealthMonitor;
   }) {
     this.bus = deps.bus;
     this.bridge = deps.bridge;
     this.storage = deps.storage;
     this.ui = deps.ui;
     this.adapter = deps.adapter;
+    this.health = deps.health ?? new HealthMonitor();
+    this.storage.setHealthMonitor(this.health);
   }
 
   register<TSettings extends Record<string, unknown>>(plugin: PowerpackPlugin<TSettings>): void {
@@ -70,6 +76,10 @@ export class PluginManager {
 
   getStorage(): StorageManager {
     return this.storage;
+  }
+
+  getHealth(): HealthMonitor {
+    return this.health;
   }
 
   resetFloatingPositions(): void {
@@ -151,6 +161,15 @@ export class PluginManager {
       await actionHandler(ctx);
     } catch (err) {
       console.error(`[AI Studio Powerpack] Action error in "${id}":`, err);
+      const formatted = formatDiagnosticError(err);
+      this.health.reportAnomaly({
+        id: `plugin:${id}:action-error`,
+        source: id,
+        category: 'plugin',
+        severity: 'error',
+        message: `Plugin "${id}" action error: ${formatted.message}`,
+        details: formatted.details,
+      });
       this.ui.toast(`Action failed in ${plugin.name}: ${formatErr(err)}`, { level: 'error' });
     } finally {
       ephemeralDisposables?.disposeAll();
@@ -332,6 +351,7 @@ export class PluginManager {
     try {
       await plugin.init(ctx);
       this.runtime.set(id, { id, status: 'active' });
+      this.health.clearAnomaly(`plugin:${id}:lifecycle-error`);
     } catch (err) {
       // Clean up partial init artifacts so failed plugin leaks nothing
       this.active.delete(id);
@@ -359,6 +379,15 @@ export class PluginManager {
       await plugin.dispose();
     } catch (err) {
       console.error(`[AI Studio Powerpack] Error disposing plugin "${id}":`, err);
+      const formatted = formatDiagnosticError(err);
+      this.health.reportAnomaly({
+        id: `plugin:${id}:dispose-error`,
+        source: id,
+        category: 'plugin',
+        severity: 'error',
+        message: `Plugin "${id}" dispose error: ${formatted.message}`,
+        details: formatted.details,
+      });
     } finally {
       // Belt-and-suspenders: force-dispose all tracked timers, observers, listeners, UI slots
       record.disposables.disposeAll();
@@ -479,6 +508,25 @@ export class PluginManager {
       error: (...args) => console.error(prefix, ...args),
     };
 
+    const trackedHealth: HealthMonitorApi = {
+      registerCheck: (def) => {
+        const unsub = this.health.registerCheck(def);
+        return disposables.track(unsub);
+      },
+      reportAnomaly: (input) => this.health.reportAnomaly(input),
+      clearAnomaly: (id) => this.health.clearAnomaly(id),
+      clearAllAnomalies: () => this.health.clearAllAnomalies(),
+      dismissIssue: (id) => this.health.dismissIssue(id),
+      undismissAll: () => this.health.undismissAll(),
+      runAllChecks: () => this.health.runAllChecks(),
+      getSummary: () => this.health.getSummary(),
+      subscribe: (listener) => {
+        const unsub = this.health.subscribe(listener);
+        return disposables.track(unsub);
+      },
+      buildDiagnosticReport: (meta) => this.health.buildDiagnosticReport(meta),
+    };
+
     return {
       pluginId: plugin.id,
       bus: trackedBus,
@@ -488,13 +536,23 @@ export class PluginManager {
       adapter: this.adapter,
       timers: disposables,
       logger,
+      health: trackedHealth,
     };
   }
 
   private recordError(id: string, err: unknown): void {
     const msg = formatErr(err);
+    const formatted = formatDiagnosticError(err);
     console.error(`[AI Studio Powerpack] Plugin "${id}" failed:`, err);
     this.runtime.set(id, { id, status: 'error', errorMessage: msg });
+    this.health.reportAnomaly({
+      id: `plugin:${id}:lifecycle-error`,
+      source: id,
+      category: 'plugin',
+      severity: 'error',
+      message: `Plugin "${id}" failed: ${formatted.message}`,
+      details: formatted.details,
+    });
     this.notifyStatusListeners();
   }
 
