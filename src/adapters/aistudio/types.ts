@@ -237,6 +237,8 @@ export interface AiStudioActions {
   mountModelTurnActionButtons(opts: TurnActionMountOptions): TurnActionMountHandle;
   tagWideChatContainers(root?: Document): () => void;
   clearWideChatContainers(root?: Document): void;
+  applyZenModeTargets(doc?: Document): number;
+  clearZenModeTargets(doc?: Document): void;
 }
 
 export interface AiStudioAdapter {

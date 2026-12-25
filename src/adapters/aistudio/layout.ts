@@ -1,6 +1,7 @@
 import { findLeftSidebar, findPromptTextarea, findRunSettingsPanel } from './selectors';
 
 export const WIDE_CHAT_ATTR = 'data-aispp-wide-chat';
+export const ZEN_HIDE_ATTR = 'data-aispp-zen-hide';
 export type WideChatRole = 'turn' | 'prompt';
 
 export const WIDE_CHAT_CODE_SELECTORS = ['pre', 'ms-code-block'] as const;
@@ -234,4 +235,190 @@ export function tagWideChatContainers(root: Document = document): () => void {
   }
 
   return () => clearWideChatContainers(root);
+}
+
+const ZEN_PROTECTED_SELF_SELECTOR = [
+  'main',
+  '[role="main"]',
+  'header',
+  'ms-prompt-header',
+  'ms-chat-turn',
+  'ms-autoscroll-container',
+  'ms-prompt-box',
+  'ms-prompt-input-wrapper',
+  'ms-chunk-input',
+].join(', ');
+
+const ZEN_PROTECTED_DESCENDANT_SELECTOR = [
+  'main',
+  '[role="main"]',
+  'ms-prompt-header',
+  'ms-chat-turn',
+  'ms-autoscroll-container',
+  'ms-prompt-box',
+  'ms-prompt-input-wrapper',
+  'ms-chunk-input',
+].join(', ');
+
+const ZEN_LEFT_CANDIDATE_SELECTOR = [
+  'ms-navbar',
+  'nav',
+  '[role="navigation"]',
+  'mat-sidenav',
+  'mat-drawer',
+  'aside',
+].join(', ');
+
+const ZEN_LEFT_SHELL_SELECTOR = 'ms-navbar, mat-sidenav, mat-drawer, aside';
+
+const ZEN_RIGHT_CANDIDATE_SELECTOR = [
+  'ms-sliding-right-panel',
+  'ms-right-side-panel',
+  'ms-run-settings',
+  '[role="complementary"]',
+  'aside',
+  'mat-drawer',
+].join(', ');
+
+const ZEN_RIGHT_SHELL_SELECTOR =
+  'ms-sliding-right-panel, ms-right-side-panel, aside, mat-drawer, [role="complementary"]';
+
+function isSafeZenTarget(el: Element | null, doc: Document): el is HTMLElement {
+  if (!(el instanceof HTMLElement)) return false;
+  if (el === doc.body || el === doc.documentElement) return false;
+  if (isOwnUiNode(el)) return false;
+  if (el.matches(ZEN_PROTECTED_SELF_SELECTOR)) return false;
+  if (el.closest('header, ms-prompt-header, ms-chat-turn, ms-autoscroll-container, ms-prompt-box, ms-prompt-input-wrapper')) {
+    return false;
+  }
+  if (el.querySelector(ZEN_PROTECTED_DESCENDANT_SELECTOR)) return false;
+  return true;
+}
+
+function promoteToOuterShell(
+  el: HTMLElement,
+  shellSelector: string,
+  doc: Document
+): HTMLElement {
+  let best = el;
+  let cur = el.parentElement;
+  for (let i = 0; i < 6 && cur && cur !== doc.body; i++) {
+    if (cur.matches(shellSelector) && isSafeZenTarget(cur, doc)) {
+      best = cur;
+    }
+    cur = cur.parentElement;
+  }
+  return best;
+}
+
+function looksLikeLeftSidebar(el: HTMLElement): boolean {
+  if (el.matches('ms-navbar')) return true;
+  const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+  if (aria.includes('breadcrumb')) return false;
+  const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+  const txt = (el.textContent || '').toLowerCase();
+  if (
+    txt.includes('playground') ||
+    txt.includes('history') ||
+    txt.includes('explore') ||
+    txt.includes('my library') ||
+    txt.includes('get api key')
+  ) {
+    return true;
+  }
+  return (
+    (cls.includes('sidebar') || cls.includes('sidenav') || cls.includes('left-nav')) &&
+    !cls.includes('right')
+  );
+}
+
+function looksLikeRightSettingsPanel(el: HTMLElement): boolean {
+  if (el.matches('ms-sliding-right-panel, ms-right-side-panel, ms-run-settings')) {
+    return true;
+  }
+  const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+  const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+  const txt = (el.textContent || '').toLowerCase();
+  if (
+    txt.includes('run settings') ||
+    txt.includes('thinking level') ||
+    txt.includes('temperature') ||
+    txt.includes('model settings')
+  ) {
+    return true;
+  }
+  return (
+    cls.includes('right-panel') ||
+    cls.includes('run-settings') ||
+    aria.includes('run settings') ||
+    aria.includes('settings')
+  );
+}
+
+/**
+ * Safely discovers AI Studio's left navigation sidebar shell and right settings
+ * sidebar shell — never tagging `<main>`, the chat container, or top prompt header —
+ * and marks them with `data-aispp-zen-hide="true"`.
+ *
+ * Returns the number of tagged sidebar shell elements.
+ */
+export function applyZenModeTargets(doc: Document = document): number {
+  const isGlobalDoc = typeof document !== 'undefined' && doc === document;
+  const candidates = new Set<HTMLElement>();
+
+  // 1. Left navigation sidebar shell
+  if (isGlobalDoc) {
+    const left = findLeftSidebar();
+    if (isSafeZenTarget(left, doc)) {
+      candidates.add(promoteToOuterShell(left, ZEN_LEFT_SHELL_SELECTOR, doc));
+    }
+  }
+  doc.querySelectorAll<HTMLElement>(ZEN_LEFT_CANDIDATE_SELECTOR).forEach((el) => {
+    if (!isSafeZenTarget(el, doc)) return;
+    if (looksLikeLeftSidebar(el)) {
+      candidates.add(promoteToOuterShell(el, ZEN_LEFT_SHELL_SELECTOR, doc));
+    }
+  });
+
+  // 2. Right settings sidebar shell
+  if (isGlobalDoc) {
+    const right = findRunSettingsPanel();
+    if (isSafeZenTarget(right, doc)) {
+      candidates.add(promoteToOuterShell(right, ZEN_RIGHT_SHELL_SELECTOR, doc));
+    }
+  }
+  doc.querySelectorAll<HTMLElement>(ZEN_RIGHT_CANDIDATE_SELECTOR).forEach((el) => {
+    if (!isSafeZenTarget(el, doc)) return;
+    if (looksLikeRightSettingsPanel(el)) {
+      candidates.add(promoteToOuterShell(el, ZEN_RIGHT_SHELL_SELECTOR, doc));
+    }
+  });
+
+  // Keep only outermost selected targets (avoid redundant nested tags)
+  const list = Array.from(candidates);
+  const finalTargets = new Set<HTMLElement>(
+    list.filter((el) => !list.some((other) => other !== el && other.contains(el)))
+  );
+
+  // Remove stale attributes from elements no longer targeted
+  doc.querySelectorAll<HTMLElement>(`[${ZEN_HIDE_ATTR}]`).forEach((el) => {
+    if (!finalTargets.has(el)) {
+      el.removeAttribute(ZEN_HIDE_ATTR);
+    }
+  });
+
+  for (const el of finalTargets) {
+    el.setAttribute(ZEN_HIDE_ATTR, 'true');
+  }
+
+  return finalTargets.size;
+}
+
+/**
+ * Strips `data-aispp-zen-hide` cleanly without mutating AI Studio's Angular sidebar state.
+ */
+export function clearZenModeTargets(doc: Document = document): void {
+  doc.querySelectorAll(`[${ZEN_HIDE_ATTR}]`).forEach((el) => {
+    el.removeAttribute(ZEN_HIDE_ATTR);
+  });
 }

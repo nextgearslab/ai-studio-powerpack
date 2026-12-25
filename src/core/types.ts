@@ -218,6 +218,9 @@ export interface QuickActionDef {
   id: string;
   label: string;
   icon?: string;
+  shortcut?: string;
+  pluginId?: string;
+  pluginName?: string;
   onClick: () => void | Promise<void>;
 }
 

@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   WIDE_CHAT_ATTR,
+  ZEN_HIDE_ATTR,
   aistudioAdapter,
+  applyZenModeTargets,
   clearWideChatContainers,
+  clearZenModeTargets,
   tagWideChatContainers,
 } from '../../src/adapters/aistudio';
 import { EventBus } from '../../src/core/event-bus';
@@ -165,6 +168,7 @@ describe('Wide Chat layout discovery and plugin', () => {
   afterEach(() => {
     vi.useRealTimers();
     clearWideChatContainers(document);
+    clearZenModeTargets(document);
     document.getElementById(WIDE_CHAT_STYLE_ID)?.remove();
     document.body.innerHTML = '';
   });
@@ -345,6 +349,103 @@ describe('Wide Chat layout discovery and plugin', () => {
     });
 
     expect(lateWrapper.getAttribute(WIDE_CHAT_ATTR)).toBe('turn');
+
+    await manager.disposeAll();
+    storage.dispose();
+  });
+
+  it('tags left and right sidebar shells in Zen Mode without touching <main>, chat turns, or prompt header', () => {
+    const { outerShell, mainEl, leftNav, runSettings, centerPane, turnWrapper, promptWrapper } =
+      buildMockAiStudioLayout();
+
+    const promptHeader = document.createElement('ms-prompt-header');
+    promptHeader.textContent = 'Sample Prompt Title';
+    mainEl.prepend(promptHeader);
+
+    const rightSlidingShell = document.createElement('ms-sliding-right-panel');
+    runSettings.replaceWith(rightSlidingShell);
+    rightSlidingShell.appendChild(runSettings);
+
+    const taggedCount = applyZenModeTargets(document);
+    expect(taggedCount).toBe(2);
+    expect(leftNav.getAttribute(ZEN_HIDE_ATTR)).toBe('true');
+    expect(rightSlidingShell.getAttribute(ZEN_HIDE_ATTR)).toBe('true');
+
+    // Never tag outer shell, <main>, header, center pane, turns, or prompt box
+    expect(outerShell.hasAttribute(ZEN_HIDE_ATTR)).toBe(false);
+    expect(mainEl.hasAttribute(ZEN_HIDE_ATTR)).toBe(false);
+    expect(promptHeader.hasAttribute(ZEN_HIDE_ATTR)).toBe(false);
+    expect(centerPane.hasAttribute(ZEN_HIDE_ATTR)).toBe(false);
+    expect(turnWrapper.hasAttribute(ZEN_HIDE_ATTR)).toBe(false);
+    expect(promptWrapper.hasAttribute(ZEN_HIDE_ATTR)).toBe(false);
+
+    clearZenModeTargets(document);
+    expect(document.querySelectorAll(`[${ZEN_HIDE_ATTR}]`)).toHaveLength(0);
+  });
+
+  it('toggles Zen Mode via Alt+Z, shows pill badge, and cleans up completely on exit and plugin disable', async () => {
+    const { leftNav, runSettings, mainEl, turnWrapper } = buildMockAiStudioLayout();
+
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const ui = createMockUi();
+    const manager = new PluginManager({
+      bus,
+      bridge: mockBridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+    });
+
+    manager.register(wideChatPlugin);
+    await manager.boot();
+
+    expect(ui.registerQuickAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'wide-chat:toggle-zen-mode',
+        label: 'Toggle Zen Mode (Alt+Z)',
+        icon: '🧘',
+        shortcut: 'Alt+Z',
+      })
+    );
+
+    // Enter Zen Mode via Alt+Z
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', altKey: true, cancelable: true })
+    );
+
+    const styleEl = document.getElementById(WIDE_CHAT_STYLE_ID) as HTMLStyleElement | null;
+    expect(styleEl?.textContent).toContain(`[${ZEN_HIDE_ATTR}="true"]`);
+    expect(leftNav.getAttribute(ZEN_HIDE_ATTR)).toBe('true');
+    expect(runSettings.getAttribute(ZEN_HIDE_ATTR)).toBe('true');
+    expect(mainEl.hasAttribute(ZEN_HIDE_ATTR)).toBe(false);
+    expect(turnWrapper.getAttribute(WIDE_CHAT_ATTR)).toBe('turn');
+    expect(ui.setPillBadge).toHaveBeenCalledWith(
+      'wide-chat:zen-mode',
+      expect.objectContaining({
+        text: 'Zen · Alt+Z',
+        tone: 'neutral',
+      })
+    );
+
+    // Exit Zen Mode via Alt+Z
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', altKey: true, cancelable: true })
+    );
+    expect(document.querySelectorAll(`[${ZEN_HIDE_ATTR}]`)).toHaveLength(0);
+    expect(styleEl?.textContent).not.toContain(`[${ZEN_HIDE_ATTR}="true"]`);
+    expect(ui.setPillBadge).toHaveBeenLastCalledWith('wide-chat:zen-mode', null);
+
+    // Enter Zen Mode again and disable plugin live -> full cleanup
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', altKey: true, cancelable: true })
+    );
+    expect(leftNav.getAttribute(ZEN_HIDE_ATTR)).toBe('true');
+
+    await manager.setEnabled('wide-chat', false);
+    expect(document.querySelectorAll(`[${ZEN_HIDE_ATTR}]`)).toHaveLength(0);
+    expect(document.getElementById(WIDE_CHAT_STYLE_ID)).toBeNull();
+    expect(ui.setPillBadge).toHaveBeenLastCalledWith('wide-chat:zen-mode', null);
 
     await manager.disposeAll();
     storage.dispose();

@@ -82,6 +82,11 @@ export class SettingsDrawer {
     }
   }
 
+  openBackupModal(tab: 'export' | 'import' = 'export'): void {
+    this.close();
+    this.backupModal.open(tab);
+  }
+
   dispose(): void {
     this.unsubStatus?.();
     this.unsubStatus = null;

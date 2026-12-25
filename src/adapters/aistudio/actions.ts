@@ -4,7 +4,12 @@ import {
   isTimestampOrChromeOnly,
   unwrapSingleFencedBlock,
 } from './extraction';
-import { clearWideChatContainers, tagWideChatContainers } from './layout';
+import {
+  applyZenModeTargets,
+  clearWideChatContainers,
+  clearZenModeTargets,
+  tagWideChatContainers,
+} from './layout';
 import {
   extractCleanResponse,
   extractModelIdFromElement,
@@ -1328,4 +1333,6 @@ export const aistudioActions: AiStudioActions = {
   mountModelTurnActionButtons,
   tagWideChatContainers,
   clearWideChatContainers,
+  applyZenModeTargets,
+  clearZenModeTargets,
 };

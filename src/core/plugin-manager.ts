@@ -456,7 +456,12 @@ export class PluginManager {
       },
       registerQuickAction: (def) => {
         const namespaced = `${plugin.id}:${def.id}`;
-        this.ui.registerQuickAction({ ...def, id: namespaced });
+        this.ui.registerQuickAction({
+          ...def,
+          id: namespaced,
+          pluginId: def.pluginId ?? plugin.id,
+          pluginName: def.pluginName ?? plugin.name,
+        });
         disposables.track(() => this.ui.unregisterQuickAction(namespaced));
       },
       unregisterQuickAction: (actionId) => {

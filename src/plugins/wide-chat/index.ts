@@ -2,6 +2,7 @@ import {
   WIDE_CHAT_ATTR,
   WIDE_CHAT_CODE_SELECTORS,
   WIDE_CHAT_PROSE_SELECTORS,
+  ZEN_HIDE_ATTR,
 } from '../../adapters/aistudio/layout';
 import type { PluginContext, PowerpackPlugin } from '../../core/types';
 
@@ -12,6 +13,8 @@ export interface WideChatSettings extends Record<string, unknown> {
 }
 
 export const WIDE_CHAT_STYLE_ID = 'aispp-wide-chat-style';
+const ZEN_QUICK_ACTION_ID = 'toggle-zen-mode';
+const ZEN_BADGE_ID = 'zen-mode';
 export const MIN_CHAT_WIDTH_PERCENT = 60;
 export const MAX_CHAT_WIDTH_PERCENT = 98;
 export const MIN_TEXT_SCALE_PERCENT = 90;
@@ -29,7 +32,7 @@ function clampInt(value: unknown, min: number, max: number, fallback: number): n
   return Math.max(min, Math.min(max, Math.round(num)));
 }
 
-export function buildWideChatCss(settings: WideChatSettings): string {
+export function buildWideChatCss(settings: WideChatSettings, zenMode = false): string {
   const widthPct = clampInt(
     settings.chatWidthPercent,
     MIN_CHAT_WIDTH_PERCENT,
@@ -107,12 +110,26 @@ ${nestedResets.join(',\n')} {
     );
   }
 
+  if (zenMode) {
+    blocks.push(
+      `[${ZEN_HIDE_ATTR}="true"] {
+  display: none !important;
+}`
+    );
+  }
+
   return `${blocks.join('\n\n')}\n`;
+}
+
+function isAltZEvent(e: KeyboardEvent): boolean {
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
+  return e.key.toLowerCase() === 'z' || e.code === 'KeyZ';
 }
 
 class WideChatController {
   private ctx: PluginContext<WideChatSettings> | null = null;
   private settings: WideChatSettings = { ...DEFAULT_WIDE_CHAT_SETTINGS };
+  private zenMode = false;
   private styleEl: HTMLStyleElement | null = null;
   private observer: MutationObserver | null = null;
   private scanTimerId = -1;
@@ -121,9 +138,32 @@ class WideChatController {
 
   async init(ctx: PluginContext<WideChatSettings>): Promise<void> {
     this.ctx = ctx;
+    this.zenMode = false;
     this.settings = await ctx.storage.getSettings();
 
     this.applyStyle();
+
+    ctx.ui.registerQuickAction({
+      id: ZEN_QUICK_ACTION_ID,
+      label: 'Toggle Zen Mode (Alt+Z)',
+      icon: '🧘',
+      shortcut: 'Alt+Z',
+      onClick: () => {
+        this.toggleZenMode();
+      },
+    });
+
+    ctx.timers.addEventListener(
+      window,
+      'keydown',
+      (e: KeyboardEvent) => {
+        if (!isAltZEvent(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.toggleZenMode();
+      },
+      true
+    );
 
     ctx.bus.on('route:change', () => {
       this.scanNow();
@@ -193,6 +233,10 @@ class WideChatController {
       this.observer.disconnect();
       this.observer = null;
     }
+    this.zenMode = false;
+    this.ctx?.ui.setPillBadge(ZEN_BADGE_ID, null);
+    this.ctx?.ui.unregisterQuickAction(ZEN_QUICK_ACTION_ID);
+    this.ctx?.adapter.actions.clearZenModeTargets(document);
     this.removeStyle();
     if (this.cleanupTags) {
       this.cleanupTags();
@@ -203,8 +247,35 @@ class WideChatController {
     this.ctx = null;
   }
 
+  toggleZenMode(): void {
+    this.setZenMode(!this.zenMode);
+  }
+
+  setZenMode(enabled: boolean): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    this.zenMode = enabled;
+    this.applyStyle();
+
+    if (enabled) {
+      ctx.adapter.actions.applyZenModeTargets(document);
+      this.scanNow();
+      ctx.ui.setPillBadge(ZEN_BADGE_ID, {
+        text: 'Zen · Alt+Z',
+        title: 'Exit Zen Mode (Alt+Z)',
+        tone: 'neutral',
+        onClick: () => this.setZenMode(false),
+      });
+    } else {
+      ctx.adapter.actions.clearZenModeTargets(document);
+      ctx.ui.setPillBadge(ZEN_BADGE_ID, null);
+      this.scanNow();
+    }
+  }
+
   private applyStyle(): void {
-    const css = buildWideChatCss(this.settings);
+    const css = buildWideChatCss(this.settings, this.zenMode);
     if (this.styleEl && document.contains(this.styleEl)) {
       this.styleEl.textContent = css;
       return;
@@ -223,7 +294,7 @@ class WideChatController {
       if (!target) return;
       const style = document.createElement('style');
       style.id = WIDE_CHAT_STYLE_ID;
-      style.textContent = buildWideChatCss(this.settings);
+      style.textContent = buildWideChatCss(this.settings, this.zenMode);
       target.appendChild(style);
       this.styleEl = style;
     };
@@ -243,6 +314,9 @@ class WideChatController {
 
   private scanNow(): void {
     if (!this.ctx) return;
+    if (this.zenMode) {
+      this.ctx.adapter.actions.applyZenModeTargets(document);
+    }
     this.cleanupTags = this.ctx.adapter.actions.tagWideChatContainers(document);
   }
 

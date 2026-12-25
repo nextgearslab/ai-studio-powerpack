@@ -57,6 +57,7 @@ export class ShadowHostManager implements ShadowUiHost {
   private readonly dialogs = new Map<string, HTMLDialogElement>();
   private onOpenSettingsCb: ((pluginId?: string) => void) | null = null;
   private onCloseSettingsCb: (() => void) | null = null;
+  private onOpenCommandPaletteCb: (() => void) | null = null;
   private launcherPos: EdgePosition | null = null;
   private unbindResize: (() => void) | null = null;
   private unbindToolbarResize: (() => void) | null = null;
@@ -78,6 +79,15 @@ export class ShadowHostManager implements ShadowUiHost {
   }): void {
     this.onOpenSettingsCb = handlers.open;
     this.onCloseSettingsCb = handlers.close;
+  }
+
+  setCommandPaletteHandler(handler: (() => void) | null): void {
+    this.onOpenCommandPaletteCb = handler;
+    this.syncQuickActionsUi();
+  }
+
+  getQuickActions(): QuickActionDef[] {
+    return Array.from(this.quickActions.values());
   }
 
   async mount(): Promise<void> {
@@ -156,7 +166,7 @@ export class ShadowHostManager implements ShadowUiHost {
           'aria-label': 'Powerpack quick actions',
           'aria-haspopup': 'menu',
           'aria-expanded': 'false',
-          hidden: this.quickActions.size === 0,
+          hidden: !this.hasQuickMenuItems(),
           onClick: (e: Event) => {
             e.stopPropagation();
             this.toggleQuickMenu();
@@ -332,7 +342,7 @@ export class ShadowHostManager implements ShadowUiHost {
 
   unregisterQuickAction(id: string): void {
     if (!this.quickActions.delete(id)) return;
-    if (this.quickActions.size === 0 && this.quickMenuOpen) {
+    if (!this.hasQuickMenuItems() && this.quickMenuOpen) {
       this.closeQuickMenu(false);
     }
     this.syncQuickActionsUi();
@@ -606,9 +616,13 @@ export class ShadowHostManager implements ShadowUiHost {
     handle.addEventListener('pointercancel', (e) => finishDrag(e, true));
   }
 
+  private hasQuickMenuItems(): boolean {
+    return Boolean(this.onOpenCommandPaletteCb) || this.quickActions.size > 0;
+  }
+
   private syncQuickActionsUi(): void {
     if (this.quickActionsBtn) {
-      this.quickActionsBtn.hidden = this.quickActions.size === 0;
+      this.quickActionsBtn.hidden = !this.hasQuickMenuItems();
     }
     this.renderQuickMenu();
     if (this.quickMenuOpen) {
@@ -619,6 +633,31 @@ export class ShadowHostManager implements ShadowUiHost {
   private renderQuickMenu(): void {
     if (!this.quickMenuEl) return;
     clearChildren(this.quickMenuEl);
+
+    if (this.onOpenCommandPaletteCb) {
+      const openPalette = this.onOpenCommandPaletteCb;
+      const paletteItem = h(
+        'button',
+        {
+          type: 'button',
+          role: 'menuitem',
+          className: 'aispp-quick-item',
+          tabIndex: -1,
+          onClick: () => {
+            this.closeQuickMenu(false);
+            openPalette();
+          },
+        },
+        h('span', { className: 'aispp-quick-item-icon', 'aria-hidden': 'true' }, '⌘'),
+        h('span', { className: 'aispp-quick-item-label' }, 'Command Palette (Alt+K)')
+      );
+      this.quickMenuEl.appendChild(paletteItem);
+      if (this.quickActions.size > 0) {
+        this.quickMenuEl.appendChild(
+          h('div', { className: 'aispp-quick-divider', role: 'separator' })
+        );
+      }
+    }
 
     for (const def of this.quickActions.values()) {
       const item = h(
@@ -681,7 +720,7 @@ export class ShadowHostManager implements ShadowUiHost {
   }
 
   private openQuickMenu(focusTarget: 'first' | 'last'): void {
-    if (!this.quickMenuEl || !this.quickActionsBtn || this.quickActions.size === 0) return;
+    if (!this.quickMenuEl || !this.quickActionsBtn || !this.hasQuickMenuItems()) return;
     this.renderQuickMenu();
     this.quickMenuOpen = true;
     this.quickMenuEl.hidden = false;

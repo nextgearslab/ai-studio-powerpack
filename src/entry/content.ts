@@ -18,6 +18,7 @@ import {
   type MainWorldFlags,
   type PowerpackPlugin,
 } from '../core/types';
+import { CommandPalette } from '../core/ui/command-palette';
 import { HealthDiagnosticsModal } from '../core/ui/health-modal';
 import { SettingsDrawer } from '../core/ui/settings-drawer';
 import { ShadowHostManager } from '../core/ui/shadow-host';
@@ -220,6 +221,13 @@ async function bootstrap(): Promise<void> {
   const drawer = new SettingsDrawer(manager, ui, {
     onOpenHealth: () => healthModal.open(),
   });
+  const commandPalette = new CommandPalette({
+    manager,
+    ui,
+    onOpenHealth: () => healthModal.open(),
+    onOpenBackup: () => drawer.openBackupModal('export'),
+  });
+  commandPalette.mount();
   await ui.mount();
   syncHealthPillBadge(health.getSummary());
 

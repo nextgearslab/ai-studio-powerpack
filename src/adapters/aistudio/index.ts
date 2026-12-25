@@ -23,7 +23,10 @@ export {
   WIDE_CHAT_ATTR,
   WIDE_CHAT_CODE_SELECTORS,
   WIDE_CHAT_PROSE_SELECTORS,
+  ZEN_HIDE_ATTR,
+  applyZenModeTargets,
   clearWideChatContainers,
+  clearZenModeTargets,
   tagWideChatContainers,
   type WideChatRole,
 } from './layout';
