@@ -385,10 +385,17 @@ export function isGenerating(): boolean {
   if (!runBtn) return false;
   const txt = (runBtn.textContent || '').trim().toLowerCase();
   const aria = (runBtn.getAttribute('aria-label') || '').toLowerCase();
-  const cls = (runBtn.className || '').toLowerCase();
+  const tooltip = [runBtn.getAttribute('title'), runBtn.getAttribute('mattooltip')]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  const cls = (typeof runBtn.className === 'string' ? runBtn.className : '').toLowerCase();
+  const meta = `${txt} ${aria} ${tooltip}`;
+  if (/stop\s+(speech|recording|listening|audio)/.test(meta)) return false;
   return (
     txt.includes('stop') ||
     aria.includes('stop') ||
+    tooltip.includes('stop') ||
     cls.includes('stoppable') ||
     cls.includes('running')
   );
@@ -1174,6 +1181,23 @@ export function findModelTurnActionBar(turnEl: Element | null): HTMLElement | nu
   }
 
   return null;
+}
+
+/**
+ * Returns true only once a model turn's completed bottom action footer row is mounted
+ * (containing native `thumb_up` / `thumb_down` / `more_vert` / `content_copy` controls,
+ * never an empty mid-stream footer placeholder, code-block copy bar, or floating side menu).
+ */
+export function hasCompletedModelTurnFooter(turnEl: Element | null): boolean {
+  if (!turnEl || isOwnUiNode(turnEl)) return false;
+  const bar = findModelTurnActionBar(turnEl);
+  if (!bar) return false;
+  if (hasFeedbackButtons(bar)) return true;
+  const nativeBtns = getNativeButtonsIn(bar);
+  return nativeBtns.some((btn) => {
+    const meta = getButtonActionMeta(btn);
+    return FOOTER_NON_FEEDBACK_RE.test(meta) || meta === '⋮';
+  });
 }
 
 export function extractCleanResponse(
@@ -1989,6 +2013,7 @@ export const aistudioSelectors: AiStudioSelectors = {
   findModelTurns,
   findUserTurns,
   findModelTurnActionBar,
+  hasCompletedModelTurnFooter,
   extractCleanResponse,
   extractReadableTurnText,
   extractResponseMarkdown,

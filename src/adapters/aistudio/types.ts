@@ -61,8 +61,13 @@ export interface SubmitPromptOptions {
 export interface WaitForStreamOptions {
   timeoutMs?: number;
   settleMs?: number;
+  footerFallbackMs?: number;
   startTimeoutMs?: number;
+  pollIntervalMs?: number;
   skipCodeBlocks?: boolean;
+  initialTurnCount?: number;
+  initialLastTurnEl?: Element | null;
+  shouldInterrupt?: (turnEl: Element | null) => boolean;
   signal?: AbortSignal;
 }
 
@@ -177,6 +182,7 @@ export interface AiStudioSelectors {
   findModelTurns(): Element[];
   findUserTurns(): Element[];
   findModelTurnActionBar(turnEl: Element | null): HTMLElement | null;
+  hasCompletedModelTurnFooter(turnEl: Element | null): boolean;
   extractCleanResponse(turnEl: Element | null, opts?: CleanResponseOptions): string;
   extractReadableTurnText(turnEl: Element | null, opts?: ReadableTurnTextOptions): ReadableTurnTextResult;
   extractResponseMarkdown(turnEl: Element | null): string;

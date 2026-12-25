@@ -33,9 +33,12 @@ import {
   DEFAULT_RENAME_PREFIX,
   DRAFT_GUARD_SETTLE_MS,
   PENDING_HANDOFF_KEY,
+  POST_EXTRACT_VERIFY_MS,
   RENAME_SAVE_WAIT_TIMEOUT_MS,
   SAVE_SETTLE_MS,
   SAVE_WAIT_TIMEOUT_MS,
+  STREAM_FOOTER_FALLBACK_MS,
+  STREAM_SETTLE_MS,
   appendHandoffHistory,
   consumePendingHandoff,
   isPendingHandoffValid,
@@ -242,6 +245,7 @@ class HandoffWorkflowController {
 
   private rpcCaptureActive = false;
   private rpcCapturedRawText = '';
+  private sawGenerateComplete = false;
   private saveWaitActive = false;
   private sawSaveAfterGenerate = false;
   private waitingForSave = false;
@@ -267,6 +271,7 @@ class HandoffWorkflowController {
     this.selectedTemplate = this.settings.defaultTemplate;
     this.rpcCaptureActive = false;
     this.rpcCapturedRawText = '';
+    this.sawGenerateComplete = false;
     this.saveWaitActive = false;
     this.sawSaveAfterGenerate = false;
     this.waitingForSave = false;
@@ -336,6 +341,7 @@ class HandoffWorkflowController {
     // Capture raw response payload and Drive autosave completion from network hooks
     ctx.bus.on('net:rpc-complete', (ev) => {
       if (ev.kind === 'generate') {
+        this.sawGenerateComplete = true;
         if (this.saveWaitActive && !this.waitingForSave) {
           // Ignore any earlier UpdatePrompt triggered for the outgoing user message
           this.sawSaveAfterGenerate = false;
@@ -355,7 +361,9 @@ class HandoffWorkflowController {
           this.saveWaitResolve?.('saved');
           return;
         }
-        if (this.saveWaitActive) {
+        // Ignore early UpdatePrompt autosaves fired right after submit or during active streaming;
+        // only count saves that complete after generation finishes or once Step 4 save-wait begins.
+        if (this.saveWaitActive && (this.sawGenerateComplete || this.waitingForSave)) {
           this.sawSaveAfterGenerate = true;
           this.saveWaitResolve?.('saved');
         }
@@ -528,6 +536,7 @@ class HandoffWorkflowController {
     this.limitActionBusy = false;
     this.rpcCaptureActive = false;
     this.rpcCapturedRawText = '';
+    this.sawGenerateComplete = false;
     this.saveWaitActive = false;
     this.sawSaveAfterGenerate = false;
     this.waitingForSave = false;
@@ -1933,8 +1942,20 @@ class HandoffWorkflowController {
     if (!run || ac.signal.aborted) return;
 
     const turnsBefore = ctx.adapter.actions.getModelTurns();
-    run.initialTurnCount = turnsBefore.length;
-    run.initialLastTurnEl = turnsBefore.length > 0 ? turnsBefore[turnsBefore.length - 1] : null;
+    const rerunReplacesLast =
+      Boolean(run.lastFailedTurnEl) &&
+      turnsBefore.length > 0 &&
+      turnsBefore[turnsBefore.length - 1] === run.lastFailedTurnEl;
+    run.initialTurnCount = rerunReplacesLast
+      ? Math.max(0, turnsBefore.length - 1)
+      : turnsBefore.length;
+    run.initialLastTurnEl = rerunReplacesLast
+      ? turnsBefore.length >= 2
+        ? turnsBefore[turnsBefore.length - 2]
+        : null
+      : turnsBefore.length > 0
+        ? turnsBefore[turnsBefore.length - 1]
+        : null;
     run.limitHit = null;
     run.inLimitRecovery = false;
 
@@ -1943,6 +1964,7 @@ class HandoffWorkflowController {
 
     this.rpcCapturedRawText = '';
     this.rpcCaptureActive = true;
+    this.sawGenerateComplete = false;
     this.saveWaitActive = true;
     this.sawSaveAfterGenerate = false;
     this.waitingForSave = false;
@@ -2040,6 +2062,7 @@ class HandoffWorkflowController {
     this.activeRun = null;
     this.limitActionBusy = false;
     this.rpcCaptureActive = false;
+    this.sawGenerateComplete = false;
     this.saveWaitActive = false;
     this.waitingForSave = false;
     this.renameSaveWaitActive = false;
@@ -2282,6 +2305,7 @@ class HandoffWorkflowController {
       this.showProgressPanel(1);
       this.rpcCapturedRawText = '';
       this.rpcCaptureActive = true;
+      this.sawGenerateComplete = false;
       this.saveWaitActive = true;
       this.sawSaveAfterGenerate = false;
       this.waitingForSave = false;
@@ -2327,6 +2351,7 @@ class HandoffWorkflowController {
     this.renameAbort?.abort();
     this.renameAbort = null;
     this.rpcCaptureActive = false;
+    this.sawGenerateComplete = false;
     this.saveWaitActive = false;
     this.waitingForSave = false;
     this.renameSaveWaitActive = false;
@@ -2355,80 +2380,171 @@ class HandoffWorkflowController {
 
     let keepPanelVisible = false;
 
+    const resolveLatestNewTurn = (preferred: Element | null): Element | null => {
+      if (preferred) return preferred;
+      const turns = ctx.adapter.actions.getModelTurns();
+      if (turns.length === 0) return null;
+      const latest = turns[turns.length - 1];
+      if (turns.length > run.initialTurnCount || latest !== run.initialLastTurnEl) {
+        return latest;
+      }
+      return null;
+    };
+
+    const readTurnTextSnapshot = (turnEl: Element | null): string => {
+      if (!turnEl) return '';
+      if (typeof ctx.adapter.selectors.extractResponseMarkdown === 'function') {
+        return ctx.adapter.selectors.extractResponseMarkdown(turnEl);
+      }
+      if (typeof ctx.adapter.selectors.extractCleanResponse === 'function') {
+        return ctx.adapter.selectors.extractCleanResponse(turnEl, { raw: true });
+      }
+      return '';
+    };
+
+    const deadlineMs = Date.now() + run.timeoutMs;
+    const maxExtractAttempts = 5;
+
     try {
-      // Step 2: Wait for stream completion (interruptible immediately by quota:limit-hit)
-      this.showProgressPanel(2);
+      let brief = '';
+      let streamRes: { completed: boolean; turnEl: Element | null; text: string } = {
+        completed: false,
+        turnEl: null,
+        text: '',
+      };
 
-      const stepAc = ctx.timers.createAbortController();
-      this.stepAbort = stepAc;
-      const forwardAbort = () => stepAc.abort();
-      signal.addEventListener('abort', forwardAbort, { once: true });
+      for (let attempt = 0; attempt < maxExtractAttempts; attempt++) {
+        const remainingTimeoutMs = Math.max(1000, deadlineMs - Date.now());
+        this.rpcCaptureActive = true;
 
-      let streamRes: { completed: boolean; turnEl: Element | null; text: string };
-      try {
-        // If a quota limit already arrived before wait began, skip straight to limit handling
-        if (run.limitHit) {
-          streamRes = { completed: false, turnEl: null, text: '' };
-        } else {
-          streamRes = await ctx.adapter.actions.waitForStreamComplete({
-            timeoutMs: run.timeoutMs,
-            signal: stepAc.signal,
+        // Step 2: Wait for stream completion (interruptible immediately by quota:limit-hit)
+        this.showProgressPanel(2);
+
+        const stepAc = ctx.timers.createAbortController();
+        this.stepAbort = stepAc;
+        const forwardAbort = () => stepAc.abort();
+        signal.addEventListener('abort', forwardAbort, { once: true });
+
+        try {
+          // If a quota limit already arrived before wait began, skip straight to limit handling
+          if (run.limitHit) {
+            streamRes = { completed: false, turnEl: null, text: '' };
+          } else {
+            streamRes = await ctx.adapter.actions.waitForStreamComplete({
+              timeoutMs: remainingTimeoutMs,
+              settleMs: STREAM_SETTLE_MS,
+              footerFallbackMs: STREAM_FOOTER_FALLBACK_MS,
+              initialTurnCount: run.initialTurnCount,
+              initialLastTurnEl: run.initialLastTurnEl,
+              shouldInterrupt: (turnEl) => Boolean(run.limitHit || this.detectFreshLimitHit(turnEl)),
+              signal: stepAc.signal,
+            });
+          }
+        } finally {
+          signal.removeEventListener('abort', forwardAbort);
+          if (this.stepAbort === stepAc) {
+            this.stepAbort = null;
+          }
+        }
+
+        if (signal.aborted) return;
+
+        // If a transient rate-limit fired first, allow a brief 200ms beat for a simultaneous daily toast/modal to upgrade it
+        if (run.limitHit && run.limitHit.kind !== 'daily') {
+          const okWait = await abortableDelay(ctx, 200, signal);
+          if (!okWait || signal.aborted) return;
+        }
+
+        // Check for quota/rate-limit or error-only turn BEFORE extraction
+        const preExtractLimit = this.detectFreshLimitHit(streamRes.turnEl);
+        if (preExtractLimit) {
+          keepPanelVisible = true;
+          this.rpcCaptureActive = false;
+          this.saveWaitActive = false;
+          await this.showLimitHitState(preExtractLimit);
+          return;
+        }
+
+        if (!streamRes.completed) {
+          ctx.ui.toast(
+            'Handoff generation timed out before completing. Stayed in this chat.',
+            { level: 'warn', durationMs: 4500 }
+          );
+          return;
+        }
+
+        // Step 3: Extract clean handoff brief, sanity-check, best-effort copy, save to last-5 history
+        this.showProgressPanel(3);
+        // Give an in-flight net:rpc-complete event a brief window to arrive after DOM settles
+        const rpcWaitStart = Date.now();
+        while (!this.rpcCapturedRawText && !run.limitHit && Date.now() - rpcWaitStart < 600) {
+          const okDelay = await abortableDelay(ctx, 100, signal);
+          if (!okDelay || signal.aborted) return;
+        }
+
+        const lateLimit = this.detectFreshLimitHit(streamRes.turnEl);
+        if (lateLimit) {
+          keepPanelVisible = true;
+          this.rpcCaptureActive = false;
+          this.saveWaitActive = false;
+          await this.showLimitHitState(lateLimit);
+          return;
+        }
+
+        const extractedTurn = resolveLatestNewTurn(streamRes.turnEl);
+        const beforeDomText = readTurnTextSnapshot(extractedTurn);
+        const beforeRpcLen = this.rpcCapturedRawText.length;
+
+        brief = ctx.adapter.actions.getLastResponseMarkdown({
+          preferredRawMarkdown: this.rpcCapturedRawText,
+        });
+        const beforeBriefLen = brief.length;
+
+        // Final 400ms post-extraction re-check: verify generation is still idle and text did not grow
+        const hasLiveVerifySignals =
+          typeof ctx.adapter.selectors.isGenerating === 'function' || extractedTurn !== null;
+        if (hasLiveVerifySignals) {
+          let sawActiveDuringVerify = ctx.adapter.selectors.isGenerating?.() === true;
+          if (!sawActiveDuringVerify) {
+            const halfWait = Math.floor(POST_EXTRACT_VERIFY_MS / 2);
+            const okHalf = await abortableDelay(ctx, halfWait, signal);
+            if (!okHalf || signal.aborted) return;
+            if (ctx.adapter.selectors.isGenerating?.() === true) {
+              sawActiveDuringVerify = true;
+            } else {
+              const okRest = await abortableDelay(ctx, POST_EXTRACT_VERIFY_MS - halfWait, signal);
+              if (!okRest || signal.aborted) return;
+              if (ctx.adapter.selectors.isGenerating?.() === true) {
+                sawActiveDuringVerify = true;
+              }
+            }
+          }
+
+          if (signal.aborted) return;
+
+          const afterTurn = resolveLatestNewTurn(null) ?? extractedTurn;
+          const afterDomText = readTurnTextSnapshot(afterTurn);
+          const afterBrief = ctx.adapter.actions.getLastResponseMarkdown({
+            preferredRawMarkdown: this.rpcCapturedRawText,
           });
+          const textGrew =
+            afterDomText.length > beforeDomText.length ||
+            afterBrief.length > beforeBriefLen ||
+            this.rpcCapturedRawText.length > beforeRpcLen ||
+            (afterTurn !== null && extractedTurn !== null && afterTurn !== extractedTurn);
+
+          if ((sawActiveDuringVerify || textGrew) && attempt + 1 < maxExtractAttempts && Date.now() < deadlineMs) {
+            ctx.logger.info(
+              'Handoff post-extraction re-check detected active streaming or text growth — waiting to re-extract.'
+            );
+            continue;
+          }
+          brief = afterBrief;
         }
-      } finally {
-        signal.removeEventListener('abort', forwardAbort);
-        if (this.stepAbort === stepAc) {
-          this.stepAbort = null;
-        }
+
+        break;
       }
 
-      if (signal.aborted) return;
-
-      // If a transient rate-limit fired first, allow a brief 200ms beat for a simultaneous daily toast/modal to upgrade it
-      if (run.limitHit && run.limitHit.kind !== 'daily') {
-        const okWait = await abortableDelay(ctx, 200, signal);
-        if (!okWait || signal.aborted) return;
-      }
-
-      // Check for quota/rate-limit or error-only turn BEFORE extraction
-      const preExtractLimit = this.detectFreshLimitHit(streamRes.turnEl);
-      if (preExtractLimit) {
-        keepPanelVisible = true;
-        this.rpcCaptureActive = false;
-        this.saveWaitActive = false;
-        await this.showLimitHitState(preExtractLimit);
-        return;
-      }
-
-      if (!streamRes.completed) {
-        ctx.ui.toast(
-          'Handoff generation timed out before completing. Stayed in this chat.',
-          { level: 'warn', durationMs: 4500 }
-        );
-        return;
-      }
-
-      // Step 3: Extract clean handoff brief, sanity-check, best-effort copy, save to last-5 history
-      this.showProgressPanel(3);
-      // Give an in-flight net:rpc-complete event a brief window to arrive after DOM settles
-      const rpcWaitStart = Date.now();
-      while (!this.rpcCapturedRawText && !run.limitHit && Date.now() - rpcWaitStart < 600) {
-        const okDelay = await abortableDelay(ctx, 100, signal);
-        if (!okDelay || signal.aborted) return;
-      }
-
-      const lateLimit = this.detectFreshLimitHit(streamRes.turnEl);
-      if (lateLimit) {
-        keepPanelVisible = true;
-        this.rpcCaptureActive = false;
-        this.saveWaitActive = false;
-        await this.showLimitHitState(lateLimit);
-        return;
-      }
-
-      const brief = ctx.adapter.actions.getLastResponseMarkdown({
-        preferredRawMarkdown: this.rpcCapturedRawText,
-      });
       this.rpcCaptureActive = false;
 
       const check = validateHandoffBrief(brief);
@@ -2577,7 +2693,8 @@ class HandoffWorkflowController {
         (await ctx.adapter.actions.waitForPromptTextarea(3000, signal));
       if (!freshTa || signal.aborted) return;
 
-      const injected = await ctx.adapter.actions.setPromptText(pending.text, {
+      const expectedText = pending.text.replace(/\r\n/g, '\n');
+      const injected = await ctx.adapter.actions.setPromptText(expectedText, {
         el: freshTa,
         focus: true,
       });
@@ -2587,6 +2704,34 @@ class HandoffWorkflowController {
           durationMs: 4500,
         });
         return;
+      }
+
+      // Verify full textarea injection integrity before proceeding / auto-sending;
+      // re-set once if Angular hydration dropped or clipped the pasted brief.
+      if (typeof ctx.adapter.actions.readPromptText === 'function') {
+        let liveTa = ctx.adapter.selectors.findPromptTextarea() ?? freshTa;
+        let actualText = ctx.adapter.actions.readPromptText(liveTa).replace(/\r\n/g, '\n');
+        if (actualText.length !== expectedText.length) {
+          const okRetryWait = await abortableDelay(ctx, 120, signal);
+          if (!okRetryWait || signal.aborted) return;
+          liveTa = ctx.adapter.selectors.findPromptTextarea() ?? liveTa;
+          await ctx.adapter.actions.setPromptText(expectedText, {
+            el: liveTa,
+            focus: true,
+          });
+          actualText = ctx.adapter.actions.readPromptText(liveTa).replace(/\r\n/g, '\n');
+          if (actualText.length !== expectedText.length) {
+            ctx.logger.warn('Handoff brief injection length mismatch after retry:', {
+              expected: expectedText.length,
+              actual: actualText.length,
+            });
+            ctx.ui.toast(
+              'Handoff brief injection was clipped — copy the full brief from Recent Handoffs before sending.',
+              { level: 'warn', durationMs: 5500 }
+            );
+            return;
+          }
+        }
       }
 
       if (pending.autoSend) {

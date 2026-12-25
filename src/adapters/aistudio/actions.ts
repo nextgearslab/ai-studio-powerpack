@@ -30,6 +30,8 @@ import {
   getCleanSidebarLabel,
   getSidebarItemCandidates,
   getToggleState,
+  hasCompletedModelTurnFooter,
+  inspectTurnError,
   isGenerating,
   isNewChatPath,
   normalizeModelId,
@@ -283,61 +285,127 @@ export async function waitForStreamComplete(
   opts: WaitForStreamOptions = {}
 ): Promise<StreamCompleteResult> {
   const timeoutMs = opts.timeoutMs ?? 180_000;
-  const settleMs = opts.settleMs ?? 850;
-  const startTimeoutMs = opts.startTimeoutMs ?? 12_000;
+  const settleMs = Math.max(0, opts.settleMs ?? 1_500);
+  const footerFallbackMs = Math.max(settleMs, opts.footerFallbackMs ?? 5_000);
+  const pollIntervalMs = Math.max(20, opts.pollIntervalMs ?? 150);
   const signal = opts.signal;
 
+  if (signal?.aborted) return { completed: false, turnEl: null, text: '' };
+
   const startTime = Date.now();
-  const initialTurnCount = findModelTurns().length;
-  let sawGenerating = isGenerating();
+  const initialTurns = findModelTurns();
+  const initialTurnCount = opts.initialTurnCount ?? initialTurns.length;
+  const initialLastTurnEl =
+    opts.initialLastTurnEl !== undefined
+      ? opts.initialLastTurnEl
+      : initialTurns.length > 0
+        ? initialTurns[initialTurns.length - 1]
+        : null;
 
-  // Wait briefly for streaming to start if not already generating
-  if (!sawGenerating) {
-    while (Date.now() - startTime < startTimeoutMs) {
-      if (signal?.aborted) return { completed: false, turnEl: null, text: '' };
-      if (isGenerating()) {
-        sawGenerating = true;
-        break;
-      }
-      if (findModelTurns().length > initialTurnCount) {
-        break;
-      }
-      await sleep(150, signal);
+  const getNewModelTurn = (): Element | null => {
+    const turns = findModelTurns();
+    if (turns.length === 0) return null;
+    const latest = turns[turns.length - 1];
+    if (turns.length > initialTurnCount) return latest;
+    if (initialLastTurnEl !== null && latest !== initialLastTurnEl) return latest;
+    return null;
+  };
+
+  const readReplyText = (turnEl: Element): string => {
+    if (opts.skipCodeBlocks) {
+      return extractCleanResponse(turnEl, { skipCodeBlocks: true, raw: true });
     }
-  }
+    return (
+      extractResponseMarkdown(turnEl) ||
+      extractCleanResponse(turnEl, { skipCodeBlocks: false, raw: true })
+    );
+  };
 
-  // Wait until generation stops and stays stopped for `settleMs`
-  let idleSince: number | null = isGenerating() ? null : Date.now();
+  let trackedTurnEl: Element | null = null;
+  let lastText = '';
+  let lastTextLen = 0;
+  let stableSince: number | null = null;
+
   while (Date.now() - startTime < timeoutMs) {
     if (signal?.aborted) return { completed: false, turnEl: null, text: '' };
-    if (isGenerating()) {
-      sawGenerating = true;
-      idleSince = null;
-    } else {
-      if (idleSince === null) idleSince = Date.now();
-      if (Date.now() - idleSince >= settleMs) {
-        const turns = findModelTurns();
-        const turnEl = turns.length > 0 ? turns[turns.length - 1] : null;
-        const text = extractCleanResponse(turnEl, {
+
+    const newTurn = getNewModelTurn();
+    if (opts.shouldInterrupt?.(newTurn)) {
+      return { completed: false, turnEl: newTurn, text: '' };
+    }
+
+    const generating = isGenerating();
+
+    // Exit early on a real inline turn error when generation is no longer active
+    if (!generating && newTurn && inspectTurnError(newTurn)?.isError) {
+      return {
+        completed: true,
+        turnEl: newTurn,
+        text: extractCleanResponse(newTurn, {
           skipCodeBlocks: opts.skipCodeBlocks ?? false,
           raw: true,
-        });
-        return {
-          completed: sawGenerating || turns.length > initialTurnCount,
-          turnEl,
-          text,
-        };
+        }),
+      };
+    }
+
+    if (generating) {
+      stableSince = null;
+      if (newTurn) {
+        const currentText = readReplyText(newTurn);
+        trackedTurnEl = newTurn;
+        lastText = currentText;
+        lastTextLen = currentText.length;
+      }
+    } else if (!newTurn) {
+      stableSince = null;
+      trackedTurnEl = null;
+      lastText = '';
+      lastTextLen = 0;
+    } else {
+      const currentText = readReplyText(newTurn);
+      if (currentText.length === 0) {
+        // Still thinking (ms-thought-chunk only) or empty turn placeholder
+        stableSince = null;
+        trackedTurnEl = newTurn;
+        lastText = '';
+        lastTextLen = 0;
+      } else if (
+        newTurn !== trackedTurnEl ||
+        currentText.length !== lastTextLen ||
+        currentText !== lastText
+      ) {
+        // Text grew or changed by even 1 char -> reset stability timer immediately
+        trackedTurnEl = newTurn;
+        lastText = currentText;
+        lastTextLen = currentText.length;
+        stableSince = Date.now();
+      } else {
+        if (stableSince === null) {
+          stableSince = Date.now();
+        }
+        const stableForMs = Date.now() - stableSince;
+        const hasFooter = hasCompletedModelTurnFooter(newTurn);
+        if (
+          (hasFooter && stableForMs >= settleMs) ||
+          (!hasFooter && stableForMs >= footerFallbackMs)
+        ) {
+          return {
+            completed: true,
+            turnEl: newTurn,
+            text: currentText,
+          };
+        }
       }
     }
-    await sleep(180, signal);
+
+    await sleep(pollIntervalMs, signal);
   }
 
-  const turns = findModelTurns();
-  const turnEl = turns.length > 0 ? turns[turns.length - 1] : null;
+  const finalTurn = getNewModelTurn();
   return {
     completed: false,
-    turnEl,
-    text: extractCleanResponse(turnEl, { skipCodeBlocks: opts.skipCodeBlocks ?? false, raw: true }),
+    turnEl: finalTurn,
+    text: finalTurn ? readReplyText(finalTurn) : '',
   };
 }
 
@@ -366,7 +434,7 @@ export function getLastResponseMarkdown(
     if (
       unwrappedRpc &&
       !isTimestampOrChromeOnly(unwrappedRpc) &&
-      (domMd.length === 0 || isTimestampOrChromeOnly(domMd) || unwrappedRpc.length >= domMd.length * 0.4)
+      (domMd.length === 0 || isTimestampOrChromeOnly(domMd) || unwrappedRpc.length >= domMd.length * 0.85)
     ) {
       return unwrappedRpc;
     }

@@ -256,6 +256,14 @@ export function stripResponseJunk(root: Element): void {
   root.querySelectorAll(EXPLICIT_JUNK_SELECTORS.join(',')).forEach((el) => {
     if (!root.contains(el)) return;
     if (isCodeBlockContainer(el)) return;
+    if (
+      el.matches(
+        'ms-code-block header, ms-code-block mat-expansion-panel-header, ms-code-block [class*="toolbar"], ms-code-block [class*="actions"]'
+      ) &&
+      el.querySelector('pre, code, ms-code-block')
+    ) {
+      return;
+    }
 
     const tag = el.tagName;
     const isExplicitThoughtTag = tag === 'MS-THOUGHT-CHUNK';
@@ -354,15 +362,55 @@ export function stripResponseJunk(root: Element): void {
   });
 }
 
-function readCodeElementText(container: Element): string {
-  const pre = container.tagName === 'PRE' ? container : container.querySelector('pre');
-  const codeEl = pre?.querySelector('code') ?? container.querySelector('code');
-  const target = codeEl ?? pre;
-  if (!target) return '';
+function readSinglePreText(pre: Element): string {
+  const codes = Array.from(pre.querySelectorAll('code'));
+  let target: Element = pre;
+
+  if (codes.length === 1) {
+    const onlyCode = codes[0];
+    const outsideClone = pre.cloneNode(true) as Element;
+    const clonedCode = outsideClone.querySelector('code');
+    clonedCode?.remove();
+    if ((outsideClone.textContent || '').trim().length === 0) {
+      target = onlyCode;
+    }
+  }
 
   const clone = target.cloneNode(true) as Element;
   clone.querySelectorAll('br').forEach((br) => br.replaceWith(document.createTextNode('\n')));
   return (clone.textContent || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
+}
+
+function readCodeElementText(container: Element): string {
+  if (container.tagName === 'PRE') {
+    return readSinglePreText(container);
+  }
+
+  const allPres = Array.from(container.querySelectorAll('pre'));
+  const outermostPres = allPres.filter(
+    (p) => !allPres.some((other) => other !== p && other.contains(p))
+  );
+  if (outermostPres.length > 0) {
+    return outermostPres
+      .map((pre) => readSinglePreText(pre))
+      .join('\n')
+      .replace(/\n+$/, '');
+  }
+
+  const allCodes = Array.from(container.querySelectorAll('code'));
+  const outermostCodes = allCodes.filter(
+    (c) => !allCodes.some((other) => other !== c && other.contains(c))
+  );
+  if (outermostCodes.length === 0) return '';
+
+  return outermostCodes
+    .map((codeEl) => {
+      const clone = codeEl.cloneNode(true) as Element;
+      clone.querySelectorAll('br').forEach((br) => br.replaceWith(document.createTextNode('\n')));
+      return (clone.textContent || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
+    })
+    .join('\n')
+    .replace(/\n+$/, '');
 }
 
 function collectOutermostCodeBlocks(root: Element): Element[] {
@@ -439,8 +487,8 @@ export function unwrapSingleFencedBlock(raw: string): string {
     const line = lines[i];
     const fenceLineMatch = line.match(
       fenceChar === '`'
-        ? /^(`{3,})[ \t]*([^\r\n]*)$/
-        : /^(~{3,})[ \t]*([^\r\n]*)$/
+        ? /^[ ]{0,3}(`{3,})[ \t]*([^\r\n]*)$/
+        : /^[ ]{0,3}(~{3,})[ \t]*([^\r\n]*)$/
     );
     if (!fenceLineMatch) continue;
 

@@ -65,6 +65,12 @@ export const HISTORY_DATA_KEY = 'history';
 export const MAX_HANDOFF_HISTORY = 5;
 export const PENDING_HANDOFF_TTL_MS = 2 * 60 * 1000;
 export const MIN_HANDOFF_LENGTH = 80;
+/** Minimum continuous idle + unchanged DOM text hold before stream is declared complete (with footer). */
+export const STREAM_SETTLE_MS = 1500;
+/** Generous continuous idle + unchanged DOM text fallback if AI Studio alters footer DOM. */
+export const STREAM_FOOTER_FALLBACK_MS = 5000;
+/** Final post-extraction stability check window before committing extracted brief. */
+export const POST_EXTRACT_VERIFY_MS = 400;
 /** Wait past draft-guard's initial restore (350ms) + re-verify (650ms) window. */
 export const DRAFT_GUARD_SETTLE_MS = 1050;
 /** Max time to wait for AI Studio's Drive autosave (UpdatePrompt) before navigating anyway. */

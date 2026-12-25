@@ -8,6 +8,7 @@ export {
   getHeaderTokenCount,
   getPromptIdFromLocation,
   getUnsentPromptText,
+  hasCompletedModelTurnFooter,
   isMutatingChatControl,
 } from './selectors';
 export {

@@ -1,11 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  aistudioAdapter,
   extractMarkdownFromRpcPayload,
   extractResponseMarkdown,
   hasCodeBlockCopyButton,
+  hasCompletedModelTurnFooter,
   unwrapSingleFencedBlock,
 } from '../../src/adapters/aistudio';
-import { getLastResponseMarkdown } from '../../src/adapters/aistudio/actions';
+import {
+  getLastResponseMarkdown,
+  waitForStreamComplete,
+} from '../../src/adapters/aistudio/actions';
 import { EventBus } from '../../src/core/event-bus';
 import { PluginManager } from '../../src/core/plugin-manager';
 import { StorageManager, type StorageBackend } from '../../src/core/storage';
@@ -14,13 +19,17 @@ import { plugin as handoffPlugin } from '../../src/plugins/handoff-workflow';
 import {
   DEFAULT_HANDOFF_SETTINGS,
   DEFAULT_RENAME_PREFIX,
+  DRAFT_GUARD_SETTLE_MS,
   MAX_HANDOFF_HISTORY,
   MIN_HANDOFF_LENGTH,
   PENDING_HANDOFF_KEY,
   PENDING_HANDOFF_TTL_MS,
+  POST_EXTRACT_VERIFY_MS,
   RENAME_SAVE_WAIT_TIMEOUT_MS,
   SAVE_SETTLE_MS,
   SAVE_WAIT_TIMEOUT_MS,
+  STREAM_FOOTER_FALLBACK_MS,
+  STREAM_SETTLE_MS,
   appendHandoffHistory,
   consumePendingHandoff,
   isPendingHandoffValid,
@@ -2112,6 +2121,687 @@ describe('handoff-workflow optional rename current chat on handoff', () => {
       expect(h.navigateSpy).toHaveBeenCalledTimes(1);
     } finally {
       await h.manager.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('handoff-workflow multi-signal stream completion, extraction & injection integrity', () => {
+  function mountRunButton(generating: boolean): HTMLButtonElement {
+    const runWrap = document.createElement('ms-run-button');
+    const btn = document.createElement('button');
+    btn.className = generating ? 'run-button stoppable' : 'run-button';
+    btn.setAttribute('aria-label', generating ? 'Stop' : 'Run');
+    btn.textContent = generating ? 'Stop' : 'Run';
+    // Ensure jsdom visibility checks see non-zero dimensions
+    btn.getBoundingClientRect = () =>
+      ({ width: 80, height: 36, top: 0, left: 0, right: 80, bottom: 36, x: 0, y: 0, toJSON: () => {} }) as DOMRect;
+    runWrap.appendChild(btn);
+    document.body.appendChild(runWrap);
+    return btn;
+  }
+
+  function setRunButtonState(btn: HTMLButtonElement, generating: boolean): void {
+    btn.className = generating ? 'run-button stoppable' : 'run-button';
+    btn.setAttribute('aria-label', generating ? 'Stop' : 'Run');
+    btn.textContent = generating ? 'Stop' : 'Run';
+  }
+
+  function appendCompletedFooter(turn: HTMLElement): HTMLElement {
+    const footer = document.createElement('div');
+    footer.className = 'model-turn-footer';
+    const thumbUp = document.createElement('button');
+    thumbUp.setAttribute('aria-label', 'Good response');
+    thumbUp.textContent = 'thumb_up';
+    const thumbDown = document.createElement('button');
+    thumbDown.setAttribute('aria-label', 'Bad response');
+    thumbDown.textContent = 'thumb_down';
+    const moreBtn = document.createElement('button');
+    moreBtn.setAttribute('aria-label', 'More options');
+    moreBtn.textContent = 'more_vert';
+    footer.append(thumbUp, thumbDown, moreBtn);
+    turn.appendChild(footer);
+    return footer;
+  }
+
+  function buildFullSixSectionBrief(): string {
+    return [
+      '## 1. Overall Scope & Topics Covered',
+      'Migrated configuration rules and verified multi-stage pipeline behavior across all modules.',
+      '',
+      '## 2. Complete Context & Chronological/Topical Memory',
+      'We started with schema validation, then refined the ruleset matcher and verified edge cases.',
+      '',
+      '## 3. Working Style & User Preferences (CRITICAL)',
+      '- Prefer direct, minimal patches with full regression coverage.',
+      '- Keep DOM selectors isolated inside the adapter boundary.',
+      '',
+      '## 4. Open Threads, Parked Ideas & Known Gotchas',
+      '- Watch for transient network retries on large payloads.',
+      '',
+      '## 5. Where We Left Off Right Now',
+      'All six sections are complete and ready to resume in the new chat.',
+      '',
+      '## 6. Verbatim Reference Details',
+      '```bash',
+      'npm run typecheck && npm run test && npm run build',
+      '```',
+      '',
+      HANDOFF_CLOSING_LINE,
+    ].join('\n');
+  }
+
+  it('does NOT resolve on brief isGenerating() flicker, growing mid-stream text, thought-only turns, or missing footer; resolves cleanly once footer mounts and text holds stable', async () => {
+    vi.useFakeTimers();
+    document.body.textContent = '';
+
+    try {
+      // Pre-existing model turn before handoff prompt is submitted
+      const oldTurn = document.createElement('ms-chat-turn');
+      oldTurn.setAttribute('data-turn-role', 'Model');
+      const oldP = document.createElement('p');
+      oldP.textContent = 'Earlier conversation answer.';
+      oldTurn.appendChild(oldP);
+      appendCompletedFooter(oldTurn);
+      document.body.appendChild(oldTurn);
+
+      const runBtn = mountRunButton(true);
+
+      let resolved = false;
+      const waitPromise = waitForStreamComplete({
+        timeoutMs: 30_000,
+        settleMs: STREAM_SETTLE_MS,
+        footerFallbackMs: STREAM_FOOTER_FALLBACK_MS,
+        pollIntervalMs: 100,
+        initialTurnCount: 1,
+        initialLastTurnEl: oldTurn,
+      }).then((res) => {
+        resolved = true;
+        return res;
+      });
+
+      // 1. Only old turn exists while isGenerating flickers false for 2000ms -> MUST NOT resolve
+      setRunButtonState(runBtn, false);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(resolved).toBe(false);
+
+      // 2. New turn appears with ONLY ms-thought-chunk thinking text -> MUST NOT resolve
+      const newTurn = document.createElement('ms-chat-turn');
+      newTurn.setAttribute('data-turn-role', 'Model');
+      const thought = document.createElement('ms-thought-chunk');
+      thought.textContent = 'Planning all six sections of the brief...';
+      newTurn.appendChild(thought);
+      // Empty footer placeholder rendered during streaming must NOT count as completed footer
+      const emptyFooter = document.createElement('div');
+      emptyFooter.className = 'model-turn-footer';
+      newTurn.appendChild(emptyFooter);
+      document.body.appendChild(newTurn);
+
+      expect(hasCompletedModelTurnFooter(newTurn)).toBe(false);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(resolved).toBe(false);
+
+      // 3. Partial mid-word reply starts streaming inside ms-code-block (with a code-block copy button)
+      setRunButtonState(runBtn, true);
+      const codeBlock = document.createElement('ms-code-block');
+      const codeHeader = document.createElement('div');
+      codeHeader.className = 'code-block-header';
+      const codeCopyBtn = document.createElement('button');
+      codeCopyBtn.setAttribute('aria-label', 'Copy code');
+      codeCopyBtn.textContent = 'content_copy';
+      codeHeader.appendChild(codeCopyBtn);
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      code.textContent = '## 1. Overall Scope & Topics Covered\nRefining ruleset ma';
+      pre.appendChild(code);
+      codeBlock.append(codeHeader, pre);
+      newTurn.insertBefore(codeBlock, emptyFooter);
+
+      // Code block's own copy button must NEVER satisfy completed turn footer check
+      expect(hasCompletedModelTurnFooter(newTurn)).toBe(false);
+
+      // 4. Brief isGenerating() flicker false for 900ms while text is partial -> MUST NOT resolve
+      setRunButtonState(runBtn, false);
+      await vi.advanceTimersByTimeAsync(900);
+      expect(resolved).toBe(false);
+
+      // 5. Text keeps growing every 800ms even while isGenerating() stays false -> resets stability timer every time!
+      for (let i = 0; i < 4; i++) {
+        code.textContent += ` chunk-${i}`;
+        await vi.advanceTimersByTimeAsync(800);
+        expect(resolved).toBe(false);
+      }
+
+      // 6. Full 6-section brief arrives, isGenerating() is false, footer STILL not mounted yet
+      const fullBrief = buildFullSixSectionBrief();
+      code.textContent = fullBrief;
+      await vi.advanceTimersByTimeAsync(STREAM_SETTLE_MS + 300);
+      // Without footer, 1800ms is below the 5000ms footer fallback -> MUST NOT resolve yet
+      expect(resolved).toBe(false);
+
+      // 7. Even 1 char growth right before footer mounts resets the 1500ms stability hold
+      code.textContent = fullBrief.slice(0, -1);
+      await vi.advanceTimersByTimeAsync(100);
+      code.textContent = fullBrief;
+      emptyFooter.remove();
+      appendCompletedFooter(newTurn);
+      expect(hasCompletedModelTurnFooter(newTurn)).toBe(true);
+
+      // Must hold for the full 1500ms after the last text change
+      await vi.advanceTimersByTimeAsync(STREAM_SETTLE_MS - 300);
+      expect(resolved).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(resolved).toBe(true);
+
+      const res = await waitPromise;
+      expect(res.completed).toBe(true);
+      expect(res.turnEl).toBe(newTurn);
+      expect(res.text).toBe(fullBrief);
+      expect(res.text).toContain(HANDOFF_CLOSING_LINE);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('uses the 5000ms fallback when footer DOM is absent and text remains 100% stable', async () => {
+    vi.useFakeTimers();
+    document.body.textContent = '';
+
+    try {
+      mountRunButton(false);
+      let resolved = false;
+      const waitPromise = waitForStreamComplete({
+        timeoutMs: 20_000,
+        settleMs: STREAM_SETTLE_MS,
+        footerFallbackMs: STREAM_FOOTER_FALLBACK_MS,
+        pollIntervalMs: 100,
+        initialTurnCount: 0,
+        initialLastTurnEl: null,
+      }).then((res) => {
+        resolved = true;
+        return res;
+      });
+
+      const fullBrief = buildFullSixSectionBrief();
+      const newTurn = document.createElement('ms-chat-turn');
+      newTurn.setAttribute('data-turn-role', 'Model');
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      code.textContent = fullBrief;
+      pre.appendChild(code);
+      newTurn.appendChild(pre);
+      document.body.appendChild(newTurn);
+
+      // Not resolved at 1500ms or 4600ms without footer
+      await vi.advanceTimersByTimeAsync(STREAM_FOOTER_FALLBACK_MS - 400);
+      expect(resolved).toBe(false);
+
+      // Resolves once continuous idle + unchanged text crosses 5000ms fallback
+      await vi.advanceTimersByTimeAsync(600);
+      expect(resolved).toBe(true);
+      const res = await waitPromise;
+      expect(res.completed).toBe(true);
+      expect(res.text).toBe(fullBrief);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores early UpdatePrompt during active streaming and extracts the full 6-section brief only after completion', async () => {
+    vi.useFakeTimers();
+    document.body.textContent = '';
+
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const mountedPanels = new Map<string, HTMLElement>();
+    const mountedDialogs = new Map<string, HTMLDialogElement>();
+    const registeredQuickActions: Array<{
+      id: string;
+      label: string;
+      onClick: () => void | Promise<void>;
+    }> = [];
+    const navigateSpy = vi.fn(async () => true);
+
+    const runBtn = mountRunButton(false);
+
+    const ui: ShadowUiHost = {
+      toast: vi.fn(),
+      mountFloatingPanel: vi.fn((id, el) => mountedPanels.set(id, el)),
+      unmountFloatingPanel: vi.fn((id) => mountedPanels.delete(id)),
+      registerToolbarButton: vi.fn(),
+      unregisterToolbarButton: vi.fn(),
+      registerQuickAction: vi.fn((def) => registeredQuickActions.push(def)),
+      unregisterQuickAction: vi.fn(),
+      setPillBadge: vi.fn(),
+      mountDialog: vi.fn((id, el) => {
+        Object.assign(el, {
+          showModal: () => el.setAttribute('open', ''),
+          close: () => el.removeAttribute('open'),
+        });
+        mountedDialogs.set(id, el);
+      }),
+      unmountDialog: vi.fn((id) => mountedDialogs.delete(id)),
+      addStyleSheet: vi.fn(),
+      removeStyleSheet: vi.fn(),
+      openSettingsDrawer: vi.fn(),
+      closeSettingsDrawer: vi.fn(),
+      resetLauncherPosition: vi.fn(async () => {}),
+      isOwnNode: () => false,
+    };
+
+    const manager = new PluginManager({
+      bus,
+      bridge: { setFlag: vi.fn(), setFlags: vi.fn(), requestStats: vi.fn() },
+      storage,
+      ui,
+      adapter: {
+        selectors: {
+          ...aistudioAdapter.selectors,
+          getCurrentChatTitle: () => 'Long Context Chat',
+          getCurrentChatId: () => 'chat-long-1',
+          isNewChatPath: () => false,
+          readModelForMeter: () => 'gemini-4-neon',
+          findLockoutAlertSignals: () => [],
+        },
+        actions: {
+          ...aistudioAdapter.actions,
+          setPromptText: vi.fn(async () => true),
+          submitPrompt: vi.fn(async () => {
+            setRunButtonState(runBtn, true);
+            return true;
+          }),
+          navigateToNewChat: navigateSpy,
+        },
+      },
+    });
+
+    manager.register(handoffPlugin);
+    await manager.boot();
+
+    try {
+      await registeredQuickActions.find((a) => a.label === 'Continue in New Chat')!.onClick();
+      await vi.advanceTimersByTimeAsync(0);
+      const dialog = Array.from(mountedDialogs.values())[0];
+      const submitBtn = Array.from(dialog.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Continue in New Chat'
+      )!;
+      submitBtn.click();
+      await vi.advanceTimersByTimeAsync(100);
+
+      // Early UpdatePrompt autosave fires right after user prompt submit during active streaming
+      bus.emit('net:rpc-complete', {
+        kind: 'update_prompt',
+        url: 'https://clients6.google.com/v1/UpdatePrompt',
+        reqBodyText: '',
+        status: 200,
+        resText: '{}',
+        preDomTokens: null,
+        preModel: 'gemini-4-neon',
+        chatId: 'chat-long-1',
+        chatTitle: 'Long Context Chat',
+        transport: 'fetch',
+      });
+
+      // Stream partial truncated text ("ruleset ma") while still generating
+      const newTurn = document.createElement('ms-chat-turn');
+      newTurn.setAttribute('data-turn-role', 'Model');
+      const codeBlock = document.createElement('ms-code-block');
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      code.textContent = '## 1. Overall Scope & Topics Covered\nPartial stream cutting off at ruleset ma';
+      pre.appendChild(code);
+      codeBlock.appendChild(pre);
+      newTurn.appendChild(codeBlock);
+      document.body.appendChild(newTurn);
+
+      // Even if another early UpdatePrompt fires mid-stream, workflow MUST stay in Step 2
+      await vi.advanceTimersByTimeAsync(1000);
+      bus.emit('net:rpc-complete', {
+        kind: 'update_prompt',
+        url: 'https://clients6.google.com/v1/UpdatePrompt',
+        reqBodyText: '',
+        status: 200,
+        resText: '{}',
+        preDomTokens: null,
+        preModel: 'gemini-4-neon',
+        chatId: 'chat-long-1',
+        chatTitle: 'Long Context Chat',
+        transport: 'fetch',
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(navigateSpy).not.toHaveBeenCalled();
+
+      const scoped = storage.createScoped<HandoffWorkflowSettings>(
+        'handoff-workflow',
+        DEFAULT_HANDOFF_SETTINGS
+      );
+      expect(await scoped.getData(PENDING_HANDOFF_KEY, null)).toBeNull();
+
+      // Now full 6-section brief completes, Stop -> Run, and bottom action footer mounts
+      const fullBrief = buildFullSixSectionBrief();
+      code.textContent = fullBrief;
+      setRunButtonState(runBtn, false);
+      appendCompletedFooter(newTurn);
+
+      // Wait through 1500ms stability hold + 600ms RPC grace + 400ms final re-check
+      await vi.advanceTimersByTimeAsync(STREAM_SETTLE_MS + 600 + POST_EXTRACT_VERIFY_MS + 500);
+
+      // Must STILL wait in Step 4 for a post-generation UpdatePrompt (early UpdatePrompts were ignored!)
+      const panel = mountedPanels.get('handoff-workflow:progress');
+      expect(panel?.textContent).toContain('Waiting for chat to save…');
+      expect(navigateSpy).not.toHaveBeenCalled();
+
+      // Post-generation UpdatePrompt completes -> settles -> navigates with FULL brief
+      bus.emit('net:rpc-complete', {
+        kind: 'update_prompt',
+        url: 'https://clients6.google.com/v1/UpdatePrompt',
+        reqBodyText: '',
+        status: 200,
+        resText: '{}',
+        preDomTokens: null,
+        preModel: 'gemini-4-neon',
+        chatId: 'chat-long-1',
+        chatTitle: 'Long Context Chat',
+        transport: 'fetch',
+      });
+      await vi.advanceTimersByTimeAsync(SAVE_SETTLE_MS + 100);
+
+      expect(navigateSpy).toHaveBeenCalledTimes(1);
+      const pending = await scoped.getData<PendingHandoff | null>(PENDING_HANDOFF_KEY, null);
+      expect(pending).not.toBeNull();
+      expect(pending?.text).toBe(fullBrief);
+      expect(pending?.text).toContain('## 6. Verbatim Reference Details');
+      expect(pending?.text).toContain(HANDOFF_CLOSING_LINE);
+    } finally {
+      await manager.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+
+  it('re-waits and re-extracts when post-extraction 400ms check detects mid-stream text growth', async () => {
+    vi.useFakeTimers();
+    document.body.textContent = '';
+
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const mountedDialogs = new Map<string, HTMLDialogElement>();
+    const registeredQuickActions: Array<{
+      id: string;
+      label: string;
+      onClick: () => void | Promise<void>;
+    }> = [];
+    const navigateSpy = vi.fn(async () => true);
+
+    const partialBrief =
+      '## 1. Overall Scope & Topics Covered\nThis partial extract is longer than eighty characters but cuts off at ruleset ma';
+    const fullBrief = buildFullSixSectionBrief();
+
+    const turn = document.createElement('ms-chat-turn');
+    turn.setAttribute('data-turn-role', 'Model');
+    const pre = document.createElement('pre');
+    const code = document.createElement('code');
+    code.textContent = partialBrief;
+    pre.appendChild(code);
+    turn.appendChild(pre);
+    document.body.appendChild(turn);
+
+    let waitCalls = 0;
+    let scheduledGrowth = false;
+    const waitSpy = vi.fn(async () => {
+      waitCalls++;
+      return { completed: true, turnEl: turn, text: code.textContent || '' };
+    });
+
+    const ui: ShadowUiHost = {
+      toast: vi.fn(),
+      mountFloatingPanel: vi.fn(),
+      unmountFloatingPanel: vi.fn(),
+      registerToolbarButton: vi.fn(),
+      unregisterToolbarButton: vi.fn(),
+      registerQuickAction: vi.fn((def) => registeredQuickActions.push(def)),
+      unregisterQuickAction: vi.fn(),
+      setPillBadge: vi.fn(),
+      mountDialog: vi.fn((id, el) => {
+        Object.assign(el, {
+          showModal: () => el.setAttribute('open', ''),
+          close: () => el.removeAttribute('open'),
+        });
+        mountedDialogs.set(id, el);
+      }),
+      unmountDialog: vi.fn((id) => mountedDialogs.delete(id)),
+      addStyleSheet: vi.fn(),
+      removeStyleSheet: vi.fn(),
+      openSettingsDrawer: vi.fn(),
+      closeSettingsDrawer: vi.fn(),
+      resetLauncherPosition: vi.fn(async () => {}),
+      isOwnNode: () => false,
+    };
+
+    const manager = new PluginManager({
+      bus,
+      bridge: { setFlag: vi.fn(), setFlags: vi.fn(), requestStats: vi.fn() },
+      storage,
+      ui,
+      adapter: {
+        selectors: {
+          ...aistudioAdapter.selectors,
+          getCurrentChatTitle: () => 'Re-extract Test Chat',
+          getCurrentChatId: () => 'chat-reextract-1',
+          isNewChatPath: () => false,
+          isGenerating: () => false,
+          findLockoutAlertSignals: () => [],
+        },
+        actions: {
+          ...aistudioAdapter.actions,
+          setPromptText: vi.fn(async () => true),
+          submitPrompt: vi.fn(async () => true),
+          waitForStreamComplete: waitSpy,
+          getModelTurns: () => [turn],
+          getLastResponseMarkdown: () => {
+            const md = extractResponseMarkdown(turn);
+            if (!scheduledGrowth) {
+              scheduledGrowth = true;
+              // Simulate text growing right inside the 400ms post-extraction re-check window
+              setTimeout(() => {
+                code.textContent = fullBrief;
+              }, 150);
+            }
+            return md;
+          },
+          navigateToNewChat: navigateSpy,
+        },
+      },
+    });
+
+    manager.register(handoffPlugin);
+    await manager.boot();
+
+    try {
+      await registeredQuickActions.find((a) => a.label === 'Continue in New Chat')!.onClick();
+      await vi.advanceTimersByTimeAsync(0);
+      const dialog = Array.from(mountedDialogs.values())[0];
+      const submitBtn = Array.from(dialog.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Continue in New Chat'
+      )!;
+      submitBtn.click();
+
+      // Advance past first 600ms RPC grace + 400ms verify (detects growth) + second cycle + save timeout
+      await vi.advanceTimersByTimeAsync(600 + POST_EXTRACT_VERIFY_MS + 600 + POST_EXTRACT_VERIFY_MS + SAVE_WAIT_TIMEOUT_MS + 500);
+
+      expect(waitSpy).toHaveBeenCalledTimes(2);
+      expect(navigateSpy).toHaveBeenCalledTimes(1);
+      const scoped = storage.createScoped<HandoffWorkflowSettings>(
+        'handoff-workflow',
+        DEFAULT_HANDOFF_SETTINGS
+      );
+      const pending = await scoped.getData<PendingHandoff | null>(PENDING_HANDOFF_KEY, null);
+      expect(pending?.text).toBe(fullBrief);
+      expect(pending?.text).toContain(HANDOFF_CLOSING_LINE);
+    } finally {
+      await manager.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+
+  it('extracts full content of a collapsed long <> Markdown code block with nested 3-backtick fences and split code nodes', () => {
+    const longDetails = Array.from(
+      { length: 80 },
+      (_, idx) => `- Verified item ${idx + 1}: rule matcher and parser state preserved.`
+    ).join('\n');
+    const fullBrief = [
+      '## 1. Overall Scope & Topics Covered',
+      longDetails,
+      '',
+      '## 6. Verbatim Reference Details',
+      '```ts',
+      'export function verifyIntegrity(len: number): boolean {',
+      '  return len > 0;',
+      '}',
+      '```',
+      '',
+      HANDOFF_CLOSING_LINE,
+    ].join('\n');
+
+    const turn = document.createElement('ms-chat-turn');
+    turn.setAttribute('data-turn-role', 'Model');
+
+    const codeBlock = document.createElement('ms-code-block');
+    const panel = document.createElement('mat-expansion-panel');
+    const header = document.createElement('mat-expansion-panel-header');
+    header.textContent = '<> Markdown';
+    const content = document.createElement('div');
+    content.className = 'mat-expansion-panel-content';
+    content.setAttribute('aria-hidden', 'true');
+    content.style.height = '0px';
+    content.style.visibility = 'hidden';
+
+    const pre = document.createElement('pre');
+    // Split across two <code> nodes to verify zero partial-node truncation
+    const splitIdx = Math.floor(fullBrief.length / 2);
+    const codeA = document.createElement('code');
+    codeA.textContent = fullBrief.slice(0, splitIdx);
+    const codeB = document.createElement('code');
+    codeB.textContent = fullBrief.slice(splitIdx);
+    pre.append(codeA, codeB);
+    content.appendChild(pre);
+    panel.append(header, content);
+    codeBlock.appendChild(panel);
+    turn.appendChild(codeBlock);
+    appendCompletedFooter(turn);
+
+    const extracted = extractResponseMarkdown(turn);
+    expect(extracted.length).toBe(fullBrief.length);
+    expect(extracted).toBe(fullBrief);
+    expect(extracted).toContain(HANDOFF_CLOSING_LINE);
+  });
+
+  it('verifies injected textarea length before auto-send, re-setting once if Angular hydration clips it, and blocks auto-send if still clipped', async () => {
+    vi.useFakeTimers();
+    const fullBrief = buildFullSixSectionBrief();
+
+    const runInjectionCase = async (clipForever: boolean) => {
+      document.body.textContent = '';
+      const ta = document.createElement('textarea');
+      ta.setAttribute('placeholder', 'Type something');
+      document.body.appendChild(ta);
+
+      let writeCount = 0;
+      const setPromptSpy = vi.fn(async (text: string, opts?: { el?: HTMLElement | null }) => {
+        writeCount++;
+        const target = (opts?.el ?? ta) as HTMLTextAreaElement;
+        if (writeCount === 1 || clipForever) {
+          // Simulate Angular hydration clipping/truncating the textarea value
+          target.value = text.slice(0, 120);
+        } else {
+          target.value = text;
+        }
+        return true;
+      });
+      const submitSpy = vi.fn(async () => true);
+      const toastSpy = vi.fn();
+
+      const storage = new StorageManager(createMemoryBackend());
+      const scoped = storage.createScoped<HandoffWorkflowSettings>(
+        'handoff-workflow',
+        DEFAULT_HANDOFF_SETTINGS
+      );
+      await scoped.setData(PENDING_HANDOFF_KEY, {
+        text: fullBrief,
+        autoSend: true,
+        createdAt: Date.now(),
+        sourceTitle: 'Source Chat',
+      } satisfies PendingHandoff);
+
+      const ui: ShadowUiHost = {
+        toast: toastSpy,
+        mountFloatingPanel: vi.fn(),
+        unmountFloatingPanel: vi.fn(),
+        registerToolbarButton: vi.fn(),
+        unregisterToolbarButton: vi.fn(),
+        registerQuickAction: vi.fn(),
+        unregisterQuickAction: vi.fn(),
+        setPillBadge: vi.fn(),
+        mountDialog: vi.fn(),
+        unmountDialog: vi.fn(),
+        addStyleSheet: vi.fn(),
+        removeStyleSheet: vi.fn(),
+        openSettingsDrawer: vi.fn(),
+        closeSettingsDrawer: vi.fn(),
+        resetLauncherPosition: vi.fn(async () => {}),
+        isOwnNode: () => false,
+      };
+
+      const manager = new PluginManager({
+        bus: new EventBus(),
+        bridge: { setFlag: vi.fn(), setFlags: vi.fn(), requestStats: vi.fn() },
+        storage,
+        ui,
+        adapter: {
+          selectors: {
+            ...aistudioAdapter.selectors,
+            isNewChatPath: () => true,
+            findPromptTextarea: () => ta,
+          },
+          actions: {
+            ...aistudioAdapter.actions,
+            waitForPromptTextarea: vi.fn(async () => ta),
+            setPromptText: setPromptSpy,
+            readPromptText: (el?: HTMLElement | null) =>
+              ((el ?? ta) as HTMLTextAreaElement).value || '',
+            submitPrompt: submitSpy,
+          },
+        },
+      });
+
+      manager.register(handoffPlugin);
+      await manager.boot();
+      try {
+        await vi.advanceTimersByTimeAsync(DRAFT_GUARD_SETTLE_MS + 300);
+        return { ta, setPromptSpy, submitSpy, toastSpy };
+      } finally {
+        await manager.disposeAll();
+      }
+    };
+
+    try {
+      // Case 1: First write clipped by hydration -> re-sets once -> full length verified -> auto-sends
+      const recovered = await runInjectionCase(false);
+      expect(recovered.setPromptSpy).toHaveBeenCalledTimes(2);
+      expect(recovered.ta.value.length).toBe(fullBrief.length);
+      expect(recovered.ta.value).toBe(fullBrief);
+      expect(recovered.submitSpy).toHaveBeenCalledTimes(1);
+
+      // Case 2: Still clipped after retry -> MUST NOT auto-send, warns user instead
+      const clipped = await runInjectionCase(true);
+      expect(clipped.setPromptSpy).toHaveBeenCalledTimes(2);
+      expect(clipped.ta.value.length).toBe(120);
+      expect(clipped.submitSpy).not.toHaveBeenCalled();
+      expect(clipped.toastSpy).toHaveBeenCalledWith(
+        expect.stringContaining('clipped'),
+        expect.objectContaining({ level: 'warn' })
+      );
+    } finally {
       vi.useRealTimers();
     }
   });
