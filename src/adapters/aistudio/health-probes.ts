@@ -1,6 +1,7 @@
 import { sanitizeDiagnosticText } from '../../core/health';
 import type { HealthMonitorApi } from '../../core/types';
 import {
+  OVERLAY_LINK_CLASS,
   findLeftSidebar,
   findModelSelectorControl,
   findModelTurns,
@@ -45,10 +46,29 @@ const KNOWN_NAV_LABELS = new Set([
   'chat',
   'stream',
   'media',
-  'api keys',
+  'images',
+  'video',
+  'audio',
+  'decisions',
+  'apps',
+  'new app',
+  'my apps',
+  'gallery',
   'dashboard',
+  'documentation',
+  'docs',
+  'api keys',
+  'get api key',
   'new chat',
+  'home',
+  'usage',
 ]);
+
+function normalizeNavLabelForMatch(raw: string): string {
+  return raw
+    .replace(/\s+(?:new|beta|preview|experimental)$/i, '')
+    .trim();
+}
 
 export interface AiStudioHealthProbeOptions {
   doc?: Document;
@@ -373,14 +393,27 @@ export function registerAiStudioHealthProbes(
             details: 'Left sidebar container did not match expected navigation selectors',
           };
         }
-        const candidates = getSidebarItemCandidates(sidebar);
-        const recognized = candidates.filter((item) =>
-          KNOWN_NAV_LABELS.has(getCleanSidebarLabel(item))
-        ).length;
-        if (candidates.length > 0) {
+        const navItems = Array.from(
+          new Set<HTMLElement>([
+            ...getSidebarItemCandidates(sidebar),
+            ...Array.from(
+              sidebar.querySelectorAll<HTMLElement>(`a[href]:not(.${OVERLAY_LINK_CLASS})`)
+            ),
+          ])
+        ).filter((el) => !isOwnNode(el));
+
+        const recognizedLabels = new Set<string>();
+        for (const item of navItems) {
+          const label = normalizeNavLabelForMatch(getCleanSidebarLabel(item));
+          if (label && KNOWN_NAV_LABELS.has(label)) {
+            recognizedLabels.add(label);
+          }
+        }
+
+        if (navItems.length > 0) {
           return {
             status: 'ok',
-            details: `Matched sidebar with ${candidates.length} item(s) (${recognized} recognized nav label${recognized === 1 ? '' : 's'})`,
+            details: `Matched sidebar with ${navItems.length} item(s) (${recognizedLabels.size} recognized nav label${recognizedLabels.size === 1 ? '' : 's'})`,
           };
         }
         return {
@@ -431,29 +464,43 @@ export function registerAiStudioHealthProbes(
       run: () => {
         const turns = findModelTurns();
         let withFooter = 0;
-        let errorTurns = 0;
+        let latestCompletedTurn: Element | null = null;
 
         for (const turn of turns) {
-          if (hasCompletedModelTurnFooter(turn)) {
+          const hasFooter = hasCompletedModelTurnFooter(turn);
+          if (hasFooter) {
             withFooter++;
-          } else if (inspectTurnError(turn)?.isError) {
-            errorTurns++;
+            latestCompletedTurn = turn;
+          } else if (!inspectTurnError(turn)?.isError) {
+            latestCompletedTurn = turn;
           }
         }
 
-        const expectedCount = Math.max(0, turns.length - errorTurns);
-        if (expectedCount === 0 || withFooter >= expectedCount) {
+        if (!latestCompletedTurn) {
           return {
             status: 'ok',
-            details: `${withFooter}/${turns.length} model turn(s) expose expected bottom action footer`,
+            details: `All ${turns.length} model turn(s) are error turns (no completion footer expected)`,
           };
         }
 
-        const lastTurn = turns[turns.length - 1];
-        const footerHints = lastTurn ? collectControlDescriptors([lastTurn], 8) : [];
+        const latestHasFooter = hasCompletedModelTurnFooter(latestCompletedTurn);
+        if (latestHasFooter && withFooter > 0) {
+          return {
+            status: 'ok',
+            details:
+              withFooter < turns.length
+                ? `Latest completed model turn exposes expected action footer (${withFooter}/${turns.length} mounted in viewport)`
+                : `Latest completed model turn exposes expected action footer (${withFooter}/${turns.length} mounted)`,
+          };
+        }
+
+        const footerHints = collectControlDescriptors([latestCompletedTurn], 8);
         return {
-          status: withFooter === 0 ? 'error' : 'warn',
-          details: `${withFooter}/${turns.length} model turn(s) expose expected bottom action footer (thumb_up / thumb_down / more_vert / content_copy)`,
+          status: 'warn',
+          details:
+            withFooter === 0
+              ? `0/${turns.length} model turn(s) expose expected bottom action footer (thumb_up / thumb_down / more_vert / content_copy)`
+              : `Latest completed model turn is missing its bottom action footer (${withFooter}/${turns.length} older turn(s) mounted)`,
           hint:
             footerHints.length > 0
               ? `Last turn controls: ${footerHints.join(' | ')}`

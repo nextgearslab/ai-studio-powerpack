@@ -406,6 +406,121 @@ describe('AI Studio sanitized DOM hints & route-aware probes', () => {
 
     dispose();
   });
+
+  it('dom:turn-footer returns ok when off-screen older turns are virtualized (1/10 with footer on latest) and warns when 0 or latest lacks footer', async () => {
+    const createModelTurn = (withFooter: boolean): HTMLElement => {
+      const turn = document.createElement('ms-chat-turn');
+      const inner = document.createElement('div');
+      inner.setAttribute('data-turn-role', 'Model');
+      const p = document.createElement('p');
+      p.textContent = 'Model response content';
+      inner.appendChild(p);
+
+      if (withFooter) {
+        const footer = document.createElement('div');
+        footer.className = 'turn-footer';
+        const thumbUp = document.createElement('button');
+        thumbUp.setAttribute('aria-label', 'Good response');
+        thumbUp.textContent = 'thumb_up';
+        const copy = document.createElement('button');
+        copy.setAttribute('aria-label', 'Copy');
+        copy.textContent = 'content_copy';
+        footer.append(thumbUp, copy);
+        inner.appendChild(footer);
+      }
+
+      turn.appendChild(inner);
+      return turn;
+    };
+
+    const opts = {
+      doc: document,
+      getPathname: () => '/prompts/1AbCdEfGhIjKlMnOpQr',
+      getHref: () => 'https://aistudio.google.com/prompts/1AbCdEfGhIjKlMnOpQr',
+    };
+
+    // Case 1: 10 turns rendered, 9 older scrolled-off turns virtualized (no footer), latest turn has footer -> ok
+    for (let i = 0; i < 9; i++) {
+      document.body.appendChild(createModelTurn(false));
+    }
+    document.body.appendChild(createModelTurn(true));
+
+    const health = new HealthMonitor({ retryDelayMs: 0 });
+    const dispose = registerAiStudioHealthProbes(health, opts);
+
+    const okSummary = await health.runAllChecks();
+    const okCheck = okSummary.checks.find((c) => c.id === 'dom:turn-footer');
+    expect(okCheck?.status).toBe('ok');
+    expect(okCheck?.details).toContain('1/10 mounted in viewport');
+
+    // Case 2: Older turn has footer, but latest completed model turn is missing its footer -> warn
+    document.body.appendChild(createModelTurn(false));
+    const missingLatestSummary = await health.runAllChecks();
+    const missingLatestCheck = missingLatestSummary.checks.find((c) => c.id === 'dom:turn-footer');
+    expect(missingLatestCheck?.status).toBe('warn');
+    expect(missingLatestCheck?.details).toContain('Latest completed model turn is missing');
+
+    // Case 3: 0/3 turns have a footer -> warn
+    document.body.innerHTML = '';
+    for (let i = 0; i < 3; i++) {
+      document.body.appendChild(createModelTurn(false));
+    }
+    const noneSummary = await health.runAllChecks();
+    const noneCheck = noneSummary.checks.find((c) => c.id === 'dom:turn-footer');
+    expect(noneCheck?.status).toBe('warn');
+    expect(noneCheck?.details).toContain('0/3');
+
+    dispose();
+  });
+
+  it('dom:sidebar-nav recognizes native <a> links and current AI Studio nav labels cleanly', async () => {
+    const nav = document.createElement('nav');
+    vi.spyOn(nav, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: 220,
+      bottom: 800,
+      width: 220,
+      height: 800,
+      toJSON: () => ({}),
+    });
+
+    const addNavLink = (href: string, iconName: string, labelText: string) => {
+      const a = document.createElement('a');
+      a.setAttribute('href', href);
+      const icon = document.createElement('mat-icon');
+      icon.textContent = iconName;
+      const span = document.createElement('span');
+      span.textContent = labelText;
+      a.append(icon, span);
+      nav.appendChild(a);
+    };
+
+    addNavLink('/prompts/new_chat', 'chat', 'Playground');
+    addNavLink('/library', 'history', 'History');
+    addNavLink('/usage', 'bar_chart', 'Dashboard');
+    addNavLink('/generate-image', 'image', 'Images');
+    addNavLink('/generate-video', 'videocam', 'Video');
+    addNavLink('/generate-speech', 'graphic_eq', 'Audio');
+    addNavLink('/docs', 'description', 'Documentation');
+    document.body.appendChild(nav);
+
+    const health = new HealthMonitor({ retryDelayMs: 0 });
+    const dispose = registerAiStudioHealthProbes(health, {
+      doc: document,
+      getPathname: () => '/prompts/new_chat',
+      getHref: () => 'https://aistudio.google.com/prompts/new_chat',
+    });
+
+    const summary = await health.runAllChecks();
+    const sidebarCheck = summary.checks.find((c) => c.id === 'dom:sidebar-nav');
+    expect(sidebarCheck?.status).toBe('ok');
+    expect(sidebarCheck?.details).toContain('7 recognized nav labels');
+
+    dispose();
+  });
 });
 
 describe('Bridge ping/pong heartbeat & PluginManager/Modal integration', () => {
