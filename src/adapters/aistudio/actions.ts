@@ -4,6 +4,7 @@ import {
   isTimestampOrChromeOnly,
   unwrapSingleFencedBlock,
 } from './extraction';
+import { clearWideChatContainers, tagWideChatContainers } from './layout';
 import {
   extractCleanResponse,
   extractModelIdFromElement,
@@ -1257,4 +1258,6 @@ export const aistudioActions: AiStudioActions = {
   rerunLastTurn,
   renameCurrentChat,
   mountModelTurnActionButtons,
+  tagWideChatContainers,
+  clearWideChatContainers,
 };

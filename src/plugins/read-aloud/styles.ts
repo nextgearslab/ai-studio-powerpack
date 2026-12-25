@@ -1,7 +1,7 @@
 export const READ_ALOUD_CSS = `
 .aispp-ra-dock {
   position: fixed;
-  bottom: 138px;
+  bottom: 186px;
   right: 16px;
   z-index: 2147483632;
   display: flex;
@@ -231,7 +231,7 @@ export const READ_ALOUD_CSS = `
 /* Voice & Audio Settings Popover */
 .aispp-ra-popover {
   width: min(350px, calc(100vw - 32px));
-  max-height: calc(100dvh - 224px);
+  max-height: min(420px, calc(100dvh - 120px));
   background: rgba(26, 27, 32, 0.98);
   backdrop-filter: blur(14px);
   border: 1px solid var(--aispp-border);

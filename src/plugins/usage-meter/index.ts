@@ -408,10 +408,21 @@ class UsageMeterController {
       getTabModel: () => this.getTabModelForCurrentRoute(),
       openDashboard: (tab) => this.openDashboard(tab),
       mutateState: (fn) => this.mutateState(fn),
+      timers: ctx.timers,
     });
     if (this.pluginSettings.showHud) {
       ctx.ui.mountFloatingPanel('hud', this.hud.getElement());
     }
+
+    ctx.bus.on('ui:reset-positions', () => {
+      if (this.appState.settings.hudPos !== null) {
+        void this.mutateState((st) => {
+          st.settings.hudPos = null;
+        });
+      } else {
+        this.hud?.applySavedPosition();
+      }
+    });
 
     const startDom = () => {
       if (!this.ctx) return;
@@ -533,6 +544,7 @@ class UsageMeterController {
       pendingTimerId: -1,
       lastDomModel: '',
     };
+    this.hud?.dispose();
     this.hud = null;
     this.dashboard = null;
     this.ctx = null;

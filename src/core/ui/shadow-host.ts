@@ -8,14 +8,26 @@ import {
   type ToolbarButtonDef,
 } from '../types';
 import { clearChildren, h } from './dom';
+import {
+  applyClampedEdgePosition,
+  applyDefaultEdgePosition,
+  getViewportSize,
+  listenViewportResize,
+  measureBoxSize,
+  parseStoredPosition,
+  toEdgePosition,
+  type EdgePosition,
+} from './position';
 import { CORE_SHADOW_CSS } from './styles';
 
-interface LauncherPosition {
-  left: number;
-  top: number;
-}
-
 const HOST_ID = 'aispp-shadow-host';
+const LAUNCHER_FALLBACK_SIZE = { width: 130, height: 38 } as const;
+const DEFAULT_LAUNCHER_POS: EdgePosition = {
+  anchorX: 'right',
+  offsetX: 16,
+  anchorY: 'bottom',
+  offsetY: 16,
+};
 
 export class ShadowHostManager implements ShadowUiHost {
   private readonly storage: StorageManager;
@@ -41,8 +53,8 @@ export class ShadowHostManager implements ShadowUiHost {
   private readonly dialogs = new Map<string, HTMLDialogElement>();
   private onOpenSettingsCb: ((pluginId?: string) => void) | null = null;
   private onCloseSettingsCb: (() => void) | null = null;
-  private launcherPos: LauncherPosition | null = null;
-  private resizeListenerBound = false;
+  private launcherPos: EdgePosition | null = null;
+  private unbindResize: (() => void) | null = null;
 
   constructor(storage: StorageManager) {
     this.storage = storage;
@@ -62,21 +74,23 @@ export class ShadowHostManager implements ShadowUiHost {
   }
 
   async mount(): Promise<void> {
-    this.launcherPos = await this.storage.get<LauncherPosition | null>(
-      STORAGE_KEYS.LAUNCHER_POS,
-      null
-    );
+    const rawPos = await this.storage.get<unknown>(STORAGE_KEYS.LAUNCHER_POS, null);
+    this.launcherPos = parseStoredPosition(rawPos, LAUNCHER_FALLBACK_SIZE, getViewportSize());
     this.ensureMounted();
 
     // Sync launcher position across tabs
-    this.storage.onKeyChange<LauncherPosition | null>(STORAGE_KEYS.LAUNCHER_POS, (next) => {
-      this.launcherPos = next ?? null;
+    this.storage.onKeyChange<unknown>(STORAGE_KEYS.LAUNCHER_POS, (next) => {
+      const boxSize = this.toolbarEl
+        ? measureBoxSize(this.toolbarEl, LAUNCHER_FALLBACK_SIZE)
+        : LAUNCHER_FALLBACK_SIZE;
+      this.launcherPos = parseStoredPosition(next, boxSize, getViewportSize());
       this.applyLauncherPosition();
+      if (this.quickMenuOpen) this.positionQuickMenu();
     });
 
-    if (!this.resizeListenerBound) {
-      this.resizeListenerBound = true;
-      window.addEventListener('resize', () => {
+    if (!this.unbindResize) {
+      this.unbindResize = listenViewportResize(() => {
+        // Render-time clamping only: NEVER mutate or persist launcherPos on resize/zoom.
         this.applyLauncherPosition();
         if (this.quickMenuOpen) this.positionQuickMenu();
       });
@@ -451,24 +465,15 @@ export class ShadowHostManager implements ShadowUiHost {
   private applyLauncherPosition(): void {
     if (!this.toolbarEl) return;
     if (!this.launcherPos) {
-      this.toolbarEl.style.left = '';
-      this.toolbarEl.style.top = '';
-      this.toolbarEl.style.right = '336px';
-      this.toolbarEl.style.bottom = '16px';
+      applyDefaultEdgePosition(this.toolbarEl, DEFAULT_LAUNCHER_POS, {
+        fallbackSize: LAUNCHER_FALLBACK_SIZE,
+      });
       return;
     }
 
-    const width = this.toolbarEl.offsetWidth || 130;
-    const height = this.toolbarEl.offsetHeight || 38;
-    const maxLeft = Math.max(8, window.innerWidth - width - 8);
-    const maxTop = Math.max(8, window.innerHeight - height - 8);
-    const clampedLeft = Math.max(8, Math.min(maxLeft, this.launcherPos.left));
-    const clampedTop = Math.max(8, Math.min(maxTop, this.launcherPos.top));
-
-    this.toolbarEl.style.right = 'auto';
-    this.toolbarEl.style.bottom = 'auto';
-    this.toolbarEl.style.left = `${clampedLeft}px`;
-    this.toolbarEl.style.top = `${clampedTop}px`;
+    applyClampedEdgePosition(this.toolbarEl, this.launcherPos, {
+      fallbackSize: LAUNCHER_FALLBACK_SIZE,
+    });
   }
 
   private attachLauncherDrag(toolbar: HTMLDivElement, handle: HTMLElement): void {
@@ -501,8 +506,10 @@ export class ShadowHostManager implements ShadowUiHost {
 
     handle.addEventListener('pointermove', (e) => {
       if (!dragging) return;
-      const maxLeft = Math.max(8, window.innerWidth - toolbar.offsetWidth - 8);
-      const maxTop = Math.max(8, window.innerHeight - toolbar.offsetHeight - 8);
+      const viewport = getViewportSize();
+      const size = measureBoxSize(toolbar, LAUNCHER_FALLBACK_SIZE);
+      const maxLeft = Math.max(8, viewport.width - size.width - 8);
+      const maxTop = Math.max(8, viewport.height - size.height - 8);
       const nx = Math.max(8, Math.min(maxLeft, origLeft + (e.clientX - startX)));
       const ny = Math.max(8, Math.min(maxTop, origTop + (e.clientY - startY)));
       toolbar.style.left = `${Math.round(nx)}px`;
@@ -516,7 +523,16 @@ export class ShadowHostManager implements ShadowUiHost {
         handle.releasePointerCapture(pointerId);
       } catch {}
       const rect = toolbar.getBoundingClientRect();
-      this.launcherPos = { left: Math.round(rect.left), top: Math.round(rect.top) };
+      const size = {
+        width: rect.width || toolbar.offsetWidth || LAUNCHER_FALLBACK_SIZE.width,
+        height: rect.height || toolbar.offsetHeight || LAUNCHER_FALLBACK_SIZE.height,
+      };
+      this.launcherPos = toEdgePosition(
+        { left: rect.left, top: rect.top },
+        size,
+        getViewportSize()
+      );
+      this.applyLauncherPosition();
       void this.storage.set(STORAGE_KEYS.LAUNCHER_POS, this.launcherPos);
     };
 
@@ -627,20 +643,25 @@ export class ShadowHostManager implements ShadowUiHost {
 
   private positionQuickMenu(): void {
     if (!this.quickMenuEl || !this.quickActionsBtn) return;
+    if (!this.quickActionsBtn.isConnected || this.quickActionsBtn.hidden) {
+      this.closeQuickMenu(false);
+      return;
+    }
     const anchor = this.quickActionsBtn.getBoundingClientRect();
     const menuRect = this.quickMenuEl.getBoundingClientRect();
+    const viewport = getViewportSize();
     const menuW = menuRect.width || 210;
     const menuH = menuRect.height || 48;
     const pad = 8;
 
     let left = anchor.right - menuW;
-    left = Math.max(pad, Math.min(window.innerWidth - menuW - pad, left));
+    left = Math.max(pad, Math.min(viewport.width - menuW - pad, left));
 
     const spaceAbove = anchor.top - pad;
     const top =
       spaceAbove >= menuH + 6
         ? anchor.top - menuH - 6
-        : Math.min(window.innerHeight - menuH - pad, anchor.bottom + 6);
+        : Math.min(viewport.height - menuH - pad, anchor.bottom + 6);
 
     this.quickMenuEl.style.left = `${Math.round(left)}px`;
     this.quickMenuEl.style.top = `${Math.round(Math.max(pad, top))}px`;

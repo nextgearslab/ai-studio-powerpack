@@ -11,6 +11,14 @@ export {
   isTimestampOrChromeOnly,
   unwrapSingleFencedBlock,
 } from './extraction';
+export {
+  WIDE_CHAT_ATTR,
+  WIDE_CHAT_CODE_SELECTORS,
+  WIDE_CHAT_PROSE_SELECTORS,
+  clearWideChatContainers,
+  tagWideChatContainers,
+  type WideChatRole,
+} from './layout';
 export * from './types';
 
 export const aistudioAdapter: AiStudioAdapter = {

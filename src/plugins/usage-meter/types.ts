@@ -1,3 +1,5 @@
+import type { StoredPosition } from '../../core/ui/position';
+
 export type PlanTier = 'FREE' | 'PRO' | 'ULTRA';
 export type PrimaryMetric = 'raw' | 'w5';
 export type TimezoneMode = 'pacific' | 'fixed_pst';
@@ -20,7 +22,7 @@ export interface UsageMeterSettings {
   countCrashes5xx: boolean;
   autoSaveLockout: boolean;
   planCaps: Record<PlanTier, PlanCapConfig>;
-  hudPos: { left: number; top: number } | null;
+  hudPos: StoredPosition | null;
   hudCollapsed: boolean;
 }
 

@@ -72,6 +72,10 @@ export class PluginManager {
     return this.storage;
   }
 
+  resetFloatingPositions(): void {
+    this.bus.emit('ui:reset-positions', {});
+  }
+
   getRuntimeInfo(id: string): PluginRuntimeInfo {
     return this.runtime.get(id) ?? { id, status: 'disabled' };
   }

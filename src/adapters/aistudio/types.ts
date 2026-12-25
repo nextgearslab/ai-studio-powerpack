@@ -224,6 +224,8 @@ export interface AiStudioActions {
     opts?: RenameCurrentChatOptions
   ): Promise<RenameChatResult>;
   mountModelTurnActionButtons(opts: TurnActionMountOptions): TurnActionMountHandle;
+  tagWideChatContainers(root?: Document): () => void;
+  clearWideChatContainers(root?: Document): void;
 }
 
 export interface AiStudioAdapter {

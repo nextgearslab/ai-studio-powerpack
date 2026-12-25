@@ -1,6 +1,11 @@
 import type { DisposableTracker, ShadowUiHost } from '../../core/types';
 import { clearChildren, h } from '../../core/ui/dom';
 import {
+  applyDefaultEdgePosition,
+  listenViewportResize,
+  type EdgePosition,
+} from '../../core/ui/position';
+import {
   MAX_PITCH,
   MAX_RATE,
   MIN_PITCH,
@@ -15,6 +20,13 @@ import {
 } from './speech';
 
 const PANEL_ID = 'player-dock';
+const DOCK_FALLBACK_SIZE = { width: 416, height: 84 } as const;
+const DEFAULT_DOCK_POS: EdgePosition = {
+  anchorX: 'right',
+  offsetX: 16,
+  anchorY: 'bottom',
+  offsetY: 186,
+};
 const SPEED_PRESETS = [0.85, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0] as const;
 const SLIDER_DEBOUNCE_MS = 120;
 const SCRUB_MAX = 1000;
@@ -60,6 +72,7 @@ export class ReadAloudUi {
 
   // DOM refs (pure h() inside Shadow DOM)
   private dockEl: HTMLDivElement | null = null;
+  private unbindResize: (() => void) | null = null;
   private barEl: HTMLDivElement | null = null;
   private playPauseBtn: HTMLButtonElement | null = null;
   private prevBtn: HTMLButtonElement | null = null;
@@ -627,10 +640,24 @@ export class ReadAloudUi {
     this.dockEl = h('div', { className: 'aispp-ra-dock' }, this.popoverEl, this.barEl);
     this.ui.mountFloatingPanel(PANEL_ID, this.dockEl);
     this.mounted = true;
+    this.applyDockPosition();
+    this.unbindResize?.();
+    this.unbindResize = listenViewportResize(() => {
+      this.applyDockPosition();
+    }, this.timers);
+  }
+
+  private applyDockPosition(): void {
+    if (!this.dockEl) return;
+    applyDefaultEdgePosition(this.dockEl, DEFAULT_DOCK_POS, {
+      fallbackSize: DOCK_FALLBACK_SIZE,
+    });
   }
 
   private unmountDock(): void {
     this.clearPendingTimers();
+    this.unbindResize?.();
+    this.unbindResize = null;
     if (!this.mounted) return;
     this.ui.unmountFloatingPanel(PANEL_ID);
     this.mounted = false;
@@ -784,6 +811,7 @@ export class ReadAloudUi {
     }
 
     this.populateVoiceDropdown();
+    this.applyDockPosition();
   }
 
   private populateVoiceDropdown(): void {

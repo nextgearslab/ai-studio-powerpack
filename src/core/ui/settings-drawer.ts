@@ -130,7 +130,8 @@ export class SettingsDrawer {
         className: 'aispp-btn aispp-btn-sm',
         onClick: async () => {
           await this.ui.resetLauncherPosition();
-          this.ui.toast('Powerpack launcher position reset', { level: 'info', durationMs: 2000 });
+          this.manager.resetFloatingPositions();
+          this.ui.toast('Floating widget positions reset', { level: 'info', durationMs: 2000 });
         },
       },
       'Reset Launcher Pos'

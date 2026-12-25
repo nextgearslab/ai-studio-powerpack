@@ -63,7 +63,7 @@ export const CORE_SHADOW_CSS = `
 .aispp-toolbar {
   position: fixed;
   bottom: 16px;
-  right: 336px;
+  right: 16px;
   z-index: 2147483630;
   display: flex;
   align-items: center;

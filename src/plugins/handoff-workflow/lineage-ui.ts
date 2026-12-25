@@ -1,5 +1,6 @@
 import type { DisposableTracker } from '../../core/types';
 import { clearChildren, h } from '../../core/ui/dom';
+import { getViewportSize, listenViewportResize } from '../../core/ui/position';
 import {
   extractPromptIdFromUrl,
   getChatLineagePosition,
@@ -106,6 +107,7 @@ export class LineageQuickJumpPopover {
   private readonly cb: LineagePopoverCallbacks;
   private popoverEl: HTMLDivElement | null = null;
   private anchorEl: HTMLElement | null = null;
+  private anchorWasConnected = false;
   private unbindDismiss: Array<() => void> = [];
 
   constructor(cb: LineagePopoverCallbacks) {
@@ -140,6 +142,7 @@ export class LineageQuickJumpPopover {
 
     this.close();
     this.anchorEl = anchorEl;
+    this.anchorWasConnected = anchorEl.isConnected;
     const el = this.buildPopover(pos, store, chatId);
     this.popoverEl = el;
     this.cb.mountFloatingPanel(POPOVER_PANEL_ID, el);
@@ -176,6 +179,7 @@ export class LineageQuickJumpPopover {
       this.popoverEl = null;
     }
     this.anchorEl = null;
+    this.anchorWasConnected = false;
   }
 
   private buildPopover(
@@ -346,21 +350,26 @@ export class LineageQuickJumpPopover {
 
   private positionToAnchor(): void {
     if (!this.popoverEl || !this.anchorEl) return;
+    if (this.anchorWasConnected && !this.anchorEl.isConnected) {
+      this.close();
+      return;
+    }
     const anchor = this.anchorEl.getBoundingClientRect();
     const popRect = this.popoverEl.getBoundingClientRect();
+    const viewport = getViewportSize();
     const popW = popRect.width || 320;
     const popH = popRect.height || 180;
     const pad = 10;
 
     let left = anchor.left + anchor.width / 2 - popW / 2;
-    left = Math.max(pad, Math.min(window.innerWidth - popW - pad, left));
+    left = Math.max(pad, Math.min(viewport.width - popW - pad, left));
 
     const spaceAbove = anchor.top - pad;
     let top =
       spaceAbove >= popH + 8
         ? anchor.top - popH - 8
-        : Math.min(window.innerHeight - popH - pad, anchor.bottom + 8);
-    top = Math.max(pad, Math.min(window.innerHeight - popH - pad, top));
+        : Math.min(viewport.height - popH - pad, anchor.bottom + 8);
+    top = Math.max(pad, Math.min(viewport.height - popH - pad, top));
 
     this.popoverEl.style.left = `${Math.round(left)}px`;
     this.popoverEl.style.top = `${Math.round(top)}px`;
@@ -395,9 +404,12 @@ export class LineageQuickJumpPopover {
       }
     });
 
-    const unsubResize = this.cb.timers.addEventListener(window, 'resize', () => {
+    const unsubResize = listenViewportResize(() => {
       this.positionToAnchor();
-    });
+      if (typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => this.positionToAnchor());
+      }
+    }, this.cb.timers);
 
     this.unbindDismiss = [unsubPointer, unsubKey, unsubResize];
   }

@@ -83,6 +83,7 @@ export interface PowerpackEvents {
   'quota:limit-hit': QuotaLimitHitEvent;
   'aistudio:generation-attempt': GenerationAttemptEvent;
   'ui:open-settings': { pluginId?: string };
+  'ui:reset-positions': Record<string, never>;
   [customEvent: `custom:${string}`]: unknown;
 }
 

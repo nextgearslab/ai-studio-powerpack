@@ -1,4 +1,15 @@
+import type { DisposableTracker } from '../../core/types';
 import { clearChildren, h } from '../../core/ui/dom';
+import {
+  applyClampedEdgePosition,
+  applyDefaultEdgePosition,
+  getViewportSize,
+  listenViewportResize,
+  measureBoxSize,
+  parseStoredPosition,
+  toEdgePosition,
+  type EdgePosition,
+} from '../../core/ui/position';
 import {
   computeAnalytics,
   computeModelMeterDisplay,
@@ -10,6 +21,15 @@ import { fmtM } from './timezone';
 import type { UsageMeterState } from './types';
 
 export type DashboardTab = 'live' | 'caps' | 'history' | 'tools' | 'settings';
+
+const HUD_FALLBACK_SIZE = { width: 260, height: 112 } as const;
+const HUD_COLLAPSED_FALLBACK_SIZE = { width: 156, height: 34 } as const;
+const DEFAULT_HUD_POS: EdgePosition = {
+  anchorX: 'right',
+  offsetX: 16,
+  anchorY: 'bottom',
+  offsetY: 64,
+};
 
 export function statusColorsForPct(
   pct: number,
@@ -26,11 +46,15 @@ export interface HudCallbacks {
   getTabModel: () => string;
   openDashboard: (tab: DashboardTab) => void;
   mutateState: (fn: (st: UsageMeterState) => void) => Promise<UsageMeterState>;
+  timers?: DisposableTracker;
 }
 
 export class UsageMeterHud {
   private readonly cb: HudCallbacks;
   private root: HTMLDivElement | null = null;
+  private unbindResize: (() => void) | null = null;
+  private lastRawPosRef: unknown = undefined;
+  private cachedEdgePos: EdgePosition | null = null;
 
   constructor(cb: HudCallbacks) {
     this.cb = cb;
@@ -41,24 +65,66 @@ export class UsageMeterHud {
       this.root = h('div', { className: 'asum-hud' });
       this.attachDrag(this.root);
       this.applySavedPosition();
+      this.bindResize();
     }
     return this.root;
   }
 
+  dispose(): void {
+    this.unbindResize?.();
+    this.unbindResize = null;
+    this.lastRawPosRef = undefined;
+    this.cachedEdgePos = null;
+    this.root = null;
+  }
+
   applySavedPosition(): void {
     if (!this.root) return;
-    const pos = this.cb.getState().settings.hudPos;
-    if (pos) {
-      this.root.style.right = 'auto';
-      this.root.style.bottom = 'auto';
-      this.root.style.left = `${Math.max(4, Math.min(pos.left, window.innerWidth - 120))}px`;
-      this.root.style.top = `${Math.max(4, Math.min(pos.top, window.innerHeight - 60))}px`;
-    } else {
-      this.root.style.left = '';
-      this.root.style.top = '';
-      this.root.style.right = '16px';
-      this.root.style.bottom = '16px';
+    const settings = this.cb.getState().settings;
+    const fallbackSize = settings.hudCollapsed
+      ? HUD_COLLAPSED_FALLBACK_SIZE
+      : HUD_FALLBACK_SIZE;
+    const edgePos = this.resolveEdgePosition(settings.hudPos, fallbackSize);
+
+    if (!edgePos) {
+      applyDefaultEdgePosition(this.root, DEFAULT_HUD_POS, {
+        fallbackSize,
+      });
+      return;
     }
+
+    // Render-time clamping only: NEVER mutate or persist hudPos on resize/zoom.
+    applyClampedEdgePosition(this.root, edgePos, {
+      fallbackSize,
+    });
+  }
+
+  private bindResize(): void {
+    if (this.unbindResize) return;
+    this.unbindResize = listenViewportResize(() => {
+      this.applySavedPosition();
+    }, this.cb.timers);
+  }
+
+  private resolveEdgePosition(
+    rawPos: unknown,
+    fallbackSize: { width: number; height: number }
+  ): EdgePosition | null {
+    if (!rawPos) {
+      this.lastRawPosRef = null;
+      this.cachedEdgePos = null;
+      return null;
+    }
+
+    if (rawPos === this.lastRawPosRef) {
+      return this.cachedEdgePos;
+    }
+
+    const size = this.root ? measureBoxSize(this.root, fallbackSize) : fallbackSize;
+    const parsed = parseStoredPosition(rawPos, size, getViewportSize());
+    this.lastRawPosRef = rawPos;
+    this.cachedEdgePos = parsed;
+    return parsed;
   }
 
   render(): void {
@@ -248,14 +314,12 @@ export class UsageMeterHud {
 
     target.addEventListener('pointermove', (e) => {
       if (!dragging) return;
-      const nx = Math.max(
-        4,
-        Math.min(window.innerWidth - target.offsetWidth - 4, origLeft + (e.clientX - startX))
-      );
-      const ny = Math.max(
-        4,
-        Math.min(window.innerHeight - target.offsetHeight - 4, origTop + (e.clientY - startY))
-      );
+      const viewport = getViewportSize();
+      const size = measureBoxSize(target, HUD_FALLBACK_SIZE);
+      const maxLeft = Math.max(8, viewport.width - size.width - 8);
+      const maxTop = Math.max(8, viewport.height - size.height - 8);
+      const nx = Math.max(8, Math.min(maxLeft, origLeft + (e.clientX - startX)));
+      const ny = Math.max(8, Math.min(maxTop, origTop + (e.clientY - startY)));
       target.style.left = `${Math.round(nx)}px`;
       target.style.top = `${Math.round(ny)}px`;
     });
@@ -267,8 +331,23 @@ export class UsageMeterHud {
         target.releasePointerCapture(e.pointerId);
       } catch {}
       const rect = target.getBoundingClientRect();
+      const fallbackSize = this.cb.getState().settings.hudCollapsed
+        ? HUD_COLLAPSED_FALLBACK_SIZE
+        : HUD_FALLBACK_SIZE;
+      const size = {
+        width: rect.width || target.offsetWidth || fallbackSize.width,
+        height: rect.height || target.offsetHeight || fallbackSize.height,
+      };
+      const edgePos = toEdgePosition(
+        { left: rect.left, top: rect.top },
+        size,
+        getViewportSize()
+      );
+      this.lastRawPosRef = edgePos;
+      this.cachedEdgePos = edgePos;
+      applyClampedEdgePosition(target, edgePos, { fallbackSize: size });
       void this.cb.mutateState((st) => {
-        st.settings.hudPos = { left: Math.round(rect.left), top: Math.round(rect.top) };
+        st.settings.hudPos = edgePos;
       });
     };
 
