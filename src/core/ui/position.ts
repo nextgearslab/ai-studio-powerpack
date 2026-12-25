@@ -31,7 +31,10 @@ export interface ViewportCoords {
   top: number;
 }
 
-export const DEFAULT_VIEWPORT_MARGIN = 8;
+export const DEFAULT_VIEWPORT_MARGIN = 12;
+export const DRAG_THRESHOLD_PX = 4;
+
+const MIN_MEASURED_EDGE_PX = 16;
 
 export function getViewportSize(): ViewportSize {
   if (typeof window === 'undefined') {
@@ -88,8 +91,8 @@ export function toEdgePosition(
 
 /**
  * Parses either a modern EdgePosition or legacy `{ left, top }` / `{ x, y }` position.
- * Legacy positions are migrated to nearest-edge coordinates unless completely out of bounds,
- * in which case `null` is returned so the caller falls back cleanly to its default anchor.
+ * Corrupted or completely out-of-bounds positions return `null` so the widget auto-heals
+ * back to its default edge-anchored position.
  */
 export function parseStoredPosition(
   raw: unknown,
@@ -99,7 +102,20 @@ export function parseStoredPosition(
 ): EdgePosition | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
 
+  const safeW = Math.max(0, elSize.width);
+  const safeH = Math.max(0, elSize.height);
+
   if (isEdgePosition(raw)) {
+    // Auto-heal corrupted negative off-screen or absurdly huge offsets.
+    if (
+      raw.offsetX < -safeW ||
+      raw.offsetY < -safeH ||
+      raw.offsetX > Math.max(viewport.width, 4096) ||
+      raw.offsetY > Math.max(viewport.height, 4096)
+    ) {
+      return null;
+    }
+
     return {
       anchorX: raw.anchorX,
       offsetX: Math.max(margin, Math.round(raw.offsetX)),
@@ -124,9 +140,6 @@ export function parseStoredPosition(
 
   if (!Number.isFinite(rawLeft) || !Number.isFinite(rawTop)) return null;
 
-  const safeW = Math.max(0, elSize.width);
-  const safeH = Math.max(0, elSize.height);
-
   // Reject completely off-screen legacy coordinates so the widget resets cleanly.
   if (
     rawLeft < -safeW ||
@@ -141,8 +154,9 @@ export function parseStoredPosition(
 }
 
 /**
- * Computes clamped render-time viewport coordinates from an EdgePosition.
- * Pure function: NEVER mutates `pos`, so zooming in and back out restores the exact position.
+ * Computes strictly clamped render-time viewport coordinates from an EdgePosition.
+ * Guarantees the entire element stays inside `[margin, viewport - size - margin]`
+ * whenever it fits, and NEVER mutates `pos`.
  */
 export function computeClampedViewportCoords(
   pos: EdgePosition,
@@ -171,18 +185,56 @@ export function computeClampedViewportCoords(
   };
 }
 
-export function measureBoxSize(el: HTMLElement, fallback: BoxSize): BoxSize {
-  let width = el.offsetWidth;
-  let height = el.offsetHeight;
-  if ((!width || !height) && typeof el.getBoundingClientRect === 'function') {
-    const rect = el.getBoundingClientRect();
-    if (!width && rect.width > 0) width = rect.width;
-    if (!height && rect.height > 0) height = rect.height;
+/**
+ * Measures a connected element's rendered box size. Ignores unmounted or transiently
+ * empty boxes (e.g., border-only 2px height before content paints) by falling back to
+ * `fallback` and reporting `measured: false` so callers can schedule a post-layout re-clamp.
+ */
+export function measureElementSize(
+  el: HTMLElement,
+  fallback: BoxSize
+): { size: BoxSize; measured: boolean } {
+  let width = 0;
+  let height = 0;
+
+  if (el.isConnected) {
+    width = el.offsetWidth;
+    height = el.offsetHeight;
+    if ((width < MIN_MEASURED_EDGE_PX || height < MIN_MEASURED_EDGE_PX) && typeof el.getBoundingClientRect === 'function') {
+      const rect = el.getBoundingClientRect();
+      if (width < MIN_MEASURED_EDGE_PX && rect.width >= MIN_MEASURED_EDGE_PX) {
+        width = Math.round(rect.width);
+      }
+      if (height < MIN_MEASURED_EDGE_PX && rect.height >= MIN_MEASURED_EDGE_PX) {
+        height = Math.round(rect.height);
+      }
+    }
   }
+
+  const measured = width >= MIN_MEASURED_EDGE_PX && height >= MIN_MEASURED_EDGE_PX;
   return {
-    width: width > 0 ? width : fallback.width,
-    height: height > 0 ? height : fallback.height,
+    size: {
+      width: width >= MIN_MEASURED_EDGE_PX ? width : fallback.width,
+      height: height >= MIN_MEASURED_EDGE_PX ? height : fallback.height,
+    },
+    measured,
   };
+}
+
+export function measureBoxSize(el: HTMLElement, fallback: BoxSize): BoxSize {
+  return measureElementSize(el, fallback).size;
+}
+
+export function hasMeasuredLayout(el: HTMLElement): boolean {
+  if (!el.isConnected) return false;
+  if (el.offsetWidth >= MIN_MEASURED_EDGE_PX && el.offsetHeight >= MIN_MEASURED_EDGE_PX) {
+    return true;
+  }
+  if (typeof el.getBoundingClientRect === 'function') {
+    const rect = el.getBoundingClientRect();
+    return rect.width >= MIN_MEASURED_EDGE_PX && rect.height >= MIN_MEASURED_EDGE_PX;
+  }
+  return false;
 }
 
 export function fitsWithinViewport(
@@ -211,7 +263,8 @@ export function fitsWithinViewport(
 }
 
 /**
- * Applies render-time clamped left/top styles derived from an EdgePosition.
+ * Applies strictly clamped render-time `left`/`top` styles derived from an EdgePosition,
+ * explicitly clearing opposing `right`/`bottom` edges so stylesheet rules never conflict.
  */
 export function applyClampedEdgePosition(
   el: HTMLElement,
@@ -238,6 +291,7 @@ export function applyClampedEdgePosition(
 /**
  * Applies either native CSS edge anchoring (when the widget fits comfortably in the viewport)
  * or render-time clamped coordinates when zoomed/resized into a smaller viewport.
+ * Explicitly sets opposing edges to `'auto'` so stylesheet defaults never fight inline positioning.
  */
 export function applyDefaultEdgePosition(
   el: HTMLElement,
@@ -253,10 +307,10 @@ export function applyDefaultEdgePosition(
   const elSize = measureBoxSize(el, opts.fallbackSize ?? { width: 160, height: 48 });
 
   if (fitsWithinViewport(defaultPos, elSize, viewport, margin)) {
-    el.style.left = defaultPos.anchorX === 'left' ? `${defaultPos.offsetX}px` : '';
-    el.style.right = defaultPos.anchorX === 'right' ? `${defaultPos.offsetX}px` : '';
-    el.style.top = defaultPos.anchorY === 'top' ? `${defaultPos.offsetY}px` : '';
-    el.style.bottom = defaultPos.anchorY === 'bottom' ? `${defaultPos.offsetY}px` : '';
+    el.style.left = defaultPos.anchorX === 'left' ? `${defaultPos.offsetX}px` : 'auto';
+    el.style.right = defaultPos.anchorX === 'right' ? `${defaultPos.offsetX}px` : 'auto';
+    el.style.top = defaultPos.anchorY === 'top' ? `${defaultPos.offsetY}px` : 'auto';
+    el.style.bottom = defaultPos.anchorY === 'bottom' ? `${defaultPos.offsetY}px` : 'auto';
     return;
   }
 
@@ -265,6 +319,23 @@ export function applyDefaultEdgePosition(
     margin,
     viewport,
   });
+}
+
+/**
+ * Observes layout size changes on a floating widget (e.g. initial paint, expand/collapse,
+ * dynamic badges) so it re-clamps from its unmodified EdgePosition without clipping.
+ */
+export function observeElementResize(
+  el: HTMLElement,
+  onResize: () => void
+): () => void {
+  if (typeof ResizeObserver === 'undefined') return () => {};
+  const observer = new ResizeObserver(() => {
+    if (!hasMeasuredLayout(el)) return;
+    onResize();
+  });
+  observer.observe(el);
+  return () => observer.disconnect();
 }
 
 /**

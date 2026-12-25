@@ -1,11 +1,15 @@
 import type { DisposableTracker } from '../../core/types';
 import { clearChildren, h } from '../../core/ui/dom';
 import {
+  DEFAULT_VIEWPORT_MARGIN,
+  DRAG_THRESHOLD_PX,
   applyClampedEdgePosition,
   applyDefaultEdgePosition,
   getViewportSize,
+  hasMeasuredLayout,
   listenViewportResize,
   measureBoxSize,
+  observeElementResize,
   parseStoredPosition,
   toEdgePosition,
   type EdgePosition,
@@ -53,7 +57,10 @@ export class UsageMeterHud {
   private readonly cb: HudCallbacks;
   private root: HTMLDivElement | null = null;
   private unbindResize: (() => void) | null = null;
-  private lastRawPosRef: unknown = undefined;
+  private unbindElementResize: (() => void) | null = null;
+  private pendingRafId: number | null = null;
+  private isDragging = false;
+  private lastRawPosKey: string | null = null;
   private cachedEdgePos: EdgePosition | null = null;
 
   constructor(cb: HudCallbacks) {
@@ -64,16 +71,28 @@ export class UsageMeterHud {
     if (!this.root) {
       this.root = h('div', { className: 'asum-hud' });
       this.attachDrag(this.root);
-      this.applySavedPosition();
       this.bindResize();
+      this.unbindElementResize = observeElementResize(this.root, () => {
+        if (!this.isDragging) {
+          this.applySavedPosition();
+        }
+      });
+      this.applySavedPosition();
     }
     return this.root;
   }
 
   dispose(): void {
+    if (this.pendingRafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(this.pendingRafId);
+      this.pendingRafId = null;
+    }
     this.unbindResize?.();
     this.unbindResize = null;
-    this.lastRawPosRef = undefined;
+    this.unbindElementResize?.();
+    this.unbindElementResize = null;
+    this.isDragging = false;
+    this.lastRawPosKey = null;
     this.cachedEdgePos = null;
     this.root = null;
   }
@@ -89,13 +108,31 @@ export class UsageMeterHud {
     if (!edgePos) {
       applyDefaultEdgePosition(this.root, DEFAULT_HUD_POS, {
         fallbackSize,
+        margin: DEFAULT_VIEWPORT_MARGIN,
       });
-      return;
+    } else {
+      // Render-time clamping only: NEVER mutate or persist hudPos on resize/zoom/render.
+      applyClampedEdgePosition(this.root, edgePos, {
+        fallbackSize,
+        margin: DEFAULT_VIEWPORT_MARGIN,
+      });
     }
 
-    // Render-time clamping only: NEVER mutate or persist hudPos on resize/zoom.
-    applyClampedEdgePosition(this.root, edgePos, {
-      fallbackSize,
+    // If layout has not painted real dimensions yet (0x0 or unmounted), re-clamp on next frame.
+    if (!hasMeasuredLayout(this.root)) {
+      this.schedulePostLayoutClamp();
+    }
+  }
+
+  private schedulePostLayoutClamp(): void {
+    if (this.pendingRafId !== null) return;
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') return;
+    this.pendingRafId = window.requestAnimationFrame(() => {
+      this.pendingRafId = null;
+      if (!this.root || this.isDragging) return;
+      if (hasMeasuredLayout(this.root)) {
+        this.applySavedPosition();
+      }
     });
   }
 
@@ -111,18 +148,25 @@ export class UsageMeterHud {
     fallbackSize: { width: number; height: number }
   ): EdgePosition | null {
     if (!rawPos) {
-      this.lastRawPosRef = null;
+      this.lastRawPosKey = null;
       this.cachedEdgePos = null;
       return null;
     }
 
-    if (rawPos === this.lastRawPosRef) {
+    let key: string;
+    try {
+      key = JSON.stringify(rawPos);
+    } catch {
+      key = String(rawPos);
+    }
+
+    if (key === this.lastRawPosKey) {
       return this.cachedEdgePos;
     }
 
     const size = this.root ? measureBoxSize(this.root, fallbackSize) : fallbackSize;
-    const parsed = parseStoredPosition(rawPos, size, getViewportSize());
-    this.lastRawPosRef = rawPos;
+    const parsed = parseStoredPosition(rawPos, size, getViewportSize(), DEFAULT_VIEWPORT_MARGIN);
+    this.lastRawPosKey = key;
     this.cachedEdgePos = parsed;
     return parsed;
   }
@@ -145,7 +189,6 @@ export class UsageMeterHud {
 
     clearChildren(hudNode);
     hudNode.className = settings.hudCollapsed ? 'asum-hud asum-collapsed' : 'asum-hud';
-    this.applySavedPosition();
 
     if (settings.hudCollapsed) {
       const mini = h(
@@ -182,6 +225,7 @@ export class UsageMeterHud {
         )
       );
       hudNode.appendChild(mini);
+      this.applySavedPosition();
       return;
     }
 
@@ -283,75 +327,112 @@ export class UsageMeterHud {
     );
 
     hudNode.append(head, body);
+    this.applySavedPosition();
   }
 
   private attachDrag(target: HTMLDivElement): void {
-    let dragging = false;
+    let pointerActive = false;
+    let hasDragged = false;
+    let pointerId = -1;
     let startX = 0;
     let startY = 0;
     let origLeft = 0;
     let origTop = 0;
 
     target.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
       const elTarget = e.target as HTMLElement | null;
       const head = elTarget?.closest('.asum-hud-head');
       if (!head || elTarget?.closest('button')) return;
-      dragging = true;
+      pointerActive = true;
+      hasDragged = false;
+      pointerId = e.pointerId;
       const rect = target.getBoundingClientRect();
       startX = e.clientX;
       startY = e.clientY;
       origLeft = rect.left;
       origTop = rect.top;
-      target.style.right = 'auto';
-      target.style.bottom = 'auto';
-      target.style.left = `${origLeft}px`;
-      target.style.top = `${origTop}px`;
-      try {
-        target.setPointerCapture(e.pointerId);
-      } catch {}
       e.preventDefault();
     });
 
     target.addEventListener('pointermove', (e) => {
-      if (!dragging) return;
+      if (!pointerActive || e.pointerId !== pointerId) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+
+      if (!hasDragged) {
+        if (Math.hypot(dx, dy) <= DRAG_THRESHOLD_PX) return;
+        hasDragged = true;
+        this.isDragging = true;
+        target.style.right = 'auto';
+        target.style.bottom = 'auto';
+        target.style.left = `${Math.round(origLeft)}px`;
+        target.style.top = `${Math.round(origTop)}px`;
+        try {
+          target.setPointerCapture(pointerId);
+        } catch {}
+      }
+
       const viewport = getViewportSize();
-      const size = measureBoxSize(target, HUD_FALLBACK_SIZE);
-      const maxLeft = Math.max(8, viewport.width - size.width - 8);
-      const maxTop = Math.max(8, viewport.height - size.height - 8);
-      const nx = Math.max(8, Math.min(maxLeft, origLeft + (e.clientX - startX)));
-      const ny = Math.max(8, Math.min(maxTop, origTop + (e.clientY - startY)));
+      const fallbackSize = this.cb.getState().settings.hudCollapsed
+        ? HUD_COLLAPSED_FALLBACK_SIZE
+        : HUD_FALLBACK_SIZE;
+      const size = measureBoxSize(target, fallbackSize);
+      const maxLeft = Math.max(DEFAULT_VIEWPORT_MARGIN, viewport.width - size.width - DEFAULT_VIEWPORT_MARGIN);
+      const maxTop = Math.max(DEFAULT_VIEWPORT_MARGIN, viewport.height - size.height - DEFAULT_VIEWPORT_MARGIN);
+      const nx = Math.max(DEFAULT_VIEWPORT_MARGIN, Math.min(maxLeft, origLeft + dx));
+      const ny = Math.max(DEFAULT_VIEWPORT_MARGIN, Math.min(maxTop, origTop + dy));
       target.style.left = `${Math.round(nx)}px`;
       target.style.top = `${Math.round(ny)}px`;
     });
 
-    const endDrag = (e: PointerEvent) => {
-      if (!dragging) return;
-      dragging = false;
-      try {
-        target.releasePointerCapture(e.pointerId);
-      } catch {}
+    const finishDrag = (e: PointerEvent, canceled: boolean) => {
+      if (!pointerActive || e.pointerId !== pointerId) return;
+      const didDrag = hasDragged;
+      pointerActive = false;
+      hasDragged = false;
+      this.isDragging = false;
+      if (didDrag) {
+        try {
+          target.releasePointerCapture(pointerId);
+        } catch {}
+      }
+      pointerId = -1;
+
+      // Plain click (no drag beyond threshold): NEVER mutate or persist hudPos.
+      if (!didDrag) return;
+
+      if (canceled) {
+        this.applySavedPosition();
+        return;
+      }
+
       const rect = target.getBoundingClientRect();
       const fallbackSize = this.cb.getState().settings.hudCollapsed
         ? HUD_COLLAPSED_FALLBACK_SIZE
         : HUD_FALLBACK_SIZE;
-      const size = {
-        width: rect.width || target.offsetWidth || fallbackSize.width,
-        height: rect.height || target.offsetHeight || fallbackSize.height,
-      };
+      const size = measureBoxSize(target, {
+        width: rect.width >= 16 ? Math.round(rect.width) : fallbackSize.width,
+        height: rect.height >= 16 ? Math.round(rect.height) : fallbackSize.height,
+      });
       const edgePos = toEdgePosition(
         { left: rect.left, top: rect.top },
         size,
-        getViewportSize()
+        getViewportSize(),
+        DEFAULT_VIEWPORT_MARGIN
       );
-      this.lastRawPosRef = edgePos;
+      this.lastRawPosKey = JSON.stringify(edgePos);
       this.cachedEdgePos = edgePos;
-      applyClampedEdgePosition(target, edgePos, { fallbackSize: size });
+      applyClampedEdgePosition(target, edgePos, {
+        fallbackSize: size,
+        margin: DEFAULT_VIEWPORT_MARGIN,
+      });
       void this.cb.mutateState((st) => {
         st.settings.hudPos = edgePos;
       });
     };
 
-    target.addEventListener('pointerup', endDrag);
-    target.addEventListener('pointercancel', endDrag);
+    target.addEventListener('pointerup', (e) => finishDrag(e, false));
+    target.addEventListener('pointercancel', (e) => finishDrag(e, true));
   }
 }

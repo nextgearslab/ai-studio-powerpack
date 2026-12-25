@@ -9,11 +9,15 @@ import {
 } from '../types';
 import { clearChildren, h } from './dom';
 import {
+  DEFAULT_VIEWPORT_MARGIN,
+  DRAG_THRESHOLD_PX,
   applyClampedEdgePosition,
   applyDefaultEdgePosition,
   getViewportSize,
+  hasMeasuredLayout,
   listenViewportResize,
   measureBoxSize,
+  observeElementResize,
   parseStoredPosition,
   toEdgePosition,
   type EdgePosition,
@@ -55,6 +59,9 @@ export class ShadowHostManager implements ShadowUiHost {
   private onCloseSettingsCb: (() => void) | null = null;
   private launcherPos: EdgePosition | null = null;
   private unbindResize: (() => void) | null = null;
+  private unbindToolbarResize: (() => void) | null = null;
+  private pendingPosRafId: number | null = null;
+  private isDraggingLauncher = false;
 
   constructor(storage: StorageManager) {
     this.storage = storage;
@@ -184,7 +191,6 @@ export class ShadowHostManager implements ShadowUiHost {
 
       this.attachLauncherDrag(this.toolbarEl, dragHandle);
       this.bindQuickMenuDismiss();
-      this.applyLauncherPosition();
       this.renderQuickMenu();
 
       this.shadow.append(
@@ -208,9 +214,18 @@ export class ShadowHostManager implements ShadowUiHost {
       for (const dlg of this.dialogs.values()) {
         this.dialogLayer.appendChild(dlg);
       }
+
+      this.unbindToolbarResize?.();
+      this.unbindToolbarResize = observeElementResize(this.toolbarEl, () => {
+        if (!this.isDraggingLauncher) {
+          this.applyLauncherPosition();
+          if (this.quickMenuOpen) this.positionQuickMenu();
+        }
+      });
     }
 
     parent.appendChild(this.hostEl);
+    this.applyLauncherPosition();
   }
 
   toast(message: string, opts: ToastOptions = {}): void {
@@ -467,17 +482,36 @@ export class ShadowHostManager implements ShadowUiHost {
     if (!this.launcherPos) {
       applyDefaultEdgePosition(this.toolbarEl, DEFAULT_LAUNCHER_POS, {
         fallbackSize: LAUNCHER_FALLBACK_SIZE,
+        margin: DEFAULT_VIEWPORT_MARGIN,
       });
-      return;
+    } else {
+      applyClampedEdgePosition(this.toolbarEl, this.launcherPos, {
+        fallbackSize: LAUNCHER_FALLBACK_SIZE,
+        margin: DEFAULT_VIEWPORT_MARGIN,
+      });
     }
 
-    applyClampedEdgePosition(this.toolbarEl, this.launcherPos, {
-      fallbackSize: LAUNCHER_FALLBACK_SIZE,
+    if (!hasMeasuredLayout(this.toolbarEl)) {
+      this.schedulePostLayoutClamp();
+    }
+  }
+
+  private schedulePostLayoutClamp(): void {
+    if (this.pendingPosRafId !== null) return;
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') return;
+    this.pendingPosRafId = window.requestAnimationFrame(() => {
+      this.pendingPosRafId = null;
+      if (!this.toolbarEl || this.isDraggingLauncher) return;
+      if (hasMeasuredLayout(this.toolbarEl)) {
+        this.applyLauncherPosition();
+        if (this.quickMenuOpen) this.positionQuickMenu();
+      }
     });
   }
 
   private attachLauncherDrag(toolbar: HTMLDivElement, handle: HTMLElement): void {
-    let dragging = false;
+    let pointerActive = false;
+    let hasDragged = false;
     let startX = 0;
     let startY = 0;
     let origLeft = 0;
@@ -486,58 +520,84 @@ export class ShadowHostManager implements ShadowUiHost {
 
     handle.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
-      if (this.quickMenuOpen) this.closeQuickMenu(false);
-      dragging = true;
+      pointerActive = true;
+      hasDragged = false;
       pointerId = e.pointerId;
       const rect = toolbar.getBoundingClientRect();
       startX = e.clientX;
       startY = e.clientY;
       origLeft = rect.left;
       origTop = rect.top;
-      toolbar.style.right = 'auto';
-      toolbar.style.bottom = 'auto';
-      toolbar.style.left = `${origLeft}px`;
-      toolbar.style.top = `${origTop}px`;
-      try {
-        handle.setPointerCapture(pointerId);
-      } catch {}
       e.preventDefault();
     });
 
     handle.addEventListener('pointermove', (e) => {
-      if (!dragging) return;
+      if (!pointerActive || e.pointerId !== pointerId) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+
+      if (!hasDragged) {
+        if (Math.hypot(dx, dy) <= DRAG_THRESHOLD_PX) return;
+        hasDragged = true;
+        this.isDraggingLauncher = true;
+        if (this.quickMenuOpen) this.closeQuickMenu(false);
+        toolbar.style.right = 'auto';
+        toolbar.style.bottom = 'auto';
+        toolbar.style.left = `${Math.round(origLeft)}px`;
+        toolbar.style.top = `${Math.round(origTop)}px`;
+        try {
+          handle.setPointerCapture(pointerId);
+        } catch {}
+      }
+
       const viewport = getViewportSize();
       const size = measureBoxSize(toolbar, LAUNCHER_FALLBACK_SIZE);
-      const maxLeft = Math.max(8, viewport.width - size.width - 8);
-      const maxTop = Math.max(8, viewport.height - size.height - 8);
-      const nx = Math.max(8, Math.min(maxLeft, origLeft + (e.clientX - startX)));
-      const ny = Math.max(8, Math.min(maxTop, origTop + (e.clientY - startY)));
+      const maxLeft = Math.max(DEFAULT_VIEWPORT_MARGIN, viewport.width - size.width - DEFAULT_VIEWPORT_MARGIN);
+      const maxTop = Math.max(DEFAULT_VIEWPORT_MARGIN, viewport.height - size.height - DEFAULT_VIEWPORT_MARGIN);
+      const nx = Math.max(DEFAULT_VIEWPORT_MARGIN, Math.min(maxLeft, origLeft + dx));
+      const ny = Math.max(DEFAULT_VIEWPORT_MARGIN, Math.min(maxTop, origTop + dy));
       toolbar.style.left = `${Math.round(nx)}px`;
       toolbar.style.top = `${Math.round(ny)}px`;
     });
 
-    const finishDrag = () => {
-      if (!dragging) return;
-      dragging = false;
-      try {
-        handle.releasePointerCapture(pointerId);
-      } catch {}
+    const finishDrag = (e: PointerEvent, canceled: boolean) => {
+      if (!pointerActive || e.pointerId !== pointerId) return;
+      const didDrag = hasDragged;
+      pointerActive = false;
+      hasDragged = false;
+      this.isDraggingLauncher = false;
+      if (didDrag) {
+        try {
+          handle.releasePointerCapture(pointerId);
+        } catch {}
+      }
+      pointerId = -1;
+
+      // Plain click without dragging beyond threshold: NEVER overwrite launcherPos.
+      if (!didDrag) return;
+
+      if (canceled) {
+        this.applyLauncherPosition();
+        return;
+      }
+
       const rect = toolbar.getBoundingClientRect();
-      const size = {
-        width: rect.width || toolbar.offsetWidth || LAUNCHER_FALLBACK_SIZE.width,
-        height: rect.height || toolbar.offsetHeight || LAUNCHER_FALLBACK_SIZE.height,
-      };
+      const size = measureBoxSize(toolbar, {
+        width: rect.width >= 16 ? Math.round(rect.width) : LAUNCHER_FALLBACK_SIZE.width,
+        height: rect.height >= 16 ? Math.round(rect.height) : LAUNCHER_FALLBACK_SIZE.height,
+      });
       this.launcherPos = toEdgePosition(
         { left: rect.left, top: rect.top },
         size,
-        getViewportSize()
+        getViewportSize(),
+        DEFAULT_VIEWPORT_MARGIN
       );
       this.applyLauncherPosition();
       void this.storage.set(STORAGE_KEYS.LAUNCHER_POS, this.launcherPos);
     };
 
-    handle.addEventListener('pointerup', finishDrag);
-    handle.addEventListener('pointercancel', finishDrag);
+    handle.addEventListener('pointerup', (e) => finishDrag(e, false));
+    handle.addEventListener('pointercancel', (e) => finishDrag(e, true));
   }
 
   private syncQuickActionsUi(): void {

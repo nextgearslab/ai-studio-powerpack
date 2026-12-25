@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StorageManager, type StorageBackend } from '../../src/core/storage';
 import { STORAGE_KEYS } from '../../src/core/types';
 import {
+  DEFAULT_VIEWPORT_MARGIN,
   applyClampedEdgePosition,
   computeClampedViewportCoords,
   parseStoredPosition,
@@ -9,6 +10,8 @@ import {
   type EdgePosition,
 } from '../../src/core/ui/position';
 import { ShadowHostManager } from '../../src/core/ui/shadow-host';
+import { UsageMeterHud } from '../../src/plugins/usage-meter/hud';
+import { createEmptyMeterState } from '../../src/plugins/usage-meter/pricing';
 
 function createMemoryBackend(): StorageBackend & { setSpy: ReturnType<typeof vi.fn> } {
   const store = new Map<string, unknown>();
@@ -71,6 +74,24 @@ function setWindowViewport(width: number, height: number): void {
   });
 }
 
+function createPointerEvent(
+  type: string,
+  init: { clientX: number; clientY: number; button?: number; pointerId?: number }
+): Event {
+  const ev = new MouseEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    clientX: init.clientX,
+    clientY: init.clientY,
+    button: init.button ?? 0,
+  });
+  Object.defineProperty(ev, 'pointerId', {
+    configurable: true,
+    value: init.pointerId ?? 1,
+  });
+  return ev;
+}
+
 describe('Edge-anchored floating UI positioning', () => {
   afterEach(() => {
     document.body.innerHTML = '';
@@ -110,6 +131,31 @@ describe('Edge-anchored floating UI positioning', () => {
     });
   });
 
+  it('round-trips computeClampedViewportCoords -> toEdgePosition with 0px drift across 5 repeats for all 4 corners', () => {
+    const viewport = { width: 1920, height: 1080 };
+    const elSize = { width: 260, height: 112 };
+    const margin = DEFAULT_VIEWPORT_MARGIN;
+
+    const corners: EdgePosition[] = [
+      { anchorX: 'left', offsetX: 20, anchorY: 'top', offsetY: 24 },
+      { anchorX: 'right', offsetX: 16, anchorY: 'top', offsetY: 20 },
+      { anchorX: 'left', offsetX: 18, anchorY: 'bottom', offsetY: 22 },
+      { anchorX: 'right', offsetX: 16, anchorY: 'bottom', offsetY: 64 },
+    ];
+
+    for (const initial of corners) {
+      const initialCoords = computeClampedViewportCoords(initial, elSize, viewport, margin);
+      let currentPos: EdgePosition = initial;
+
+      for (let i = 0; i < 5; i++) {
+        const coords = computeClampedViewportCoords(currentPos, elSize, viewport, margin);
+        expect(coords).toEqual(initialCoords);
+        currentPos = toEdgePosition(coords, elSize, viewport, margin);
+        expect(currentPos).toEqual(initial);
+      }
+    }
+  });
+
   it('preserves exact bottom-right coordinates across 100% -> 175% zoom -> 100% zoom with zero drift', () => {
     const elSize = { width: 260, height: 110 };
     const desktop100 = { width: 2560, height: 1440 };
@@ -143,6 +189,54 @@ describe('Edge-anchored floating UI positioning', () => {
     expect(at100After).toEqual(initialCoords);
   });
 
+  it('keeps a tall HUD fully inside viewport when offsetY is 0/negative or expanding from 36px to 110px', () => {
+    const viewport = { width: 1440, height: 900 };
+    const margin = DEFAULT_VIEWPORT_MARGIN;
+
+    // 1. Bottom-anchored HUD with offsetY = 0 or negative must still stay strictly inside margin
+    for (const badOffsetY of [0, -25, -150]) {
+      const pos: EdgePosition = {
+        anchorX: 'right',
+        offsetX: 0,
+        anchorY: 'bottom',
+        offsetY: badOffsetY,
+      };
+      const coords = computeClampedViewportCoords(pos, { width: 260, height: 110 }, viewport, margin);
+      expect(coords.left).toBeGreaterThanOrEqual(margin);
+      expect(coords.left + 260).toBeLessThanOrEqual(viewport.width - margin);
+      expect(coords.top).toBeGreaterThanOrEqual(margin);
+      expect(coords.top + 110).toBeLessThanOrEqual(viewport.height - margin);
+    }
+
+    // 2. Expanding from minimized (36px) to expanded (110px) stays strictly inside viewport
+    const bottomSaved: EdgePosition = {
+      anchorX: 'right',
+      offsetX: 16,
+      anchorY: 'bottom',
+      offsetY: 16,
+    };
+    const miniBottom = computeClampedViewportCoords(bottomSaved, { width: 156, height: 36 }, viewport, margin);
+    const fullBottom = computeClampedViewportCoords(bottomSaved, { width: 260, height: 110 }, viewport, margin);
+    expect(miniBottom.top + 36).toBe(viewport.height - 16);
+    expect(fullBottom.top + 110).toBe(viewport.height - 16);
+    expect(fullBottom.top + 110).toBeLessThanOrEqual(viewport.height - margin);
+
+    // Even if top-anchored near the bottom while minimized, expanding to 110px clamps cleanly
+    const topNearBottom: EdgePosition = {
+      anchorX: 'right',
+      offsetX: 16,
+      anchorY: 'top',
+      offsetY: viewport.height - 36 - 16,
+    };
+    const expandedFromTop = computeClampedViewportCoords(
+      topNearBottom,
+      { width: 260, height: 110 },
+      viewport,
+      margin
+    );
+    expect(expandedFromTop.top + 110).toBeLessThanOrEqual(viewport.height - margin);
+  });
+
   it('clamps to small viewports at render time without mutating saved EdgePosition', () => {
     const saved: EdgePosition = {
       anchorX: 'right',
@@ -153,20 +247,20 @@ describe('Edge-anchored floating UI positioning', () => {
     const snapshot = { ...saved };
     const elSize = { width: 240, height: 100 };
 
-    // Very narrow & short viewport forces clamping to margin (8px)
-    const clamped = computeClampedViewportCoords(saved, elSize, { width: 500, height: 350 }, 8);
-    expect(clamped).toEqual({ left: 8, top: 8 });
+    // Very narrow & short viewport forces clamping to margin (12px)
+    const clamped = computeClampedViewportCoords(saved, elSize, { width: 500, height: 350 }, 12);
+    expect(clamped).toEqual({ left: 12, top: 12 });
     expect(saved).toEqual(snapshot);
 
     // Restoring full desktop viewport restores original offset cleanly
-    const restored = computeClampedViewportCoords(saved, elSize, { width: 1920, height: 1080 }, 8);
+    const restored = computeClampedViewportCoords(saved, elSize, { width: 1920, height: 1080 }, 12);
     expect(restored).toEqual({
       left: 1920 - 240 - 400,
       top: 1080 - 100 - 320,
     });
   });
 
-  it('migrates legacy { x, y } and { left, top } positions and resets out-of-bounds legacy data', () => {
+  it('migrates legacy { x, y } and { left, top } positions and auto-heals out-of-bounds positions', () => {
     const elSize = { width: 140, height: 40 };
     const viewport = { width: 1440, height: 900 };
 
@@ -184,14 +278,104 @@ describe('Edge-anchored floating UI positioning', () => {
       offsetY: 48,
     });
 
-    // Out-of-bounds legacy positions reset cleanly to null
+    // Out-of-bounds legacy & corrupted EdgePositions reset cleanly to null
     expect(parseStoredPosition({ left: 2400, top: 1300 }, elSize, viewport)).toBeNull();
     expect(parseStoredPosition({ x: -300, y: 50 }, elSize, viewport)).toBeNull();
+    expect(
+      parseStoredPosition(
+        { anchorX: 'right', offsetX: 16, anchorY: 'bottom', offsetY: -200 },
+        elSize,
+        viewport
+      )
+    ).toBeNull();
     expect(parseStoredPosition({ x: Number.NaN, y: 10 }, elSize, viewport)).toBeNull();
     expect(parseStoredPosition(null, elSize, viewport)).toBeNull();
   });
 
-  it('keeps ShadowHostManager launcher zoom-safe on resize without persisting or drifting', async () => {
+  it('clicking UsageMeterHud without dragging does NOT mutate hudPos or cause downward drift on re-render', () => {
+    setWindowViewport(1920, 1080);
+    const state = createEmptyMeterState();
+    state.settings.hudPos = {
+      anchorX: 'right',
+      offsetX: 16,
+      anchorY: 'bottom',
+      offsetY: 16,
+    };
+
+    const mutateSpy = vi.fn(async (fn: (st: typeof state) => void) => {
+      fn(state);
+      return state;
+    });
+    const openDashboardSpy = vi.fn();
+
+    const hud = new UsageMeterHud({
+      getState: () => state,
+      getDomModel: () => 'gemini-4-neon',
+      getTabModel: () => 'gemini-4-neon',
+      openDashboard: openDashboardSpy,
+      mutateState: mutateSpy,
+    });
+
+    const el = hud.getElement();
+    document.body.appendChild(el);
+
+    // Simulate real browser layout: empty container has 2px border height, populated HUD is 260x112
+    Object.defineProperty(el, 'offsetWidth', {
+      configurable: true,
+      get: () => (el.childElementCount > 0 ? 260 : 2),
+    });
+    Object.defineProperty(el, 'offsetHeight', {
+      configurable: true,
+      get: () => (el.childElementCount > 0 ? (state.settings.hudCollapsed ? 36 : 112) : 2),
+    });
+
+    hud.render();
+
+    const expectedTop = 1080 - 112 - 16;
+    const expectedLeft = 1920 - 260 - 16;
+    expect(el.style.top).toBe(`${expectedTop}px`);
+    expect(el.style.left).toBe(`${expectedLeft}px`);
+    expect(el.style.bottom).toBe('auto');
+    expect(el.style.right).toBe('auto');
+
+    // Simulate plain click on HUD header (pointerdown + pointerup with <= 4px jitter)
+    const head = el.querySelector<HTMLElement>('.asum-hud-head')!;
+    expect(head).toBeTruthy();
+    head.dispatchEvent(createPointerEvent('pointerdown', { clientX: 1700, clientY: 960 }));
+    head.dispatchEvent(createPointerEvent('pointermove', { clientX: 1702, clientY: 961 }));
+    head.dispatchEvent(createPointerEvent('pointerup', { clientX: 1702, clientY: 961 }));
+
+    expect(mutateSpy).not.toHaveBeenCalled();
+    expect(el.style.top).toBe(`${expectedTop}px`);
+    expect(el.style.left).toBe(`${expectedLeft}px`);
+
+    // Clicking HUD body opens dashboard and subsequent re-renders keep exact coordinates (no downward drop!)
+    const body = el.querySelector<HTMLElement>('.asum-hud-body')!;
+    body.click();
+    expect(openDashboardSpy).toHaveBeenCalledWith('live');
+
+    hud.render();
+    hud.render();
+    expect(el.style.top).toBe(`${expectedTop}px`);
+    expect(el.style.left).toBe(`${expectedLeft}px`);
+    expect(mutateSpy).not.toHaveBeenCalled();
+
+    // Expanding from collapsed (36px) back to expanded (112px) keeps bottom strictly inside viewport
+    state.settings.hudCollapsed = true;
+    hud.render();
+    expect(el.style.top).toBe(`${1080 - 36 - 16}px`);
+
+    state.settings.hudCollapsed = false;
+    hud.render();
+    expect(el.style.top).toBe(`${expectedTop}px`);
+    expect(Number.parseInt(el.style.top, 10) + 112).toBeLessThanOrEqual(
+      1080 - DEFAULT_VIEWPORT_MARGIN
+    );
+
+    hud.dispose();
+  });
+
+  it('keeps ShadowHostManager launcher zoom-safe on resize and ignores plain clicks on drag handle', async () => {
     setWindowViewport(2560, 1440);
     const backend = createMemoryBackend();
     const savedPos: EdgePosition = {
@@ -209,11 +393,18 @@ describe('Edge-anchored floating UI positioning', () => {
 
     const shadow = document.getElementById('aispp-shadow-host')?.shadowRoot;
     const toolbar = shadow?.querySelector<HTMLDivElement>('.aispp-toolbar');
+    const handle = shadow?.querySelector<HTMLElement>('.aispp-toolbar-drag');
     expect(toolbar).toBeTruthy();
+    expect(handle).toBeTruthy();
 
     // Verify initial placement (fallback size 130x38 in jsdom)
     expect(toolbar?.style.left).toBe(`${2560 - 130 - 24}px`);
     expect(toolbar?.style.top).toBe(`${1440 - 38 - 24}px`);
+
+    // Plain click on drag handle without moving past drag threshold must NOT save
+    handle?.dispatchEvent(createPointerEvent('pointerdown', { clientX: 2410, clientY: 1390 }));
+    handle?.dispatchEvent(createPointerEvent('pointerup', { clientX: 2411, clientY: 1391 }));
+    expect(backend.setSpy).not.toHaveBeenCalled();
 
     // Simulate 175% zoom resize
     setWindowViewport(1460, 820);
@@ -230,12 +421,12 @@ describe('Edge-anchored floating UI positioning', () => {
     // Resize must NEVER overwrite storage
     expect(backend.setSpy).not.toHaveBeenCalled();
 
-    // Resetting returns to default bottom-right CSS anchor
+    // Resetting returns to default bottom-right CSS anchor with opposing edges explicitly auto
     await host.resetLauncherPosition();
     expect(toolbar?.style.right).toBe('16px');
     expect(toolbar?.style.bottom).toBe('16px');
-    expect(toolbar?.style.left).toBe('');
-    expect(toolbar?.style.top).toBe('');
+    expect(toolbar?.style.left).toBe('auto');
+    expect(toolbar?.style.top).toBe('auto');
 
     // Helper applyClampedEdgePosition also sets inline styles consistently
     const probe = document.createElement('div');

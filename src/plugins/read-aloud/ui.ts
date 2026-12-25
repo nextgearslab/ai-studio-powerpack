@@ -1,8 +1,11 @@
 import type { DisposableTracker, ShadowUiHost } from '../../core/types';
 import { clearChildren, h } from '../../core/ui/dom';
 import {
+  DEFAULT_VIEWPORT_MARGIN,
   applyDefaultEdgePosition,
+  hasMeasuredLayout,
   listenViewportResize,
+  observeElementResize,
   type EdgePosition,
 } from '../../core/ui/position';
 import {
@@ -73,6 +76,8 @@ export class ReadAloudUi {
   // DOM refs (pure h() inside Shadow DOM)
   private dockEl: HTMLDivElement | null = null;
   private unbindResize: (() => void) | null = null;
+  private unbindElementResize: (() => void) | null = null;
+  private pendingClampRafId: number | null = null;
   private barEl: HTMLDivElement | null = null;
   private playPauseBtn: HTMLButtonElement | null = null;
   private prevBtn: HTMLButtonElement | null = null;
@@ -640,6 +645,10 @@ export class ReadAloudUi {
     this.dockEl = h('div', { className: 'aispp-ra-dock' }, this.popoverEl, this.barEl);
     this.ui.mountFloatingPanel(PANEL_ID, this.dockEl);
     this.mounted = true;
+    this.unbindElementResize?.();
+    this.unbindElementResize = observeElementResize(this.dockEl, () => {
+      this.applyDockPosition();
+    });
     this.applyDockPosition();
     this.unbindResize?.();
     this.unbindResize = listenViewportResize(() => {
@@ -651,13 +660,28 @@ export class ReadAloudUi {
     if (!this.dockEl) return;
     applyDefaultEdgePosition(this.dockEl, DEFAULT_DOCK_POS, {
       fallbackSize: DOCK_FALLBACK_SIZE,
+      margin: DEFAULT_VIEWPORT_MARGIN,
     });
+    if (!hasMeasuredLayout(this.dockEl) && this.pendingClampRafId === null && typeof window.requestAnimationFrame === 'function') {
+      this.pendingClampRafId = window.requestAnimationFrame(() => {
+        this.pendingClampRafId = null;
+        if (this.dockEl && hasMeasuredLayout(this.dockEl)) {
+          this.applyDockPosition();
+        }
+      });
+    }
   }
 
   private unmountDock(): void {
     this.clearPendingTimers();
+    if (this.pendingClampRafId !== null && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(this.pendingClampRafId);
+      this.pendingClampRafId = null;
+    }
     this.unbindResize?.();
     this.unbindResize = null;
+    this.unbindElementResize?.();
+    this.unbindElementResize = null;
     if (!this.mounted) return;
     this.ui.unmountFloatingPanel(PANEL_ID);
     this.mounted = false;
