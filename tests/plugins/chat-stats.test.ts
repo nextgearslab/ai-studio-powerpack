@@ -74,7 +74,7 @@ describe('handoff-workflow chat-stats pure telemetry engine', () => {
   const MIN = 60_000;
   const HR = 60 * MIN;
 
-  it('recordChatVisit initializes stats, updates peaks/models, and applies 10-minute idle cap', () => {
+  it('recordChatVisit initializes brand-new stats, updates peaks/models, and never bumps lastActiveAt on read-only visits', () => {
     let stats = recordChatVisit(undefined, {
       promptId: 'prompt_alpha_01',
       now: BASE_TS,
@@ -91,7 +91,7 @@ describe('handoff-workflow chat-stats pure telemetry engine', () => {
     expect(stats.peakContextTokens).toBe(12_500);
     expect(stats.modelsUsed).toEqual(['gemini-4-neon']);
 
-    // Activity 4 minutes later -> accumulates 4m
+    // Re-visiting an existing chat with higher peaks/turns updates metrics without bumping lastActiveAt or activeDurationMs
     stats = recordChatVisit(stats, {
       promptId: 'prompt_alpha_01',
       now: BASE_TS + 4 * MIN,
@@ -99,22 +99,55 @@ describe('handoff-workflow chat-stats pure telemetry engine', () => {
       headerTokens: 28_000,
       domTurnCount: 5,
     });
-    expect(stats.activeDurationMs).toBe(4 * MIN);
+    expect(stats.activeDurationMs).toBe(0);
+    expect(stats.lastActiveAt).toBe(BASE_TS);
     expect(stats.peakContextTokens).toBe(28_000);
     expect(stats.turns).toBe(5);
     expect(stats.modelsUsed).toEqual(['gemini-4-neon', 'gemini-2.5-pro']);
 
-    // Overnight 8-hour idle gap -> must NOT inflate activeDurationMs
-    stats = recordChatVisit(stats, {
+    // Read-only peek 8 hours later with lower/same values is a pure no-op (same reference, no lastActiveAt bump)
+    const afterPeek = recordChatVisit(stats, {
       promptId: 'prompt_alpha_01',
       now: BASE_TS + 4 * MIN + 8 * HR,
       headerTokens: 18_000, // Lower than peak; peak stays 28_000
       domTurnCount: 4, // Lower than recorded; turns stay 5
     });
-    expect(stats.activeDurationMs).toBe(4 * MIN);
-    expect(stats.peakContextTokens).toBe(28_000);
-    expect(stats.turns).toBe(5);
-    expect(stats.lastActiveAt).toBe(BASE_TS + 4 * MIN + 8 * HR);
+    expect(afterPeek).toBe(stats);
+    expect(afterPeek.activeDurationMs).toBe(0);
+    expect(afterPeek.peakContextTokens).toBe(28_000);
+    expect(afterPeek.turns).toBe(5);
+    expect(afterPeek.lastActiveAt).toBe(BASE_TS);
+
+    // Real turn activity DOES advance lastActiveAt; subsequent peeks on transferred chats still preserve it
+    const afterTurn = recordTurnTelemetry(afterPeek, {
+      promptId: 'prompt_alpha_01',
+      model: 'gemini-4-neon',
+      inputTokens: 32_000,
+      outputTokens: 2_000,
+      thinkingTokens: 500,
+      status: 'ok',
+      timestamp: BASE_TS + 10 * MIN,
+      estimatedCostUsd: 0.12,
+    });
+    expect(afterTurn.lastActiveAt).toBe(BASE_TS + 10 * MIN);
+
+    const transferred = stampTransferredStats(afterTurn, 'prompt_alpha_01', BASE_TS + 12 * MIN);
+    expect(transferred.lastActiveAt).toBe(BASE_TS + 12 * MIN);
+    expect(transferred.transferredAt).toBe(BASE_TS + 12 * MIN);
+
+    const peekTransferred = recordChatVisit(transferred, {
+      promptId: 'prompt_alpha_01',
+      now: BASE_TS + 48 * HR,
+      model: 'gemini-4-helium',
+      headerTokens: 40_000,
+      domTurnCount: 8,
+    });
+    expect(peekTransferred.lastActiveAt).toBe(BASE_TS + 12 * MIN);
+    expect(peekTransferred.transferredAt).toBe(BASE_TS + 12 * MIN);
+    expect(peekTransferred.activeDurationMs).toBe(transferred.activeDurationMs);
+    expect(peekTransferred.peakContextTokens).toBe(40_000);
+    expect(peekTransferred.turns).toBe(8);
+    expect(peekTransferred.modelsUsed).toContain('gemini-4-helium');
   });
 
   it('recordTurnTelemetry tracks tokens, costs, models, canceled/safety turns, and ignores rate_limited', () => {

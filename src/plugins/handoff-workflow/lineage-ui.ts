@@ -70,12 +70,16 @@ function formatTooltipDateTime(ts?: number): string {
   }
 }
 
+const CONTEXT_SIZE_TOOLTIP = 'Chat length (context window) shown at the top of AI Studio';
+const CHAIN_MAX_SIZE_TOOLTIP =
+  'Largest chat length (context window) across steps in this chain';
+
 function buildTokenBreakdownTitle(
   inTok: number,
   outTok: number,
   thinkTok: number
 ): string {
-  return `In: ${formatCompactTokens(inTok)} · Out: ${formatCompactTokens(outTok)} · Think: ${formatCompactTokens(thinkTok)}`;
+  return `Cumulative tokens used across all turns (each turn re-sends prior chat history). In: ${formatCompactTokens(inTok)} · Out: ${formatCompactTokens(outTok)} · Think: ${formatCompactTokens(thinkTok)}`;
 }
 
 function buildLifespanTitle(stats: ChatTelemetryStats): string {
@@ -431,7 +435,7 @@ export class LineageQuickJumpPopover {
           microStatParts.push(`${stepStats.turns} ${stepStats.turns === 1 ? 'turn' : 'turns'}`);
         }
         if (stepStats && stepStats.peakContextTokens > 0) {
-          microStatParts.push(`${formatCompactTokens(stepStats.peakContextTokens)} ctx`);
+          microStatParts.push(`${formatCompactTokens(stepStats.peakContextTokens)} size`);
         }
 
         const microPills: HTMLElement[] = [];
@@ -1382,8 +1386,11 @@ export class LineageMapModal {
         summaryItems.push(
           h(
             'span',
-            { className: 'aispp-lineage-stat-chip' },
-            `${formatCompactTokens(rollup.peakContextTokens)} peak ctx`
+            {
+              className: 'aispp-lineage-stat-chip',
+              title: CHAIN_MAX_SIZE_TOOLTIP,
+            },
+            `${formatCompactTokens(rollup.peakContextTokens)} max size`
           )
         );
       }
@@ -1399,7 +1406,7 @@ export class LineageMapModal {
                 rollup.totalThinkingTokens
               ),
             },
-            `${formatCompactTokens(rollup.totalTokens)} total tok`
+            `${formatCompactTokens(rollup.totalTokens)} quota used`
           )
         );
       }
@@ -1576,8 +1583,11 @@ export class LineageMapModal {
         stepStatChips.push(
           h(
             'span',
-            { className: 'aispp-lineage-stat-chip' },
-            `${formatCompactTokens(stepStats.peakContextTokens)} ctx`
+            {
+              className: 'aispp-lineage-stat-chip',
+              title: CONTEXT_SIZE_TOOLTIP,
+            },
+            `${formatCompactTokens(stepStats.peakContextTokens)} size`
           )
         );
       }
@@ -1593,7 +1603,7 @@ export class LineageMapModal {
                 stepStats.totalThinkingTokens
               ),
             },
-            `${formatCompactTokens(stepStats.totalTokens)} tok`
+            `${formatCompactTokens(stepStats.totalTokens)} quota`
           )
         );
       }

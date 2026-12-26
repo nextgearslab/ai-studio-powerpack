@@ -7,6 +7,10 @@ import type { PillBadgeOptions, QuickActionDef, ShadowUiHost } from '../../src/c
 import { ShadowHostManager } from '../../src/core/ui/shadow-host';
 import { plugin as handoffPlugin } from '../../src/plugins/handoff-workflow';
 import {
+  CHAT_STATS_DATA_KEY,
+  type ChatStatsMap,
+} from '../../src/plugins/handoff-workflow/chat-stats';
+import {
   LINEAGE_DATA_KEY,
   PENDING_LINEAGE_KEY,
   addLineageLink,
@@ -1179,17 +1183,26 @@ describe('handoff-workflow lineage-ui DOM behavior', () => {
     const sidebarItem = dlg.querySelector<HTMLElement>('.aispp-lineage-chain-item')!;
     expect(sidebarItem.textContent).toContain('3 chats · 44 turns');
 
-    // Chain summary strip renders aggregated telemetry
+    // Chain summary strip renders aggregated telemetry with plain-English size/quota labels
     const summaryStrip = dlg.querySelector<HTMLElement>('.aispp-lineage-summary-strip')!;
     expect(summaryStrip).toBeTruthy();
     expect(summaryStrip.textContent).toContain('3 chats');
     expect(summaryStrip.textContent).toContain('44 turns');
-    expect(summaryStrip.textContent).toContain('128.4K peak ctx');
-    expect(summaryStrip.textContent).toContain('1.82M total tok');
+    expect(summaryStrip.textContent).toContain('128.4K max size');
+    expect(summaryStrip.textContent).toContain('1.82M quota used');
+    expect(summaryStrip.textContent).not.toContain('peak ctx');
+    expect(summaryStrip.textContent).not.toContain('total tok');
     expect(summaryStrip.textContent).toContain('Active 2h 15m');
     expect(summaryStrip.textContent).toContain('~$2.65');
     expect(summaryStrip.textContent).toContain('neon');
     expect(summaryStrip.textContent).toContain('helium');
+
+    const summaryQuotaChip = Array.from(
+      summaryStrip.querySelectorAll('.aispp-lineage-stat-chip')
+    ).find((el) => el.textContent?.includes('1.82M quota used'))!;
+    expect(summaryQuotaChip.getAttribute('title')).toBe(
+      'Cumulative tokens used across all turns (each turn re-sends prior chat history). In: 1.40M · Out: 250.0K · Think: 170.0K'
+    );
 
     // Step 2 brief size uses ~6.9K tok brief (NOT 27.7K chars) with char-count tooltip
     const step2Card = dlg.querySelector<HTMLElement>(
@@ -1200,26 +1213,33 @@ describe('handoff-workflow lineage-ui DOM behavior', () => {
     expect(briefSizeEl.getAttribute('title')).toBe('27,700 chars');
     expect(step2Card.textContent).not.toContain('27.7K chars');
 
-    // Step 1 card renders full stat chips with token breakdown and lifespan tooltips
+    // Step 1 card renders full stat chips with plain-English size/quota labels and helpful tooltips
     const step1Card = dlg.querySelector<HTMLElement>(
       '.aispp-lineage-node-card[data-prompt-id="prompt_alpha_01"]'
     )!;
     const step1Stats = step1Card.querySelector<HTMLElement>('.aispp-lineage-node-stats')!;
     expect(step1Stats).toBeTruthy();
     expect(step1Stats.textContent).toContain('32 turns');
-    expect(step1Stats.textContent).toContain('96.4K ctx');
-    expect(step1Stats.textContent).toContain('1.45M tok');
+    expect(step1Stats.textContent).toContain('96.4K size');
+    expect(step1Stats.textContent).toContain('1.45M quota');
     expect(step1Stats.textContent).toContain('Active 1h 45m');
     expect(step1Stats.textContent).toContain('~$2.10');
     expect(step1Stats.textContent).toContain('neon');
     expect(step1Stats.textContent).toContain('helium');
 
-    const tokChip = Array.from(step1Stats.querySelectorAll('.aispp-lineage-stat-chip')).find((el) =>
-      el.textContent?.includes('1.45M tok')
+    const sizeChip = Array.from(step1Stats.querySelectorAll('.aispp-lineage-stat-chip')).find(
+      (el) => el.textContent?.includes('96.4K size')
     )!;
-    expect(tokChip.getAttribute('title')).toContain('In: 1.10M');
-    expect(tokChip.getAttribute('title')).toContain('Out: 200.0K');
-    expect(tokChip.getAttribute('title')).toContain('Think: 150.0K');
+    expect(sizeChip.getAttribute('title')).toBe(
+      'Chat length (context window) shown at the top of AI Studio'
+    );
+
+    const quotaChip = Array.from(step1Stats.querySelectorAll('.aispp-lineage-stat-chip')).find(
+      (el) => el.textContent?.includes('1.45M quota')
+    )!;
+    expect(quotaChip.getAttribute('title')).toBe(
+      'Cumulative tokens used across all turns (each turn re-sends prior chat history). In: 1.10M · Out: 200.0K · Think: 150.0K'
+    );
 
     // Legacy step 3 without stats renders cleanly with NO stat chip row / zero clutter
     const step3Card = dlg.querySelector<HTMLElement>(
@@ -1227,9 +1247,9 @@ describe('handoff-workflow lineage-ui DOM behavior', () => {
     )!;
     expect(step3Card.querySelector('.aispp-lineage-node-stats')).toBeNull();
     expect(step3Card.textContent).not.toContain('0 turns');
-    expect(step3Card.textContent).not.toContain('0 ctx');
+    expect(step3Card.textContent).not.toContain('0 size');
 
-    // Quick-Jump Popover renders compact turns + peak ctx micro-meta for tracked steps only
+    // Quick-Jump Popover renders compact turns + size micro-meta for tracked steps only
     const popover = new LineageQuickJumpPopover({
       getStore: () => store,
       getChatStats: () => statsMap,
@@ -1243,8 +1263,8 @@ describe('handoff-workflow lineage-ui DOM behavior', () => {
     popover.open(document.createElement('button'));
     const popEl = panels.get('lineage-popover')!;
     const popItems = popEl.querySelectorAll('.aispp-lineage-tl-item');
-    expect(popItems[0].textContent).toContain('32 turns · 96.4K ctx');
-    expect(popItems[1].textContent).toContain('12 turns · 128.4K ctx');
+    expect(popItems[0].textContent).toContain('32 turns · 96.4K size');
+    expect(popItems[1].textContent).toContain('12 turns · 128.4K size');
     expect(popItems[2].querySelector('.aispp-lineage-tl-stats')).toBeNull();
 
     // Legacy chain with zero stats omits summary strip cleanly
@@ -1277,5 +1297,157 @@ describe('handoff-workflow lineage-ui DOM behavior', () => {
     popover.close();
     legacyModal.dispose();
     timers.disposeAll();
+  });
+
+  it('read-only peek of an already-transferred chat does not bump lastActiveAt or chain sort order', async () => {
+    const OLD_TS = 1_740_000_000_000;
+    const NEWER_TS = 1_750_000_000_000;
+
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const quickActions = new Map<string, QuickActionDef>();
+    const dialogs = new Map<string, HTMLDialogElement>();
+    const badges = new Map<string, PillBadgeOptions>();
+
+    let store = createEmptyLineageStore();
+    store = addLineageLink(store, {
+      fromId: 'prompt_old_01',
+      toId: 'prompt_old_02',
+      fromTitle: 'Old Chain Step 1',
+      toTitle: 'Old Chain Step 2',
+      createdAt: OLD_TS,
+    }).store;
+    store = addLineageLink(store, {
+      fromId: 'prompt_new_01',
+      toId: 'prompt_new_02',
+      fromTitle: 'New Chain Step 1',
+      toTitle: 'New Chain Step 2',
+      createdAt: NEWER_TS,
+    }).store;
+
+    const initialStats: ChatStatsMap = {
+      prompt_old_01: {
+        promptId: 'prompt_old_01',
+        firstSeenAt: OLD_TS - 3600_000,
+        lastActiveAt: OLD_TS,
+        transferredAt: OLD_TS,
+        activeDurationMs: 1800_000,
+        turns: 14,
+        peakContextTokens: 82_000,
+        totalTokens: 540_000,
+        totalInputTokens: 450_000,
+        totalOutputTokens: 60_000,
+        totalThinkingTokens: 30_000,
+        estimatedCostUsd: 0.95,
+        modelsUsed: ['gemini-4-neon'],
+        canceledTurns: 0,
+        safetyTurns: 0,
+      },
+    };
+
+    const scoped = storage.createScoped('handoff-workflow', {});
+    await scoped.setData(LINEAGE_DATA_KEY, store);
+    await scoped.setData(CHAT_STATS_DATA_KEY, initialStats);
+
+    const ui: ShadowUiHost = {
+      toast: vi.fn(),
+      mountFloatingPanel: vi.fn(),
+      unmountFloatingPanel: vi.fn(),
+      registerToolbarButton: vi.fn(),
+      unregisterToolbarButton: vi.fn(),
+      registerQuickAction: vi.fn((def) => quickActions.set(def.id, def)),
+      unregisterQuickAction: vi.fn((id) => quickActions.delete(id)),
+      setPillBadge: vi.fn((id, badge) => {
+        if (!badge) badges.delete(id);
+        else badges.set(id, badge);
+      }),
+      mountDialog: vi.fn((id, el) => {
+        Object.assign(el, {
+          showModal: () => el.setAttribute('open', ''),
+          close: () => el.removeAttribute('open'),
+        });
+        dialogs.set(id, el);
+      }),
+      unmountDialog: vi.fn((id) => dialogs.delete(id)),
+      addStyleSheet: vi.fn(),
+      removeStyleSheet: vi.fn(),
+      openSettingsDrawer: vi.fn(),
+      closeSettingsDrawer: vi.fn(),
+      resetLauncherPosition: vi.fn(async () => {}),
+      isOwnNode: () => false,
+    };
+
+    // Peek at the already-transferred old chat (even with AI Studio showing "[TRANSFERRED] " prefix)
+    window.history.replaceState({}, '', '/prompts/prompt_old_01');
+    const manager = new PluginManager({
+      bus,
+      bridge: { setFlag: vi.fn(), setFlags: vi.fn(), requestStats: vi.fn() },
+      storage,
+      ui,
+      adapter: {
+        selectors: {
+          getCurrentChatTitle: () => '[TRANSFERRED] Old Chain Step 1',
+          isNewChatPath: (p = location.pathname) => /^\/prompts\/new_chat\/?$/.test(p),
+          readModelForMeter: () => 'gemini-4-neon',
+          getHeaderTokenCount: () => 82_000,
+          findModelTurns: () => new Array(14).fill(document.createElement('div')),
+          extractMarkdownFromRpcPayload: () => '',
+          hasCodeBlockCopyButton: () => false,
+          findUserTurns: () => [],
+        } as never,
+        actions: {
+          setPromptText: vi.fn(async () => true),
+          submitPrompt: vi.fn(async () => true),
+          waitForStreamComplete: vi.fn(),
+          getLastResponseMarkdown: vi.fn(() => ''),
+          getModelTurns: vi.fn(() => []),
+          navigateToNewChat: vi.fn(async () => true),
+        } as never,
+      },
+    });
+
+    manager.register(handoffPlugin);
+    await manager.boot();
+
+    try {
+      // Simulate opening the pill badge, visibilitychange, opening Lineage Map, and navigating away
+      const badge = badges.get('handoff-workflow:lineage');
+      expect(badge).toBeDefined();
+      await badge!.onClick(document.createElement('button'));
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      const mapAction = Array.from(quickActions.values()).find(
+        (a) => a.label === 'Chat Lineage Map'
+      )!;
+      await mapAction.onClick();
+
+      // Navigate away to another chat
+      window.history.replaceState({}, '', '/prompts/prompt_new_02');
+      bus.emit('route:change', {
+        url: location.href,
+        pathname: '/prompts/prompt_new_02',
+        search: '',
+        prevUrl: 'https://aistudio.google.com/prompts/prompt_old_01',
+        prevPathname: '/prompts/prompt_old_01',
+        source: 'pushState',
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      const afterStats = await scoped.getData<ChatStatsMap>(CHAT_STATS_DATA_KEY, {});
+      expect(afterStats['prompt_old_01'].lastActiveAt).toBe(OLD_TS);
+      expect(afterStats['prompt_old_01'].activeDurationMs).toBe(1800_000);
+
+      const afterLineage = await scoped.getData<LineageStore>(
+        LINEAGE_DATA_KEY,
+        createEmptyLineageStore()
+      );
+      expect(afterLineage.nodes['prompt_old_01'].updatedAt).toBe(OLD_TS);
+      const chains = getLineageChains(afterLineage);
+      // Newer chain MUST remain first in sidebar sort order
+      expect(chains.map((c) => c.rootNode.id)).toEqual(['prompt_new_01', 'prompt_old_01']);
+    } finally {
+      await manager.disposeAll();
+      storage.dispose();
+    }
   });
 });

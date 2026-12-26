@@ -366,7 +366,6 @@ export function recordChatVisit(
   input: RecordChatVisitInput
 ): ChatTelemetryStats {
   const ts = sanitizeTimestamp(input.now, Date.now());
-  const idleCapMs = input.idleCapMs ?? DEFAULT_IDLE_CAP_MS;
   const headerTok = sanitizeNonNegInt(input.headerTokens);
   const domTurns = sanitizeNonNegInt(input.domTurnCount);
 
@@ -380,20 +379,36 @@ export function recordChatVisit(
     };
   }
 
-  const gap = ts - existing.lastActiveAt;
-  const addedMs = gap > 0 && gap <= idleCapMs ? gap : 0;
+  const nextPromptId = existing.promptId || input.promptId;
   const nextFirstSeen =
     existing.firstSeenAt > 0 ? Math.min(existing.firstSeenAt, ts) : ts;
+  // Never advance lastActiveAt or activeDurationMs on read-only visits of existing/transferred chats;
+  // only brand-new chat records or real turn activity (recordTurnTelemetry) should advance lastActiveAt.
+  const nextLastActive =
+    existing.lastActiveAt > 0 ? existing.lastActiveAt : nextFirstSeen;
+  const nextTurns = Math.max(existing.turns, domTurns);
+  const nextPeak = Math.max(existing.peakContextTokens, headerTok);
+  const nextModels = appendUniqueModel(existing.modelsUsed, input.model);
+
+  if (
+    nextPromptId === existing.promptId &&
+    nextFirstSeen === existing.firstSeenAt &&
+    nextLastActive === existing.lastActiveAt &&
+    nextTurns === existing.turns &&
+    nextPeak === existing.peakContextTokens &&
+    nextModels.length === existing.modelsUsed.length
+  ) {
+    return existing;
+  }
 
   return {
     ...existing,
-    promptId: existing.promptId || input.promptId,
+    promptId: nextPromptId,
     firstSeenAt: nextFirstSeen,
-    lastActiveAt: Math.max(existing.lastActiveAt, ts),
-    activeDurationMs: existing.activeDurationMs + addedMs,
-    turns: Math.max(existing.turns, domTurns),
-    peakContextTokens: Math.max(existing.peakContextTokens, headerTok),
-    modelsUsed: appendUniqueModel(existing.modelsUsed, input.model),
+    lastActiveAt: nextLastActive,
+    turns: nextTurns,
+    peakContextTokens: nextPeak,
+    modelsUsed: nextModels,
   };
 }
 

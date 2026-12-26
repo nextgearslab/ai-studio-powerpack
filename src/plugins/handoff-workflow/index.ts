@@ -256,6 +256,7 @@ class HandoffWorkflowController {
   private chatStatsDirty = false;
   private visitHydrationTimerId = -1;
   private activeVisitPromptId: string | null = null;
+  private activeVisitHasTurnActivity = false;
   private usageBackfilledOnce = false;
   private historyCache: HandoffHistoryEntry[] = [];
   private lineagePopover: LineageQuickJumpPopover | null = null;
@@ -342,6 +343,7 @@ class HandoffWorkflowController {
     this.chatStatsDirty = false;
     this.visitHydrationTimerId = -1;
     this.activeVisitPromptId = null;
+    this.activeVisitHasTurnActivity = false;
     this.usageBackfilledOnce = false;
     this.consumeAbort = ctx.timers.createAbortController();
 
@@ -444,6 +446,8 @@ class HandoffWorkflowController {
         }
         const genChatId = this.getCurrentPromptId();
         if (genChatId) {
+          this.activeVisitPromptId = genChatId;
+          this.activeVisitHasTurnActivity = true;
           this.scheduleChatVisitRefresh(genChatId, 300);
         }
         if (genChatId && this.lineageStore.nodes[genChatId]) {
@@ -484,11 +488,16 @@ class HandoffWorkflowController {
       if (!ev.promptId) return;
       this.chatStats[ev.promptId] = recordTurnTelemetry(this.chatStats[ev.promptId], ev);
       this.activeVisitPromptId = ev.promptId;
+      this.activeVisitHasTurnActivity = true;
       this.scheduleChatStatsSave();
       this.refreshLineageViewsIfOpen();
     });
 
     ctx.bus.on('aistudio:generation-attempt', () => {
+      const promptId = this.getCurrentPromptId();
+      if (!promptId) return;
+      this.activeVisitPromptId = promptId;
+      this.activeVisitHasTurnActivity = true;
       this.checkpointActiveChatHeartbeat();
     });
 
@@ -499,6 +508,7 @@ class HandoffWorkflowController {
       this.historyOrganizer?.handleRouteChange(ev.pathname);
       if (ctx.adapter.selectors.isNewChatPath(ev.pathname)) {
         this.activeVisitPromptId = null;
+        this.activeVisitHasTurnActivity = false;
         void this.markNewChatIfPendingLink();
         void this.tryConsumePendingHandoff();
       } else {
@@ -507,6 +517,7 @@ class HandoffWorkflowController {
         }
         const nextPromptId = this.getCurrentPromptId();
         this.activeVisitPromptId = nextPromptId;
+        this.activeVisitHasTurnActivity = false;
         if (nextPromptId) {
           this.recordCurrentChatVisit(nextPromptId);
           this.scheduleChatVisitRefresh(nextPromptId, 1400);
@@ -576,11 +587,13 @@ class HandoffWorkflowController {
     // Initial load checks (new_chat handoff consumption & lineage sync)
     if (ctx.adapter.selectors.isNewChatPath()) {
       this.activeVisitPromptId = null;
+      this.activeVisitHasTurnActivity = false;
       void this.markNewChatIfPendingLink();
       void this.tryConsumePendingHandoff();
     } else {
       const initPromptId = this.getCurrentPromptId();
       this.activeVisitPromptId = initPromptId;
+      this.activeVisitHasTurnActivity = false;
       if (initPromptId) {
         this.recordCurrentChatVisit(initPromptId);
         this.scheduleChatVisitRefresh(initPromptId, 1400);
@@ -654,6 +667,7 @@ class HandoffWorkflowController {
     this.chatStats = {};
     this.chatStatsDirty = false;
     this.activeVisitPromptId = null;
+    this.activeVisitHasTurnActivity = false;
     this.usageBackfilledOnce = false;
     this.consumeAbort?.abort();
     this.consumeAbort = null;
@@ -3332,8 +3346,10 @@ class HandoffWorkflowController {
       headerTokens,
       domTurnCount,
     });
-    this.chatStats[promptId] = next;
-    this.scheduleChatStatsSave();
+    if (next !== prev) {
+      this.chatStats[promptId] = next;
+      this.scheduleChatStatsSave();
+    }
   }
 
   private scheduleChatVisitRefresh(expectedPromptId: string, delayMs: number): void {
@@ -3351,6 +3367,7 @@ class HandoffWorkflowController {
   }
 
   private checkpointActiveChatHeartbeat(now: number = Date.now()): void {
+    if (!this.activeVisitHasTurnActivity) return;
     const promptId = this.activeVisitPromptId ?? this.getCurrentPromptId();
     if (!promptId) return;
     const existing = this.chatStats[promptId];
@@ -3568,10 +3585,21 @@ class HandoffWorkflowController {
     const ctx = this.ctx;
     if (!ctx) return;
     const chatId = this.getCurrentPromptId();
-    if (!chatId || !this.lineageStore.nodes[chatId]) return;
+    const existingNode = chatId ? this.lineageStore.nodes[chatId] : undefined;
+    if (!chatId || !existingNode) return;
 
     const liveTitle = ctx.adapter.selectors.getCurrentChatTitle();
-    const preview = syncNodeTitle(this.lineageStore, chatId, liveTitle);
+    const existingClean = stripTransferPrefix(existingNode.title, this.settings.renamePrefix);
+    const liveClean = stripTransferPrefix(liveTitle, this.settings.renamePrefix);
+    if (existingClean && liveClean && existingClean === liveClean) {
+      return;
+    }
+
+    const isTransferred = Boolean(
+      existingNode.stats?.transferredAt || this.chatStats[chatId]?.transferredAt
+    );
+    const syncTs = isTransferred ? existingNode.updatedAt : Date.now();
+    const preview = syncNodeTitle(this.lineageStore, chatId, liveTitle, syncTs);
     if (!preview.changed) return;
 
     const updated = await ctx.storage.mutateData<LineageStore>(
@@ -3579,7 +3607,9 @@ class HandoffWorkflowController {
       createEmptyLineageStore(),
       (raw) => {
         const base = normalizeLineageStore(raw);
-        return syncNodeTitle(base, chatId, liveTitle).store;
+        const node = base.nodes[chatId];
+        const ts = isTransferred && node ? node.updatedAt : syncTs;
+        return syncNodeTitle(base, chatId, liveTitle, ts).store;
       }
     );
     this.lineageStore = normalizeLineageStore(updated);
