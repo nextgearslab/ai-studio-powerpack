@@ -145,6 +145,9 @@ function createSampleSnapshot(): Record<string, unknown> {
     [STORAGE_KEYS.HEALTH_HISTORY]: [{ id: 'hh_1', kind: 'check-warn', sourceId: 'dom:test' }],
     [STORAGE_KEYS.dataKey('handoff-workflow', 'pendingHandoff')]: { text: 'temp' },
     [STORAGE_KEYS.dataKey('handoff-workflow', 'pendingLink')]: { fromId: 'chat-sample-1' },
+    [STORAGE_KEYS.dataKey('handoff-workflow', 'modalDrafts')]: {
+      prompt_alpha_01: { customNote: 'Temp unsent modal draft', updatedAt: 1700000000000 },
+    },
     [STORAGE_KEYS.dataKey('usage-meter', 'state_backup_1700000000000')]: 'corrupted-raw',
     // Unrelated non-aispp key that must be excluded
     unrelated_extension_key: { shouldNotAppear: true },
@@ -158,6 +161,7 @@ describe('isExcludedBackupKey', () => {
     expect(isExcludedBackupKey('')).toBe(true);
     expect(isExcludedBackupKey('aispp:data:handoff-workflow:pendingHandoff')).toBe(true);
     expect(isExcludedBackupKey('aispp:data:handoff-workflow:pendingLink')).toBe(true);
+    expect(isExcludedBackupKey('aispp:data:handoff-workflow:modalDrafts')).toBe(true);
     expect(isExcludedBackupKey(STORAGE_KEYS.HEALTH_HISTORY)).toBe(true);
     expect(isExcludedBackupKey('aispp:data:usage-meter:state_backup_1700000000000')).toBe(true);
     expect(isExcludedBackupKey('aispp:data:any-plugin:foo_backup_42')).toBe(true);
@@ -211,6 +215,7 @@ describe('categorizeStorageSnapshot', () => {
     expect(allIncludedKeys).not.toContain(STORAGE_KEYS.HEALTH_HISTORY);
     expect(allIncludedKeys).not.toContain(STORAGE_KEYS.dataKey('handoff-workflow', 'pendingHandoff'));
     expect(allIncludedKeys).not.toContain(STORAGE_KEYS.dataKey('handoff-workflow', 'pendingLink'));
+    expect(allIncludedKeys).not.toContain(STORAGE_KEYS.dataKey('handoff-workflow', 'modalDrafts'));
     expect(allIncludedKeys).not.toContain(STORAGE_KEYS.dataKey('usage-meter', 'state_backup_1700000000000'));
 
     // Structural summaries
@@ -376,6 +381,7 @@ describe('parseBackupBundle', () => {
         'aispp:enabled': { 'config-save': true },
         'aispp:data:handoff-workflow:pendingHandoff': { text: 'transient' },
         'aispp:data:handoff-workflow:pendingLink': { fromId: 'x' },
+        'aispp:data:handoff-workflow:modalDrafts': { prompt_alpha_01: { customNote: 'temp', updatedAt: 1 } },
         'aispp:data:usage-meter:state_backup_1700000001234': 'raw',
         evil_foreign_key: 'should-be-stripped',
       },
@@ -386,7 +392,7 @@ describe('parseBackupBundle', () => {
     if (!parsed.ok) return;
 
     expect(parsed.totalKeys).toBe(1);
-    expect(parsed.strippedKeys).toBe(4);
+    expect(parsed.strippedKeys).toBe(5);
     expect(Object.keys(parsed.bundle.data)).toEqual(['aispp:enabled']);
   });
 });

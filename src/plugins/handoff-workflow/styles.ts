@@ -54,6 +54,60 @@ dialog.aispp-handoff-dialog[open] {
   display: block;
 }
 
+.aispp-handoff-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.aispp-handoff-label-row .aispp-handoff-label {
+  margin-bottom: 0;
+}
+
+.aispp-handoff-draft-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.aispp-handoff-draft-controls[hidden] {
+  display: none;
+}
+
+.aispp-handoff-draft-badge {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--aispp-green);
+  opacity: 0.9;
+}
+
+.aispp-handoff-draft-clear {
+  background: transparent;
+  color: var(--aispp-muted);
+  border: 1px solid var(--aispp-border);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-family: var(--aispp-font);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  line-height: 1.4;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.aispp-handoff-draft-clear:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--aispp-text);
+  border-color: #5f6368;
+}
+
+.aispp-handoff-draft-clear:focus-visible {
+  outline: 2px solid var(--aispp-accent);
+  outline-offset: 2px;
+}
+
 .aispp-handoff-hint {
   font-size: 11px;
   color: var(--aispp-muted);

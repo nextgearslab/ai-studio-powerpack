@@ -30,6 +30,17 @@ import {
 import { LineageMapModal, LineageQuickJumpPopover } from './lineage-ui';
 import { HistoryPageOrganizer } from './history-organizer';
 import {
+  MODAL_DRAFT_DEBOUNCE_MS,
+  NEW_CHAT_DRAFT_KEY,
+  clearModalDraftForChat,
+  getModalDraft,
+  hasDraftContent,
+  loadModalDrafts,
+  resolveModalDraftChatKey,
+  saveModalDraftForChat,
+  type HandoffModalDraftInput,
+} from './modal-draft';
+import {
   DEFAULT_HANDOFF_SETTINGS,
   DEFAULT_RENAME_PREFIX,
   DRAFT_GUARD_SETTLE_MS,
@@ -141,6 +152,10 @@ const TEMPLATE_OPTIONS: Array<{ id: HandoffTemplateId; label: string }> = [
   { id: 'custom', label: 'Custom' },
 ];
 
+function isHandoffTemplateId(value: unknown): value is HandoffTemplateId {
+  return value === 'universal' || value === 'coding' || value === 'custom';
+}
+
 async function copyTextBestEffort(text: string): Promise<boolean> {
   if (!text) return false;
   try {
@@ -199,6 +214,15 @@ class HandoffWorkflowController {
   private editorFlashMessage = '';
   private editorFlashKind: 'saved' | 'reset' | '' = '';
   private noteEl: HTMLTextAreaElement | null = null;
+  private noteDraftControlsEl: HTMLSpanElement | null = null;
+  private noteDraftClearBtn: HTMLButtonElement | null = null;
+  private activeDraftChatKey: string = NEW_CHAT_DRAFT_KEY;
+  private draftUnsavedPreviewEdits: Record<string, string> = {};
+  private draftCustomTemplateText = '';
+  private draftSaveTimerId = -1;
+  private draftDirty = false;
+  private hasActiveDraftInStorage = false;
+  private backdropPressStarted = false;
   private autoSendEl: HTMLInputElement | null = null;
   private autoSendHintEl: HTMLDivElement | null = null;
   private renameToggleEl: HTMLInputElement | null = null;
@@ -283,7 +307,20 @@ class HandoffWorkflowController {
     this.isConsumingPending = false;
     this.sawNewChatForPendingLink = false;
     this.isCommittingPendingLink = false;
+    this.activeDraftChatKey = NEW_CHAT_DRAFT_KEY;
+    this.draftUnsavedPreviewEdits = {};
+    this.draftCustomTemplateText = '';
+    this.draftSaveTimerId = -1;
+    this.draftDirty = false;
+    this.hasActiveDraftInStorage = false;
+    this.backdropPressStarted = false;
     this.consumeAbort = ctx.timers.createAbortController();
+
+    ctx.timers.addEventListener(window, 'beforeunload', () => {
+      if (this.dialogEl?.open || this.draftSaveTimerId !== -1) {
+        this.flushModalDraft();
+      }
+    });
 
     this.lineageStore = normalizeLineageStore(
       await ctx.storage.getData<LineageStore>(LINEAGE_DATA_KEY, createEmptyLineageStore())
@@ -328,18 +365,14 @@ class HandoffWorkflowController {
       label: 'Continue in New Chat',
       icon: '↪',
       group: 'workflow',
-      onClick: () => {
-        void this.openDialog();
-      },
+      onClick: () => this.openDialog(),
     });
     ctx.ui.registerQuickAction({
       id: LINEAGE_QUICK_ACTION_ID,
       label: 'Chat Lineage Map',
       icon: '🗺',
       group: 'navigation',
-      onClick: () => {
-        void this.openLineageMap();
-      },
+      onClick: () => this.openLineageMap(),
     });
 
     // Capture raw response payload and Drive autosave completion from network hooks
@@ -499,6 +532,10 @@ class HandoffWorkflowController {
   dispose(): void {
     this.cancelWorkflow(false);
     this.clearEditorFlash();
+    if (this.ctx && this.draftSaveTimerId !== -1) {
+      this.ctx.timers.clearTimeout(this.draftSaveTimerId);
+      this.draftSaveTimerId = -1;
+    }
     if (this.ctx && this.titleSyncTimerId !== -1) {
       this.ctx.timers.clearTimeout(this.titleSyncTimerId);
       this.titleSyncTimerId = -1;
@@ -536,6 +573,15 @@ class HandoffWorkflowController {
     this.editorSaveBtn = null;
     this.editorResetBtn = null;
     this.noteEl = null;
+    this.noteDraftControlsEl = null;
+    this.noteDraftClearBtn = null;
+    this.activeDraftChatKey = NEW_CHAT_DRAFT_KEY;
+    this.draftUnsavedPreviewEdits = {};
+    this.draftCustomTemplateText = '';
+    this.draftSaveTimerId = -1;
+    this.draftDirty = false;
+    this.hasActiveDraftInStorage = false;
+    this.backdropPressStarted = false;
     this.autoSendEl = null;
     this.autoSendHintEl = null;
     this.renameToggleEl = null;
@@ -582,16 +628,76 @@ class HandoffWorkflowController {
     const ctx = this.ctx;
     if (!ctx) return;
 
-    this.settings = await ctx.storage.getSettings();
+    const chatKey = resolveModalDraftChatKey(this.getCurrentPromptId());
+    const [settings, drafts] = await Promise.all([
+      ctx.storage.getSettings(),
+      loadModalDrafts(ctx.storage),
+    ]);
+    if (this.ctx !== ctx) return;
+    this.settings = settings;
+
     this.ensureDialog();
     if (!this.dialogEl) return;
 
-    this.clearEditorFlash();
-    if (this.editorDetailsEl) {
-      this.editorDetailsEl.open = false;
+    if (this.draftSaveTimerId !== -1) {
+      ctx.timers.clearTimeout(this.draftSaveTimerId);
+      this.draftSaveTimerId = -1;
     }
-    this.setSelectedTemplate(this.settings.defaultTemplate);
-    if (this.noteEl) this.noteEl.value = '';
+
+    this.activeDraftChatKey = chatKey;
+    const savedDraft = getModalDraft(drafts, chatKey);
+
+    this.draftUnsavedPreviewEdits = {};
+    this.draftCustomTemplateText = '';
+    if (savedDraft) {
+      if (savedDraft.unsavedPreviewEdits) {
+        for (const [tplId, text] of Object.entries(savedDraft.unsavedPreviewEdits)) {
+          if (!isHandoffTemplateId(tplId)) continue;
+          const savedBase = getBaseTemplate(
+            tplId,
+            this.settings.customTemplate,
+            this.settings.templateOverrides
+          ).trim();
+          if (text.trim().length > 0 && text.trim() !== savedBase) {
+            this.draftUnsavedPreviewEdits[tplId] = text;
+          }
+        }
+      }
+      if (savedDraft.customTemplateText && savedDraft.customTemplateText.trim().length > 0) {
+        const savedCustomBase = getBaseTemplate(
+          'custom',
+          this.settings.customTemplate,
+          this.settings.templateOverrides
+        ).trim();
+        if (savedDraft.customTemplateText.trim() !== savedCustomBase) {
+          this.draftCustomTemplateText = savedDraft.customTemplateText;
+          if (!this.draftUnsavedPreviewEdits.custom) {
+            this.draftUnsavedPreviewEdits.custom = savedDraft.customTemplateText;
+          }
+        }
+      } else if (this.draftUnsavedPreviewEdits.custom) {
+        this.draftCustomTemplateText = this.draftUnsavedPreviewEdits.custom;
+      }
+    }
+
+    this.hasActiveDraftInStorage = Boolean(savedDraft);
+    this.draftDirty = false;
+    this.backdropPressStarted = false;
+
+    const restoredTemplate =
+      savedDraft?.templateId && isHandoffTemplateId(savedDraft.templateId)
+        ? savedDraft.templateId
+        : this.settings.defaultTemplate;
+
+    this.clearEditorFlash();
+    this.setSelectedTemplate(restoredTemplate);
+    if (this.editorDetailsEl) {
+      this.editorDetailsEl.open = Boolean(this.draftUnsavedPreviewEdits[restoredTemplate]);
+    }
+    if (this.noteEl) {
+      this.noteEl.value = savedDraft?.customNote ?? '';
+    }
+    this.syncNoteDraftControls();
     if (this.autoSendEl) {
       const autoSend = Boolean(this.settings.autoSend);
       this.autoSendEl.checked = autoSend;
@@ -601,6 +707,7 @@ class HandoffWorkflowController {
     this.syncRenameControls(Boolean(this.settings.renameCurrentChat), this.settings.renamePrefix);
     this.syncLineageEntryButton();
     await this.renderHistoryList();
+    if (this.ctx !== ctx || !this.dialogEl) return;
 
     if (!this.dialogEl.open) {
       this.dialogEl.showModal();
@@ -617,6 +724,7 @@ class HandoffWorkflowController {
   }
 
   closeDialog(): void {
+    this.flushModalDraft();
     if (this.dialogEl?.open) {
       this.dialogEl.close();
     }
@@ -663,12 +771,16 @@ class HandoffWorkflowController {
             className: 'aispp-handoff-seg-btn',
             'aria-checked': String(opt.id === this.selectedTemplate),
             onClick: () => {
+              this.recordCurrentEditorDraft();
               this.setSelectedTemplate(opt.id);
               if (this.settings.defaultTemplate !== opt.id) {
                 this.settings = { ...this.settings, defaultTemplate: opt.id };
                 void ctx.storage.setSettings({ defaultTemplate: opt.id }).then((saved) => {
                   if (this.ctx === ctx) this.settings = saved;
                 });
+              }
+              if (this.hasActiveDraftInStorage || hasDraftContent(this.buildCurrentModalDraft())) {
+                this.scheduleModalDraftSave();
               }
             },
           },
@@ -693,7 +805,9 @@ class HandoffWorkflowController {
     });
     ctx.timers.addEventListener(this.editorEl, 'input', () => {
       this.clearEditorFlash();
+      this.recordCurrentEditorDraft();
       this.syncEditorState();
+      this.scheduleModalDraftSave();
     });
 
     this.editorStatusEl = h('div', { className: 'aispp-handoff-editor-status' });
@@ -761,6 +875,29 @@ class HandoffWorkflowController {
       rows: 3,
       placeholder: 'Optional: extra focus, constraints, or details to emphasize…',
     });
+    ctx.timers.addEventListener(this.noteEl, 'input', () => {
+      this.syncNoteDraftControls();
+      this.scheduleModalDraftSave();
+    });
+
+    this.noteDraftClearBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-handoff-draft-clear',
+        'aria-label': 'Clear custom note draft',
+        onClick: () => {
+          this.clearCurrentModalDraft();
+        },
+      },
+      'Clear'
+    );
+    this.noteDraftControlsEl = h(
+      'span',
+      { className: 'aispp-handoff-draft-controls', hidden: true },
+      h('span', { className: 'aispp-handoff-draft-badge' }, 'Draft saved'),
+      this.noteDraftClearBtn
+    );
 
     const autoSendId = 'aispp-handoff-auto-send';
     this.autoSendHintEl = h('div', { className: 'aispp-handoff-hint' });
@@ -879,7 +1016,12 @@ class HandoffWorkflowController {
       h(
         'div',
         {},
-        h('label', { className: 'aispp-handoff-label', for: noteId }, 'Custom Note (optional)'),
+        h(
+          'div',
+          { className: 'aispp-handoff-label-row' },
+          h('label', { className: 'aispp-handoff-label', for: noteId }, 'Custom Note (optional)'),
+          this.noteDraftControlsEl
+        ),
         this.noteEl,
         h(
           'div',
@@ -970,8 +1112,15 @@ class HandoffWorkflowController {
           const editedText = (this.editorEl?.value ?? '').trim();
           const overrideText =
             editedText.length > 0 && editedText !== savedBase ? editedText : undefined;
+          const draftChatKey = this.activeDraftChatKey;
           this.closeDialog();
-          void this.runWorkflow({ templateId, customNote, autoSend, overrideText });
+          void this.runWorkflow({
+            templateId,
+            customNote,
+            autoSend,
+            overrideText,
+            draftChatKey,
+          });
         },
       },
       'Continue in New Chat'
@@ -1004,30 +1153,146 @@ class HandoffWorkflowController {
       {
         className: 'aispp-dialog aispp-handoff-dialog',
         'aria-labelledby': titleId,
-        closedby: 'any',
+        closedby: 'closerequest',
       },
       header,
       body,
       footer
     );
 
-    // Light-dismiss fallback for Chrome < 134 without closedby support
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
-      let pressedOutside = false;
-      const isOutside = (e: PointerEvent) => {
-        const r = dialog.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      };
-      ctx.timers.addEventListener(dialog, 'pointerdown', (e) => {
-        pressedOutside = isOutside(e as PointerEvent);
-      });
-      ctx.timers.addEventListener(dialog, 'pointerup', (e) => {
-        if (pressedOutside && isOutside(e as PointerEvent)) dialog.close();
-      });
-    }
+    // Drag-select-safe backdrop dismiss: only close on backdrop click if BOTH
+    // pointerdown/mousedown and click originated directly on the <dialog> backdrop.
+    this.backdropPressStarted = false;
+    const onBackdropPressStart = (e: Event) => {
+      this.backdropPressStarted = e.target === dialog;
+    };
+    ctx.timers.addEventListener(dialog, 'pointerdown', onBackdropPressStart);
+    ctx.timers.addEventListener(dialog, 'mousedown', onBackdropPressStart);
+    ctx.timers.addEventListener(dialog, 'click', (e: Event) => {
+      const startedOnBackdrop = this.backdropPressStarted;
+      this.backdropPressStarted = false;
+      if (startedOnBackdrop && e.target === dialog) {
+        this.closeDialog();
+      }
+    });
+    ctx.timers.addEventListener(dialog, 'cancel', () => {
+      this.flushModalDraft();
+    });
+    ctx.timers.addEventListener(dialog, 'close', () => {
+      this.backdropPressStarted = false;
+      this.flushModalDraft();
+    });
 
     this.dialogEl = dialog;
     ctx.ui.mountDialog(DIALOG_ID, dialog);
+  }
+
+  private syncNoteDraftControls(): void {
+    const hasNote = (this.noteEl?.value ?? '').trim().length > 0;
+    if (this.noteDraftControlsEl) {
+      this.noteDraftControlsEl.hidden = !hasNote;
+    }
+  }
+
+  private recordCurrentEditorDraft(): void {
+    if (!this.editorEl) return;
+    const tplId = this.selectedTemplate;
+    const savedBase = getBaseTemplate(
+      tplId,
+      this.settings.customTemplate,
+      this.settings.templateOverrides
+    ).trim();
+    const rawVal = this.editorEl.value;
+    if (rawVal.trim().length > 0 && rawVal.trim() !== savedBase) {
+      this.draftUnsavedPreviewEdits[tplId] = rawVal;
+      if (tplId === 'custom') {
+        this.draftCustomTemplateText = rawVal;
+      }
+    } else {
+      delete this.draftUnsavedPreviewEdits[tplId];
+      if (tplId === 'custom') {
+        this.draftCustomTemplateText = '';
+      }
+    }
+  }
+
+  private buildCurrentModalDraft(): HandoffModalDraftInput {
+    this.recordCurrentEditorDraft();
+    const customNote = this.noteEl?.value ?? '';
+    const unsavedPreviewEdits: Record<string, string> = {};
+    for (const [tplId, text] of Object.entries(this.draftUnsavedPreviewEdits)) {
+      if (text.trim().length > 0) {
+        unsavedPreviewEdits[tplId] = text;
+      }
+    }
+    const customTemplateText =
+      this.draftCustomTemplateText.trim().length > 0
+        ? this.draftCustomTemplateText
+        : unsavedPreviewEdits.custom;
+    return {
+      templateId: this.selectedTemplate,
+      customNote,
+      ...(customTemplateText ? { customTemplateText } : {}),
+      ...(Object.keys(unsavedPreviewEdits).length > 0 ? { unsavedPreviewEdits } : {}),
+    };
+  }
+
+  private scheduleModalDraftSave(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    this.draftDirty = true;
+    if (this.draftSaveTimerId !== -1) {
+      ctx.timers.clearTimeout(this.draftSaveTimerId);
+    }
+    this.draftSaveTimerId = ctx.timers.setTimeout(() => {
+      this.draftSaveTimerId = -1;
+      this.flushModalDraft();
+    }, MODAL_DRAFT_DEBOUNCE_MS);
+  }
+
+  private flushModalDraft(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    if (this.draftSaveTimerId !== -1) {
+      ctx.timers.clearTimeout(this.draftSaveTimerId);
+      this.draftSaveTimerId = -1;
+    }
+    const draft = this.buildCurrentModalDraft();
+    const hasContent = hasDraftContent(draft);
+    if (!this.draftDirty && !this.hasActiveDraftInStorage && !hasContent) {
+      return;
+    }
+    this.draftDirty = false;
+    this.hasActiveDraftInStorage = hasContent;
+    const chatKey = this.activeDraftChatKey;
+    void saveModalDraftForChat(ctx.storage, chatKey, draft);
+  }
+
+  private clearCurrentModalDraft(): void {
+    const ctx = this.ctx;
+    if (ctx && this.draftSaveTimerId !== -1) {
+      ctx.timers.clearTimeout(this.draftSaveTimerId);
+      this.draftSaveTimerId = -1;
+    }
+    this.draftUnsavedPreviewEdits = {};
+    this.draftCustomTemplateText = '';
+    this.draftDirty = false;
+    this.hasActiveDraftInStorage = false;
+    if (this.noteEl) {
+      this.noteEl.value = '';
+    }
+    if (this.editorEl) {
+      this.editorEl.value = getBaseTemplate(
+        this.selectedTemplate,
+        this.settings.customTemplate,
+        this.settings.templateOverrides
+      );
+      this.syncEditorState();
+    }
+    this.syncNoteDraftControls();
+    if (ctx) {
+      void clearModalDraftForChat(ctx.storage, this.activeDraftChatKey);
+    }
   }
 
   private getTemplateLabel(id: HandoffTemplateId): string {
@@ -1083,6 +1348,10 @@ class HandoffWorkflowController {
 
     const templateId = this.selectedTemplate;
     this.settings = await saveTemplateOverride(ctx.storage, templateId, trimmed);
+    delete this.draftUnsavedPreviewEdits[templateId];
+    if (templateId === 'custom') {
+      this.draftCustomTemplateText = '';
+    }
     if (this.editorEl) {
       this.editorEl.value = getBaseTemplate(
         templateId,
@@ -1093,6 +1362,8 @@ class HandoffWorkflowController {
     this.syncTemplateHint();
     const label = this.getTemplateLabel(templateId);
     this.flashEditorStatus('Saved!', 'saved');
+    this.draftDirty = true;
+    this.flushModalDraft();
     ctx.ui.toast(`Saved ${label} template override`, { level: 'info', durationMs: 2200 });
   }
 
@@ -1110,10 +1381,16 @@ class HandoffWorkflowController {
       this.settings = await resetTemplateOverride(ctx.storage, templateId);
     }
 
+    delete this.draftUnsavedPreviewEdits[templateId];
+    if (templateId === 'custom') {
+      this.draftCustomTemplateText = '';
+    }
     this.editorEl.value = getFactoryTemplate(templateId);
     this.syncTemplateHint();
     const label = this.getTemplateLabel(templateId);
     this.flashEditorStatus('Reset to default', 'reset');
+    this.draftDirty = true;
+    this.flushModalDraft();
     ctx.ui.toast(`Reset ${label} template to factory default`, {
       level: 'info',
       durationMs: 2200,
@@ -1129,11 +1406,15 @@ class HandoffWorkflowController {
       btn.setAttribute('aria-checked', String(active));
     }
     if (this.editorEl) {
-      this.editorEl.value = getBaseTemplate(
-        id,
-        this.settings.customTemplate,
-        this.settings.templateOverrides
-      );
+      const unsavedDraft = this.draftUnsavedPreviewEdits[id];
+      this.editorEl.value =
+        unsavedDraft && unsavedDraft.trim().length > 0
+          ? unsavedDraft
+          : getBaseTemplate(
+              id,
+              this.settings.customTemplate,
+              this.settings.templateOverrides
+            );
     }
     this.syncTemplateHint();
     this.syncEditorState();
@@ -2284,6 +2565,7 @@ class HandoffWorkflowController {
     customNote: string;
     autoSend: boolean;
     overrideText?: string;
+    draftChatKey?: string;
   }): Promise<void> {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -2348,6 +2630,19 @@ class HandoffWorkflowController {
         this.cleanupFinishedRun(ac, false);
         return;
       }
+
+      // Workflow has actually started — clear the temporary modal draft for this chat
+      const clearKey = opts.draftChatKey ?? resolveModalDraftChatKey(sourceId);
+      if (this.activeDraftChatKey === clearKey) {
+        this.draftUnsavedPreviewEdits = {};
+        this.draftCustomTemplateText = '';
+        this.draftDirty = false;
+        this.hasActiveDraftInStorage = false;
+        if (this.noteEl) this.noteEl.value = '';
+        this.syncNoteDraftControls();
+      }
+      await clearModalDraftForChat(ctx.storage, clearKey);
+      if (signal.aborted) return;
 
       ctx.bus.emit('aistudio:generation-attempt', {
         chatId,
