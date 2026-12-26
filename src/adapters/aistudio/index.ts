@@ -37,9 +37,14 @@ export {
 } from './selectors';
 export {
   LIBRARY_BADGES_ATTR,
+  LIBRARY_BUCKET_HEADER_ATTR,
+  LIBRARY_COMPACT_ATTR,
   LIBRARY_ROW_HIDDEN_ATTR,
+  LIBRARY_ROW_META_ATTR,
   LIBRARY_STYLE_ATTR,
   LIBRARY_TOOLBAR_ATTR,
+  LIBRARY_UPDATED_DISPLAY_ATTR,
+  LIBRARY_UPDATED_ENHANCED_ATTR,
   clearLibraryRowEnhancements,
   ensureLibraryPageStyles,
   getLibraryElements,
@@ -49,8 +54,11 @@ export {
   isLibraryRoute,
   mountLibraryToolbar,
   openLibraryRow,
+  setLibraryCompactMode,
   setLibraryRowHidden,
   syncLibraryRowBadges,
+  syncLibraryRowBucket,
+  syncLibraryRowUpdatedCell,
   unmountLibraryToolbar,
 } from './library';
 export {

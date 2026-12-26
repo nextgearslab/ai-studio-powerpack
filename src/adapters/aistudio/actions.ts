@@ -14,8 +14,11 @@ import {
   clearLibraryRowEnhancements,
   mountLibraryToolbar,
   openLibraryRow,
+  setLibraryCompactMode,
   setLibraryRowHidden,
   syncLibraryRowBadges,
+  syncLibraryRowBucket,
+  syncLibraryRowUpdatedCell,
   unmountLibraryToolbar,
 } from './library';
 import {
@@ -1847,6 +1850,9 @@ export const aistudioActions: AiStudioActions = {
   unmountLibraryToolbar,
   openLibraryRow,
   setLibraryRowHidden,
+  setLibraryCompactMode,
+  syncLibraryRowUpdatedCell,
+  syncLibraryRowBucket,
   syncLibraryRowBadges,
   clearLibraryRowEnhancements,
 };

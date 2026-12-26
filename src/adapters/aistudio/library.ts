@@ -4,12 +4,19 @@ import type {
   LibraryRowBadgeCallbacks,
   LibraryRowBadgeSpec,
   LibraryRowInfo,
+  LibraryRowMetaItem,
+  LibraryRowUpdatedSpec,
 } from './types';
 
 export const LIBRARY_ROW_HIDDEN_ATTR = 'data-aispp-history-hidden';
 export const LIBRARY_TOOLBAR_ATTR = 'data-aispp-library-toolbar';
 export const LIBRARY_BADGES_ATTR = 'data-aispp-history-badges';
 export const LIBRARY_STYLE_ATTR = 'data-aispp-history-style';
+export const LIBRARY_BUCKET_HEADER_ATTR = 'data-aispp-bucket-header';
+export const LIBRARY_COMPACT_ATTR = 'data-aispp-library-compact';
+export const LIBRARY_UPDATED_ENHANCED_ATTR = 'data-aispp-updated-enhanced';
+export const LIBRARY_UPDATED_DISPLAY_ATTR = 'data-aispp-updated-display';
+export const LIBRARY_ROW_META_ATTR = 'data-aispp-row-meta';
 
 const LIBRARY_ROUTE_RE = /^\/(?:u\/\d+\/)?(?:app\/)?library\/?$/i;
 
@@ -185,6 +192,140 @@ const LIBRARY_PAGE_CSS = `
   border-color: rgba(138, 180, 248, 0.55);
 }
 
+/* Time-bucket section dividers (zero <tr> reparenting, zero column shift) */
+tr.aispp-lib-bucket-start > td {
+  border-top: 1px solid rgba(138, 180, 248, 0.28) !important;
+  padding-top: 26px !important;
+  vertical-align: bottom;
+}
+
+tr.aispp-lib-bucket-start.aispp-lib-bucket-first > td {
+  border-top-color: rgba(138, 180, 248, 0.14) !important;
+}
+
+tr.aispp-lib-bucket-start > td[${LIBRARY_BUCKET_HEADER_ATTR}] {
+  position: relative;
+  overflow: visible;
+}
+
+tr.aispp-lib-bucket-start > td[${LIBRARY_BUCKET_HEADER_ATTR}]::before {
+  content: attr(${LIBRARY_BUCKET_HEADER_ATTR});
+  position: absolute;
+  top: 6px;
+  left: 16px;
+  font-family: 'Google Sans', Roboto, system-ui, -apple-system, sans-serif;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #8ab4f8;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* Enhanced Updated cell display (hides native text node cleanly without mutating Angular nodes) */
+[${LIBRARY_UPDATED_ENHANCED_ATTR}="1"] {
+  font-size: 0 !important;
+  line-height: 0 !important;
+}
+
+[${LIBRARY_UPDATED_ENHANCED_ATTR}="1"] > :not([${LIBRARY_UPDATED_DISPLAY_ATTR}="1"]) {
+  display: none !important;
+}
+
+[${LIBRARY_UPDATED_DISPLAY_ATTR}="1"] {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  font-family: 'Google Sans', Roboto, system-ui, -apple-system, sans-serif;
+  font-size: 12.5px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.aispp-lib-updated-primary {
+  font-weight: 500;
+  color: inherit;
+}
+
+.aispp-lib-updated-primary.is-estimated {
+  opacity: 0.9;
+}
+
+.aispp-lib-updated-sub {
+  font-size: 11px;
+  line-height: 1.2;
+  color: rgba(154, 160, 166, 0.85);
+}
+
+/* Single-chat inline tracked metadata line */
+[${LIBRARY_ROW_META_ATTR}="1"] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+  font-family: 'Google Sans', Roboto, system-ui, -apple-system, sans-serif;
+  font-size: 11px;
+  line-height: 1.3;
+  color: rgba(154, 160, 166, 0.88);
+  font-variant-numeric: tabular-nums;
+}
+
+.aispp-lib-row-meta-item {
+  white-space: nowrap;
+}
+
+.aispp-lib-row-meta-item.is-note {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aispp-lib-row-meta-sep {
+  opacity: 0.6;
+  user-select: none;
+}
+
+/* Compact row density mode (~25-30 chats per screen) */
+[${LIBRARY_COMPACT_ATTR}="true"] tbody tr,
+[${LIBRARY_COMPACT_ATTR}="true"] tr.mat-mdc-row,
+[${LIBRARY_COMPACT_ATTR}="true"] tr.mat-row {
+  height: auto !important;
+  min-height: 28px !important;
+}
+
+[${LIBRARY_COMPACT_ATTR}="true"] tbody td,
+[${LIBRARY_COMPACT_ATTR}="true"] td.mat-mdc-cell,
+[${LIBRARY_COMPACT_ATTR}="true"] td.mat-cell {
+  padding-top: 4px !important;
+  padding-bottom: 4px !important;
+  line-height: 1.25 !important;
+}
+
+[${LIBRARY_COMPACT_ATTR}="true"] tr.aispp-lib-bucket-start > td {
+  padding-top: 22px !important;
+}
+
+[${LIBRARY_COMPACT_ATTR}="true"] tr.aispp-lib-bucket-start > td[${LIBRARY_BUCKET_HEADER_ATTR}]::before {
+  top: 4px;
+  font-size: 10px;
+}
+
+[${LIBRARY_COMPACT_ATTR}="true"] [${LIBRARY_ROW_META_ATTR}="1"] {
+  margin-top: 1px;
+  font-size: 10.5px;
+  line-height: 1.2;
+}
+
+[${LIBRARY_COMPACT_ATTR}="true"] .aispp-lib-updated-sub {
+  display: none;
+}
+
 @media (prefers-color-scheme: light) {
   .aispp-lib-chain-btn {
     color: #1a73e8;
@@ -221,13 +362,21 @@ const LIBRARY_PAGE_CSS = `
     color: #1a73e8;
   }
   .aispp-lib-chain-meta,
-  .aispp-lib-chain-custom-name {
+  .aispp-lib-chain-custom-name,
+  .aispp-lib-updated-sub,
+  [${LIBRARY_ROW_META_ATTR}="1"] {
     color: #5f6368;
   }
   .aispp-lib-archived-pill {
     color: #5f6368;
     border-color: rgba(95, 99, 104, 0.3);
     background: rgba(95, 99, 104, 0.08);
+  }
+  tr.aispp-lib-bucket-start > td {
+    border-top-color: rgba(26, 115, 232, 0.24) !important;
+  }
+  tr.aispp-lib-bucket-start > td[${LIBRARY_BUCKET_HEADER_ATTR}]::before {
+    color: #1a73e8;
   }
 }
 `;
@@ -287,7 +436,12 @@ function readCleanTextExcludingBadges(root: Element): string {
     ) {
       return;
     }
-    if (el.hasAttribute(LIBRARY_BADGES_ATTR) || el.getAttribute('data-aispp-root') === '1') {
+    if (
+      el.hasAttribute(LIBRARY_BADGES_ATTR) ||
+      el.hasAttribute(LIBRARY_UPDATED_DISPLAY_ATTR) ||
+      el.hasAttribute(LIBRARY_ROW_META_ATTR) ||
+      el.getAttribute('data-aispp-root') === '1'
+    ) {
       return;
     }
     const cls = typeof el.className === 'string' ? el.className : '';
@@ -388,7 +542,64 @@ function findRowTitleElement(
   return null;
 }
 
-function findRowUpdatedText(row: HTMLElement, titleEl: HTMLElement | null): string {
+const TIMESTAMP_ATTR_NAMES = [
+  'datetime',
+  'data-timestamp',
+  'data-updated-at',
+  'data-modified-at',
+  'data-time',
+  'data-date',
+  'title',
+  'aria-label',
+  'mattooltip',
+  'ng-reflect-message',
+] as const;
+
+function extractTimestampAttrFromScope(
+  updatedEl: HTMLElement | null,
+  row: HTMLElement,
+  visibleUpdatedText: string
+): string | null {
+  const normalizedVisible = visibleUpdatedText.trim().toLowerCase();
+  const candidates: Element[] = [];
+  if (updatedEl) {
+    candidates.push(updatedEl);
+    for (const desc of Array.from(updatedEl.querySelectorAll('*'))) {
+      if (
+        desc.hasAttribute(LIBRARY_UPDATED_DISPLAY_ATTR) ||
+        desc.getAttribute('data-aispp-root') === '1' ||
+        desc.closest('[data-aispp-root="1"]')
+      ) {
+        continue;
+      }
+      candidates.push(desc);
+    }
+  }
+  candidates.push(row);
+
+  let fallbackAttr: string | null = null;
+
+  for (const attr of TIMESTAMP_ATTR_NAMES) {
+    for (const el of candidates) {
+      const raw = el.getAttribute(attr)?.trim();
+      if (!raw) continue;
+      const lower = raw.toLowerCase();
+      // Ignore plain column labels or identical copies of fuzzy text when a better attribute may exist
+      if (lower === 'updated' || lower === 'last modified' || lower === 'date') continue;
+      if (lower === normalizedVisible) {
+        if (!fallbackAttr) fallbackAttr = raw;
+        continue;
+      }
+      return raw;
+    }
+  }
+  return fallbackAttr;
+}
+
+function findRowUpdatedInfo(
+  row: HTMLElement,
+  titleEl: HTMLElement | null
+): { updatedEl: HTMLElement | null; updatedText: string; updatedTimestampRaw: string | null } {
   const directSelectors = [
     'td.mat-column-updated',
     'td.mat-column-lastModified',
@@ -404,22 +615,38 @@ function findRowUpdatedText(row: HTMLElement, titleEl: HTMLElement | null): stri
     const el = row.querySelector<HTMLElement>(sel);
     if (!el || el === titleEl || el.closest('ms-prompt-options-menu')) continue;
     const txt = readCleanTextExcludingBadges(el);
-    if (txt) return txt;
+    if (txt) {
+      return {
+        updatedEl: el,
+        updatedText: txt,
+        updatedTimestampRaw: extractTimestampAttrFromScope(el, row, txt),
+      };
+    }
   }
 
   const cells = Array.from(row.querySelectorAll<HTMLElement>('td, [role="cell"]'));
-  let fallback = '';
+  let fallbackEl: HTMLElement | null = null;
+  let fallbackText = '';
   for (const cell of cells) {
     if (cell === titleEl || (titleEl && cell.contains(titleEl))) continue;
     if (cell.querySelector('ms-prompt-options-menu')) continue;
     const txt = readCleanTextExcludingBadges(cell);
     if (!txt) continue;
     if (DATE_OR_TIME_RE.test(txt)) {
-      return txt;
+      return {
+        updatedEl: cell,
+        updatedText: txt,
+        updatedTimestampRaw: extractTimestampAttrFromScope(cell, row, txt),
+      };
     }
-    fallback = txt;
+    fallbackEl = cell;
+    fallbackText = txt;
   }
-  return fallback;
+  return {
+    updatedEl: fallbackEl,
+    updatedText: fallbackText,
+    updatedTimestampRaw: extractTimestampAttrFromScope(fallbackEl, row, fallbackText),
+  };
 }
 
 export function isLibraryRoute(
@@ -491,7 +718,7 @@ export function getLibraryRows(doc: Document = document): LibraryRowInfo[] {
     const title = titleEl ? readCleanTextExcludingBadges(titleEl) : '';
     if (!title && !promptId) continue;
 
-    const updatedText = findRowUpdatedText(rowEl, titleEl);
+    const { updatedEl, updatedText, updatedTimestampRaw } = findRowUpdatedInfo(rowEl, titleEl);
     rows.push({
       index: rows.length,
       rowEl,
@@ -499,6 +726,8 @@ export function getLibraryRows(doc: Document = document): LibraryRowInfo[] {
       title,
       promptId,
       updatedText,
+      updatedEl,
+      updatedTimestampRaw,
     });
   }
 
@@ -596,6 +825,192 @@ export function setLibraryRowHidden(rowEl: HTMLElement, hidden: boolean): void {
   }
 }
 
+export function setLibraryCompactMode(doc: Document = document, compact: boolean): void {
+  const { libraryEl, tableEl } = getLibraryElements(doc);
+  const targets = [tableEl, libraryEl].filter((el): el is HTMLElement => Boolean(el));
+  if (targets.length === 0) return;
+
+  if (compact) {
+    ensureLibraryPageStyles(doc);
+  }
+  for (const target of targets) {
+    const isActive = target.getAttribute(LIBRARY_COMPACT_ATTR) === 'true';
+    if (compact === isActive) continue;
+    if (compact) {
+      target.setAttribute(LIBRARY_COMPACT_ATTR, 'true');
+    } else {
+      target.removeAttribute(LIBRARY_COMPACT_ATTR);
+    }
+  }
+}
+
+export function syncLibraryRowUpdatedCell(
+  row: LibraryRowInfo,
+  spec: LibraryRowUpdatedSpec | null
+): void {
+  const cell = row.updatedEl;
+  if (!cell || !cell.isConnected) return;
+
+  const existing = cell.querySelector<HTMLElement>(
+    `:scope > span[${LIBRARY_UPDATED_DISPLAY_ATTR}="1"]`
+  );
+
+  if (!spec || !spec.primaryText) {
+    if (existing) existing.remove();
+    cell.removeAttribute(LIBRARY_UPDATED_ENHANCED_ATTR);
+    return;
+  }
+
+  const sig = [
+    spec.primaryText,
+    spec.subText ?? '',
+    spec.tooltip ?? '',
+    spec.isEstimated ? 1 : 0,
+  ].join('|');
+
+  if (
+    existing &&
+    cell.getAttribute(LIBRARY_UPDATED_ENHANCED_ATTR) === '1' &&
+    existing.getAttribute('data-aispp-updated-sig') === sig
+  ) {
+    return;
+  }
+
+  const doc = cell.ownerDocument || document;
+  ensureLibraryPageStyles(doc);
+
+  const wrapper = existing ?? doc.createElement('span');
+  wrapper.setAttribute(LIBRARY_UPDATED_DISPLAY_ATTR, '1');
+  wrapper.setAttribute('data-aispp-root', '1');
+  wrapper.setAttribute('data-aispp-updated-sig', sig);
+  if (spec.tooltip) {
+    wrapper.setAttribute('title', spec.tooltip);
+  } else {
+    wrapper.removeAttribute('title');
+  }
+  while (wrapper.firstChild) {
+    wrapper.removeChild(wrapper.firstChild);
+  }
+
+  wrapper.appendChild(
+    h(
+      'span',
+      {
+        className: `aispp-lib-updated-primary${spec.isEstimated ? ' is-estimated' : ''}`,
+      },
+      spec.primaryText
+    )
+  );
+  if (spec.subText) {
+    wrapper.appendChild(
+      h('span', { className: 'aispp-lib-updated-sub' }, spec.subText)
+    );
+  }
+
+  if (!existing) {
+    cell.appendChild(wrapper);
+  }
+  cell.setAttribute(LIBRARY_UPDATED_ENHANCED_ATTR, '1');
+}
+
+export function syncLibraryRowBucket(
+  row: LibraryRowInfo,
+  bucketHeader: string | null,
+  isFirstBucket = false
+): void {
+  const rowEl = row.rowEl;
+  const firstCell = rowEl.querySelector<HTMLElement>('td, [role="cell"]');
+
+  if (!bucketHeader) {
+    if (rowEl.hasAttribute(LIBRARY_BUCKET_HEADER_ATTR)) {
+      rowEl.removeAttribute(LIBRARY_BUCKET_HEADER_ATTR);
+    }
+    rowEl.classList.remove('aispp-lib-bucket-start', 'aispp-lib-bucket-first');
+    if (firstCell?.hasAttribute(LIBRARY_BUCKET_HEADER_ATTR)) {
+      firstCell.removeAttribute(LIBRARY_BUCKET_HEADER_ATTR);
+    }
+    return;
+  }
+
+  const doc = rowEl.ownerDocument || document;
+  ensureLibraryPageStyles(doc);
+
+  if (rowEl.getAttribute(LIBRARY_BUCKET_HEADER_ATTR) !== bucketHeader) {
+    rowEl.setAttribute(LIBRARY_BUCKET_HEADER_ATTR, bucketHeader);
+  }
+  rowEl.classList.add('aispp-lib-bucket-start');
+  rowEl.classList.toggle('aispp-lib-bucket-first', isFirstBucket);
+
+  if (firstCell && firstCell.getAttribute(LIBRARY_BUCKET_HEADER_ATTR) !== bucketHeader) {
+    firstCell.setAttribute(LIBRARY_BUCKET_HEADER_ATTR, bucketHeader);
+  }
+}
+
+function getRowMetaCellHost(row: LibraryRowInfo): HTMLElement | null {
+  if (row.titleEl) {
+    const cell = row.titleEl.closest<HTMLElement>('td, [role="cell"]');
+    if (cell && row.rowEl.contains(cell)) return cell;
+    return getBadgeMountHost(row);
+  }
+  return row.rowEl.querySelector<HTMLElement>('td, [role="cell"]');
+}
+
+function syncLibraryRowMeta(
+  row: LibraryRowInfo,
+  metaItems: readonly LibraryRowMetaItem[] | undefined
+): void {
+  const cellHost = getRowMetaCellHost(row);
+  if (!cellHost) return;
+
+  const existing = cellHost.querySelector<HTMLElement>(
+    `:scope > div[${LIBRARY_ROW_META_ATTR}="1"]`
+  );
+  const items = metaItems && metaItems.length > 0 ? metaItems : null;
+
+  if (!items) {
+    if (existing) existing.remove();
+    return;
+  }
+
+  const sig = items.map((item) => `${item.kind}:${item.text}:${item.tooltip ?? ''}`).join('|');
+  if (existing && existing.getAttribute('data-aispp-meta-sig') === sig) {
+    return;
+  }
+
+  const doc = cellHost.ownerDocument || document;
+  ensureLibraryPageStyles(doc);
+
+  const metaEl = existing ?? doc.createElement('div');
+  metaEl.setAttribute(LIBRARY_ROW_META_ATTR, '1');
+  metaEl.setAttribute('data-aispp-root', '1');
+  metaEl.setAttribute('data-aispp-meta-sig', sig);
+  while (metaEl.firstChild) {
+    metaEl.removeChild(metaEl.firstChild);
+  }
+
+  items.forEach((item, idx) => {
+    if (idx > 0) {
+      metaEl.appendChild(
+        h('span', { className: 'aispp-lib-row-meta-sep', 'aria-hidden': 'true' }, '·')
+      );
+    }
+    metaEl.appendChild(
+      h(
+        'span',
+        {
+          className: `aispp-lib-row-meta-item${item.kind === 'note' ? ' is-note' : ''}`,
+          title: item.tooltip,
+        },
+        item.text
+      )
+    );
+  });
+
+  if (!existing) {
+    cellHost.appendChild(metaEl);
+  }
+}
+
 function getBadgeMountHost(row: LibraryRowInfo): HTMLElement | null {
   if (!row.titleEl) return null;
   const tag = row.titleEl.tagName;
@@ -634,6 +1049,7 @@ export function syncLibraryRowBadges(
       badgeCallbacksMap.delete(existing);
       existing.remove();
     }
+    syncLibraryRowMeta(row, spec.metaItems);
     return;
   }
 
@@ -650,6 +1066,7 @@ export function syncLibraryRowBadges(
   ].join('|');
   if (existing && existing.getAttribute('data-aispp-badge-sig') === sig) {
     badgeCallbacksMap.set(existing, callbacks);
+    syncLibraryRowMeta(row, spec.metaItems);
     return;
   }
 
@@ -761,11 +1178,31 @@ export function syncLibraryRowBadges(
   if (!existing) {
     host.appendChild(wrapper);
   }
+  syncLibraryRowMeta(row, spec.metaItems);
 }
 
 export function clearLibraryRowEnhancements(doc: Document = document): void {
   doc.querySelectorAll(`[${LIBRARY_ROW_HIDDEN_ATTR}]`).forEach((el) => {
     el.removeAttribute(LIBRARY_ROW_HIDDEN_ATTR);
+  });
+  doc.querySelectorAll(`[${LIBRARY_BUCKET_HEADER_ATTR}]`).forEach((el) => {
+    el.removeAttribute(LIBRARY_BUCKET_HEADER_ATTR);
+    el.classList.remove('aispp-lib-bucket-start', 'aispp-lib-bucket-first');
+  });
+  doc.querySelectorAll('.aispp-lib-bucket-start, .aispp-lib-bucket-first').forEach((el) => {
+    el.classList.remove('aispp-lib-bucket-start', 'aispp-lib-bucket-first');
+  });
+  doc.querySelectorAll(`[${LIBRARY_COMPACT_ATTR}]`).forEach((el) => {
+    el.removeAttribute(LIBRARY_COMPACT_ATTR);
+  });
+  doc.querySelectorAll(`[${LIBRARY_UPDATED_DISPLAY_ATTR}="1"]`).forEach((el) => {
+    el.remove();
+  });
+  doc.querySelectorAll(`[${LIBRARY_UPDATED_ENHANCED_ATTR}]`).forEach((el) => {
+    el.removeAttribute(LIBRARY_UPDATED_ENHANCED_ATTR);
+  });
+  doc.querySelectorAll(`[${LIBRARY_ROW_META_ATTR}="1"]`).forEach((el) => {
+    el.remove();
   });
   doc.querySelectorAll(`[${LIBRARY_BADGES_ATTR}="1"]`).forEach((el) => {
     el.remove();

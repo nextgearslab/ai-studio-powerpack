@@ -167,6 +167,8 @@ export interface HistoryOrganizerCallbacks {
   isEnabled: () => boolean;
   isGroupChainsEnabled: () => boolean;
   onToggleGroupChains: (next: boolean) => void;
+  isCompactViewEnabled?: () => boolean;
+  onToggleCompactView?: (next: boolean) => void;
   onOpenLineageMap: (chainRootId?: string) => void;
   onNavigate?: (chatId: string) => void;
   onCopyBrief?: (text: string) => Promise<void> | void;
@@ -187,6 +189,7 @@ export class HistoryPageOrganizer {
   private toolbarBarEl: HTMLDivElement | null = null;
   private filterButtons = new Map<HistoryFilter, { btn: HTMLButtonElement; countEl: HTMLSpanElement }>();
   private searchPillEl: HTMLSpanElement | null = null;
+  private compactToggleBtn: HTMLButtonElement | null = null;
   private groupToggleBtn: HTMLButtonElement | null = null;
   private groupFoldBadgeEl: HTMLSpanElement | null = null;
 
@@ -514,6 +517,22 @@ export class HistoryPageOrganizer {
         this.groupFoldBadgeEl
       );
 
+      const compactActive = Boolean(this.cb.isCompactViewEnabled?.());
+      this.compactToggleBtn = h(
+        'button',
+        {
+          type: 'button',
+          className: `aispp-ho-chip${compactActive ? ' is-active' : ''}`,
+          'aria-pressed': String(compactActive),
+          title: 'Tighten row vertical spacing to fit more chats per screen',
+          onClick: () => {
+            const next = !Boolean(this.cb.isCompactViewEnabled?.());
+            this.cb.onToggleCompactView?.(next);
+          },
+        },
+        'Compact'
+      );
+
       const mapBtn = h(
         'button',
         {
@@ -536,7 +555,7 @@ export class HistoryPageOrganizer {
           'aria-label': 'History organizer controls',
         },
         h('div', { className: 'aispp-ho-left', role: 'group', 'aria-label': 'Filter history' }, ...filterEls, this.searchPillEl),
-        h('div', { className: 'aispp-ho-right' }, this.groupToggleBtn, mapBtn)
+        h('div', { className: 'aispp-ho-right' }, this.compactToggleBtn, this.groupToggleBtn, mapBtn)
       );
 
       shadow.appendChild(this.toolbarBarEl);
@@ -561,6 +580,7 @@ export class HistoryPageOrganizer {
     this.toolbarBarEl = null;
     this.filterButtons.clear();
     this.searchPillEl = null;
+    this.compactToggleBtn = null;
     this.groupToggleBtn = null;
     this.groupFoldBadgeEl = null;
   }
@@ -571,14 +591,20 @@ export class HistoryPageOrganizer {
     const rows = this.ctx.adapter.selectors.getLibraryRows(document);
     const searchQuery = this.ctx.adapter.selectors.getLibrarySearchQuery(document);
     const groupChains = this.cb.isGroupChainsEnabled();
+    const compactView = Boolean(this.cb.isCompactViewEnabled?.());
     const renamePrefix = this.cb.getRenamePrefix();
     const chatStats = this.cb.getChatStats?.() ?? {};
+
+    if (typeof this.ctx.adapter.actions.setLibraryCompactMode === 'function') {
+      this.ctx.adapter.actions.setLibraryCompactMode(document, compactView);
+    }
 
     const rowInputs: HistoryRowInput[] = rows.map((r) => ({
       index: r.index,
       title: r.title,
       promptId: r.promptId,
       updatedText: r.updatedText,
+      updatedTimestampRaw: r.updatedTimestampRaw ?? null,
     }));
 
     const result = organizeHistoryRows({
@@ -597,13 +623,35 @@ export class HistoryPageOrganizer {
       promptId: result.viewModels[idx]?.resolvedPromptId ?? input.promptId,
     }));
 
-    this.updateToolbarUI(result.counts, result.searchBypassActive, groupChains);
+    this.updateToolbarUI(result.counts, result.searchBypassActive, groupChains, compactView);
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       const vm = result.viewModels[i];
 
       this.ctx.adapter.actions.setLibraryRowHidden(row.rowEl, !vm.visible);
+
+      if (typeof this.ctx.adapter.actions.syncLibraryRowBucket === 'function') {
+        this.ctx.adapter.actions.syncLibraryRowBucket(
+          row,
+          vm.visible ? vm.bucketHeader : null,
+          vm.isFirstVisibleBucket
+        );
+      }
+
+      if (typeof this.ctx.adapter.actions.syncLibraryRowUpdatedCell === 'function') {
+        this.ctx.adapter.actions.syncLibraryRowUpdatedCell(
+          row,
+          vm.updatedDisplay
+            ? {
+                primaryText: vm.updatedDisplay.primaryText,
+                subText: vm.updatedDisplay.subText,
+                tooltip: vm.updatedDisplay.tooltip,
+                isEstimated: vm.updatedDisplay.isEstimated,
+              }
+            : null
+        );
+      }
 
       const pill = vm.chainPill;
       const isUnlinkedTransferred = vm.isTransferred && vm.chainId === null;
@@ -620,6 +668,7 @@ export class HistoryPageOrganizer {
           chainCustomTitle: pill?.customChainTitle ?? undefined,
           showArchived: isUnlinkedTransferred,
           showLink: isUnlinkedTransferred,
+          metaItems: vm.singleChatMeta.length > 0 ? vm.singleChatMeta : undefined,
         },
         {
           onChainBadgeClick:
@@ -646,7 +695,8 @@ export class HistoryPageOrganizer {
   private updateToolbarUI(
     counts: HistoryFilterCounts,
     searchBypassActive: boolean,
-    groupChains: boolean
+    groupChains: boolean,
+    compactView: boolean
   ): void {
     for (const def of FILTER_DEFS) {
       const entry = this.filterButtons.get(def.id);
@@ -663,6 +713,11 @@ export class HistoryPageOrganizer {
 
     if (this.searchPillEl) {
       this.searchPillEl.hidden = !searchBypassActive;
+    }
+
+    if (this.compactToggleBtn) {
+      this.compactToggleBtn.classList.toggle('is-active', compactView);
+      this.compactToggleBtn.setAttribute('aria-pressed', String(compactView));
     }
 
     if (this.groupToggleBtn) {

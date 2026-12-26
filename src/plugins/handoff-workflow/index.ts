@@ -584,6 +584,17 @@ class HandoffWorkflowController {
           }
         });
       },
+      isCompactViewEnabled: () => Boolean(this.settings.historyCompactView),
+      onToggleCompactView: (nextVal) => {
+        this.settings = { ...this.settings, historyCompactView: nextVal };
+        this.historyOrganizer?.handleSettingsUpdated();
+        void ctx.storage.setSettings({ historyCompactView: nextVal }).then((saved) => {
+          if (this.ctx === ctx) {
+            this.settings = saved;
+            this.historyOrganizer?.handleSettingsUpdated();
+          }
+        });
+      },
       onOpenLineageMap: (rootId) => {
         void this.openLineageMap(rootId);
       },
@@ -3803,6 +3814,12 @@ export const plugin: PowerpackPlugin<HandoffWorkflowSettings> = {
       key: 'historyGroupChains',
       label: 'Group lineage chains in History',
       description: 'Fold older and transferred chats in a chain under their active head row.',
+    },
+    {
+      type: 'boolean',
+      key: 'historyCompactView',
+      label: 'Compact History rows (/library)',
+      description: 'Tighten row padding on the AI Studio History table to fit more chats per screen.',
     },
     {
       type: 'number',

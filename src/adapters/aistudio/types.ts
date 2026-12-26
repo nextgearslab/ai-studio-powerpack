@@ -192,6 +192,21 @@ export interface LibraryRowInfo {
   title: string;
   promptId: string | null;
   updatedText: string;
+  updatedEl?: HTMLElement | null;
+  updatedTimestampRaw?: string | null;
+}
+
+export interface LibraryRowMetaItem {
+  kind: 'turns' | 'size' | 'model' | 'note';
+  text: string;
+  tooltip?: string;
+}
+
+export interface LibraryRowUpdatedSpec {
+  primaryText: string;
+  subText?: string | null;
+  tooltip?: string | null;
+  isEstimated: boolean;
 }
 
 export interface LibraryRowBadgeSpec {
@@ -204,6 +219,7 @@ export interface LibraryRowBadgeSpec {
   chainCustomTitle?: string;
   showArchived: boolean;
   showLink: boolean;
+  metaItems?: readonly LibraryRowMetaItem[];
 }
 
 export interface LibraryRowBadgeCallbacks {
@@ -357,6 +373,13 @@ export interface AiStudioActions {
   unmountLibraryToolbar(doc?: Document): void;
   openLibraryRow(row: LibraryRowInfo, navigateFn?: (url: string) => void): boolean;
   setLibraryRowHidden(rowEl: HTMLElement, hidden: boolean): void;
+  setLibraryCompactMode(doc: Document, compact: boolean): void;
+  syncLibraryRowUpdatedCell(row: LibraryRowInfo, spec: LibraryRowUpdatedSpec | null): void;
+  syncLibraryRowBucket(
+    row: LibraryRowInfo,
+    bucketHeader: string | null,
+    isFirstBucket?: boolean
+  ): void;
   syncLibraryRowBadges(
     row: LibraryRowInfo,
     spec: LibraryRowBadgeSpec,

@@ -27,10 +27,15 @@ import {
   parseDrivePromptJson,
 } from '../../src/plugins/usage-meter/parsers';
 import {
+  CORE_PRICING_MODELS,
+  MODEL_PRICING_NOTES,
   computeCosts,
   createEmptyMeterState,
+  getDefaultModelPricing,
   getModelPricing,
   parseAndValidateMeterState,
+  parseAndValidatePricingJson,
+  serializePricingMapToJson,
 } from '../../src/plugins/usage-meter/pricing';
 import { USAGE_METER_CSS } from '../../src/plugins/usage-meter/styles';
 import { getPacificParts, getResetCountdown } from '../../src/plugins/usage-meter/timezone';
@@ -3259,10 +3264,10 @@ describe('Usage Meter editable per-model API pricing', () => {
     dlg.showModal = vi.fn(() => dlg.setAttribute('open', ''));
     dlg.close = vi.fn(() => dlg.removeAttribute('open'));
 
-    // Open dashboard via HUD click -> defaults to Live tab showing $3.00 (default fallback rate)
+    // Open dashboard via HUD click -> defaults to Live tab showing $1.50 (Dec 2026 gemini-helium rate)
     const hudBody = ui.mountedPanels.get('usage-meter:hud')?.querySelector<HTMLElement>('.asum-hud-body');
     hudBody?.click();
-    expect(dlg.textContent).toContain('$3.00');
+    expect(dlg.textContent).toContain('$1.50');
 
     // Switch to Settings tab
     const settingsTab = Array.from(dlg.querySelectorAll<HTMLButtonElement>('.asum-tab')).find(
@@ -3277,7 +3282,7 @@ describe('Usage Meter editable per-model API pricing', () => {
     const rows = Array.from(dlg.querySelectorAll<HTMLElement>('[data-pricing-model]'));
     expect(rows[0]?.getAttribute('data-pricing-model')).toBe('gemini-helium');
 
-    // Edit gemini-helium In ($/1M) from 3.00 -> 10.00
+    // Edit gemini-helium In ($/1M) from 1.50 -> 10.00
     const heliumIn = rows[0].querySelector<HTMLInputElement>(
       'input[aria-label="gemini-helium input price per 1M tokens"]'
     );
@@ -3292,7 +3297,7 @@ describe('Usage Meter editable per-model API pricing', () => {
     let persisted = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
     expect(persisted.settings.customPricing?.['gemini-helium']).toEqual({
       inputPer1M: 10,
-      outputPer1M: 15,
+      outputPer1M: 7.5,
     });
     expect(dlg.textContent).toContain('Reset All Pricing');
 
@@ -3330,13 +3335,13 @@ describe('Usage Meter editable per-model API pricing', () => {
     liveTab?.click();
     expect(dlg.textContent).toContain('$10.00');
 
-    // Switch to History & Billing Audit -> must also reflect $10.00 and $10/$15 rate!
+    // Switch to History & Billing Audit -> must also reflect $10.00 and $10/$7.5 rate!
     const historyTab = Array.from(dlg.querySelectorAll<HTMLButtonElement>('.asum-tab')).find(
       (b) => b.textContent === 'History & Billing Audit'
     );
     historyTab?.click();
     expect(dlg.textContent).toContain('$10.00');
-    expect(dlg.textContent).toContain('$10/$15');
+    expect(dlg.textContent).toContain('$10/$7.5');
 
     // Switch back to Settings and click "Reset All Pricing"
     Array.from(dlg.querySelectorAll<HTMLButtonElement>('.asum-tab'))
@@ -3350,6 +3355,224 @@ describe('Usage Meter editable per-model API pricing', () => {
 
     persisted = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
     expect(persisted.settings.customPricing).toEqual({});
+  });
+
+  it('uses verified December 2026 default model pricing rates and validates bulk JSON pricing import/export strictly', () => {
+    // 5 corrected December 2026 official rates
+    expect(getDefaultModelPricing('gemini-helium')).toMatchObject({
+      inputPer1M: 1.5,
+      outputPer1M: 7.5,
+    });
+    expect(getDefaultModelPricing('gemini-omni-1.2-flash')).toMatchObject({
+      inputPer1M: 1.5,
+      outputPer1M: 9.0,
+    });
+    expect(getDefaultModelPricing('gemini-2.5-pro')).toMatchObject({
+      inputPer1M: 1.25,
+      outputPer1M: 10.0,
+    });
+    expect(getDefaultModelPricing('gemini-2.5-flash')).toMatchObject({
+      inputPer1M: 0.3,
+      outputPer1M: 2.5,
+    });
+    expect(getDefaultModelPricing('gemini-2.5-flash-lite')).toMatchObject({
+      inputPer1M: 0.1,
+      outputPer1M: 0.4,
+    });
+
+    // Kept rates + gemini-3.8-flash Jan 1, 2027 note
+    expect(getDefaultModelPricing('gemini-4-neon')).toMatchObject({ inputPer1M: 3.0, outputPer1M: 15.0 });
+    expect(getDefaultModelPricing('gemini-4-hydrogen')).toMatchObject({ inputPer1M: 1.5, outputPer1M: 7.5 });
+    expect(getDefaultModelPricing('gemini-4-carbon')).toMatchObject({ inputPer1M: 4.0, outputPer1M: 20.0 });
+    expect(getDefaultModelPricing('gemini-4-argon')).toMatchObject({ inputPer1M: 4.0, outputPer1M: 20.0 });
+    expect(getDefaultModelPricing('gemini-3.8-flash')).toMatchObject({ inputPer1M: 0.75, outputPer1M: 3.75 });
+    expect(MODEL_PRICING_NOTES['gemini-3.8-flash']).toContain('$1.50 / $7.50');
+    expect(MODEL_PRICING_NOTES['gemini-3.8-flash']).toContain('Jan 1, 2027');
+
+    // Serialize default table cleanly
+    const serialized = serializePricingMapToJson(CORE_PRICING_MODELS, {});
+    const roundTrip = parseAndValidatePricingJson(serialized);
+    expect(roundTrip.ok).toBe(true);
+    if (roundTrip.ok) {
+      expect(roundTrip.totalModels).toBe(CORE_PRICING_MODELS.length);
+      expect(roundTrip.customCount).toBe(0);
+      expect(roundTrip.customPricing).toEqual({});
+    }
+
+    // Valid mixed update: unchanged rates stay Default, modified & new rates become Custom
+    const mixedJson = JSON.stringify({
+      'gemini-helium': { input: 1.5, output: 7.5 },
+      'gemini-2.5-pro': { input: 2.25, output: 11.0 },
+      'gemini-5-custom': { inputPer1M: 0.5, outputPer1M: 2.0 },
+    });
+    const mixedRes = parseAndValidatePricingJson(mixedJson);
+    expect(mixedRes.ok).toBe(true);
+    if (mixedRes.ok) {
+      expect(mixedRes.totalModels).toBe(3);
+      expect(mixedRes.customCount).toBe(2);
+      expect(mixedRes.customPricing).toEqual({
+        'gemini-2.5-pro': { inputPer1M: 2.25, outputPer1M: 11.0 },
+        'gemini-5-custom': { inputPer1M: 0.5, outputPer1M: 2.0 },
+      });
+    }
+
+    // Rejects invalid JSON, non-objects, negative/NaN/non-number rates, and empty/forbidden IDs
+    expect(parseAndValidatePricingJson('{bad json').ok).toBe(false);
+    expect(parseAndValidatePricingJson('[]').ok).toBe(false);
+    expect(parseAndValidatePricingJson('null').ok).toBe(false);
+    expect(parseAndValidatePricingJson(JSON.stringify({ '': { input: 1, output: 2 } })).ok).toBe(false);
+    expect(parseAndValidatePricingJson(JSON.stringify({ '   ': { input: 1, output: 2 } })).ok).toBe(false);
+    expect(parseAndValidatePricingJson('{"__proto__": {"input": 1, "output": 2}}').ok).toBe(false);
+    expect(
+      parseAndValidatePricingJson(JSON.stringify({ 'gemini-helium': { input: -1, output: 7.5 } })).ok
+    ).toBe(false);
+    expect(
+      parseAndValidatePricingJson(JSON.stringify({ 'gemini-helium': { input: '1.5', output: 7.5 } })).ok
+    ).toBe(false);
+    expect(
+      parseAndValidatePricingJson(JSON.stringify({ 'gemini-helium': { input: 1.5 } })).ok
+    ).toBe(false);
+  });
+
+  it('supports inline Bulk JSON Edit / Import / Export panel in Model API Pricing without overwriting on error', async () => {
+    const now = Date.now();
+    const today = getPacificParts(now, 'pacific').dayStr;
+    const seed = createEmptyMeterState();
+    seed.settings.billingStart = today;
+    seed.turns.push({
+      id: 'json-pricing-turn-1',
+      ts: now,
+      pstDay: today,
+      isWeekend: false,
+      model: 'gemini-2.5-pro',
+      chatId: 'chat-json-pricing',
+      chatTitle: 'Project Alpha Pricing',
+      inTok: 1_000_000,
+      outTok: 0,
+      thinkTok: 0,
+      status: 'ok',
+      source: 'usage_metadata',
+      note: '',
+    });
+    const meterKey = STORAGE_KEYS.dataKey('usage-meter', 'state');
+    await storage.set(meterKey, seed);
+
+    const clipboardWrite = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: clipboardWrite },
+    });
+
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager.register(usageMeterPlugin);
+    await manager.boot();
+    await flushMutationsAndTimers(100);
+
+    const dlg = ui.mountedDialogs.get('usage-meter:dashboard')!;
+    dlg.showModal = vi.fn(() => dlg.setAttribute('open', ''));
+    dlg.close = vi.fn(() => dlg.removeAttribute('open'));
+
+    ui.mountedPanels.get('usage-meter:hud')?.querySelector<HTMLElement>('.asum-hud-body')?.click();
+    // Initial default for gemini-2.5-pro is $1.25 / 1M input
+    expect(dlg.textContent).toContain('$1.25');
+
+    // Open Settings tab
+    Array.from(dlg.querySelectorAll<HTMLButtonElement>('.asum-tab'))
+      .find((b) => b.textContent === 'Settings')
+      ?.click();
+
+    // Verify gemini-3.8-flash Jan 1, 2027 inline note is displayed
+    const flash38Row = dlg.querySelector<HTMLElement>('[data-pricing-model="gemini-3.8-flash"]');
+    expect(flash38Row?.textContent).toContain('Jan 1, 2027');
+
+    // Open Edit JSON panel
+    const editJsonBtn = Array.from(dlg.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent === 'Edit JSON'
+    );
+    editJsonBtn?.click();
+
+    const textarea = dlg.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Bulk model API pricing JSON"]'
+    );
+    expect(textarea).not.toBeNull();
+    expect(textarea?.value).toContain('"gemini-2.5-pro"');
+
+    // Copy JSON button copies current textarea contents
+    Array.from(dlg.querySelectorAll<HTMLButtonElement>('button'))
+      .find((b) => b.textContent === 'Copy JSON')
+      ?.click();
+    expect(clipboardWrite).toHaveBeenCalledWith(textarea?.value);
+
+    // Invalid JSON shows inline error and does NOT overwrite saved pricing
+    if (textarea) {
+      textarea.value = '{"gemini-2.5-pro": {"input": -5, "output": 10}}';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    Array.from(dlg.querySelectorAll<HTMLButtonElement>('button'))
+      .find((b) => b.textContent === 'Apply JSON')
+      ?.click();
+    await flushMutationsAndTimers(50);
+
+    const errBox = dlg.querySelector<HTMLElement>('.asum-pricing-json-error');
+    expect(errBox?.hidden).toBe(false);
+    expect(errBox?.textContent).toContain('invalid input rate');
+    let persisted = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
+    expect(persisted.settings.customPricing).toEqual({});
+
+    // Valid JSON updates only modified models to Custom, keeps unchanged models Default, and recalculates costs
+    if (textarea) {
+      textarea.value = JSON.stringify(
+        {
+          'gemini-2.5-pro': { input: 2.5, output: 10 },
+          'gemini-helium': { input: 1.5, output: 7.5 },
+        },
+        null,
+        2
+      );
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    Array.from(dlg.querySelectorAll<HTMLButtonElement>('button'))
+      .find((b) => b.textContent === 'Apply JSON')
+      ?.click();
+    await flushMutationsAndTimers(100);
+
+    persisted = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
+    expect(persisted.settings.customPricing).toEqual({
+      'gemini-2.5-pro': { inputPer1M: 2.5, outputPer1M: 10 },
+    });
+    expect(dlg.querySelector('.asum-pricing-json-status')?.textContent).toContain('Applied 2 models');
+
+    const proRow = dlg.querySelector<HTMLElement>('[data-pricing-model="gemini-2.5-pro"]');
+    const heliumRow = dlg.querySelector<HTMLElement>('[data-pricing-model="gemini-helium"]');
+    expect(proRow?.textContent).toContain('Custom');
+    expect(heliumRow?.textContent).toContain('Default');
+
+    // Live tab immediately recalculates to $2.50
+    Array.from(dlg.querySelectorAll<HTMLButtonElement>('.asum-tab'))
+      .find((b) => b.textContent === 'Live Today Meter')
+      ?.click();
+    expect(dlg.textContent).toContain('$2.50');
+
+    // Reset All to Defaults & Close inside JSON panel
+    Array.from(dlg.querySelectorAll<HTMLButtonElement>('.asum-tab'))
+      .find((b) => b.textContent === 'Settings')
+      ?.click();
+    Array.from(dlg.querySelectorAll<HTMLButtonElement>('button'))
+      .find((b) => b.textContent === 'Reset All to Defaults')
+      ?.click();
+    await flushMutationsAndTimers(100);
+    persisted = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
+    expect(persisted.settings.customPricing).toEqual({});
+
+    Array.from(dlg.querySelectorAll<HTMLButtonElement>('button'))
+      .find((b) => b.textContent === 'Close')
+      ?.click();
+    expect(dlg.querySelector('[data-section="model-pricing-json-editor"]')).toBeNull();
   });
 });
 

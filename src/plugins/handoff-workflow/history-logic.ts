@@ -4,6 +4,7 @@ import {
   formatBriefTokensEstimate,
   formatCompactTokens,
   formatDuration,
+  formatShortModel,
   formatUsdCost,
   mergeChatTelemetryStats,
   type ChatStatsMap,
@@ -40,6 +41,48 @@ export interface HistoryRowInput {
   title: string;
   promptId: string | null;
   updatedText: string;
+  updatedTimestampRaw?: string | null;
+}
+
+export type HistoryTimestampSource = 'chat_stats' | 'dom_attr' | 'dom_date_text' | 'fuzzy' | 'none';
+export type HistoryTimestampGranularity =
+  | 'exact'
+  | 'exact_date'
+  | 'minute'
+  | 'hour'
+  | 'day'
+  | 'week'
+  | 'month'
+  | 'year'
+  | 'none';
+
+export interface ResolvedHistoryTimestamp {
+  timestampMs: number | null;
+  source: HistoryTimestampSource;
+  isEstimated: boolean;
+  granularity: HistoryTimestampGranularity;
+  hasTime: boolean;
+  approxCount: number | null;
+}
+
+export interface HistoryRowUpdatedDisplay {
+  primaryText: string;
+  subText: string | null;
+  tooltip: string;
+  isEstimated: boolean;
+  timestampMs: number | null;
+  source: HistoryTimestampSource;
+}
+
+export interface HistoryTimeBucket {
+  key: string;
+  label: string;
+}
+
+export interface HistoryRowMetaItem {
+  kind: 'turns' | 'size' | 'model' | 'note';
+  text: string;
+  tooltip?: string;
 }
 
 export interface HistoryFoldedMember {
@@ -77,6 +120,11 @@ export interface HistoryRowViewModel {
   isChainRoot: boolean;
   isChainLatest: boolean;
   chainPill: HistoryRowPillInfo | null;
+  updatedDisplay: HistoryRowUpdatedDisplay | null;
+  bucketKey: string | null;
+  bucketHeader: string | null;
+  isFirstVisibleBucket: boolean;
+  singleChatMeta: HistoryRowMetaItem[];
 }
 
 export interface HistoryPopoverSummaryChip {
@@ -150,6 +198,7 @@ export interface OrganizeHistoryOptions {
   searchQuery: string;
   renamePrefix?: string;
   chatStats?: ChatStatsMap;
+  now?: number;
 }
 
 export interface OrganizeHistoryResult {
@@ -239,6 +288,583 @@ export function formatHistoryStepTitle(
     displayTitle: stripped || effectiveRaw,
     rawTitle: effectiveRaw,
   };
+}
+
+const SHORT_MONTHS = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+] as const;
+
+const FULL_MONTHS = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+] as const;
+
+const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+
+const DAY_MS = 86_400_000;
+const MIN_PLAUSIBLE_YEAR = 2020;
+const MAX_PLAUSIBLE_YEAR = 2100;
+
+const RELATIVE_TIME_WORD_RE = /\b(?:ago|just now|today|yesterday|moments?)\b/i;
+const ISO_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const US_SLASH_DATE_RE = /^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/;
+const MONTH_NAME_DATE_RE =
+  /^(?:(?:sun|mon|tue|tues|wed|thu|thur|thurs|fri|sat)[a-z]*,?\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?$/i;
+const HAS_CLOCK_TIME_RE = /\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?\b|T\d{2}:\d{2}/i;
+
+const MONTH_INDEX_BY_ABBR: Record<string, number> = {
+  jan: 0,
+  feb: 1,
+  mar: 2,
+  apr: 3,
+  may: 4,
+  jun: 5,
+  jul: 6,
+  aug: 7,
+  sep: 8,
+  sept: 8,
+  oct: 9,
+  nov: 10,
+  dec: 11,
+};
+
+function startOfLocalDay(ts: number): number {
+  const d = new Date(ts);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+function isPlausibleTimestamp(ts: number): boolean {
+  if (!Number.isFinite(ts) || ts <= 0) return false;
+  const year = new Date(ts).getFullYear();
+  return year >= MIN_PLAUSIBLE_YEAR && year <= MAX_PLAUSIBLE_YEAR;
+}
+
+function formatTime12h(ts: number): string {
+  const d = new Date(ts);
+  const rawHours = d.getHours();
+  const suffix = rawHours >= 12 ? 'PM' : 'AM';
+  const hours = rawHours % 12 || 12;
+  const mins = String(d.getMinutes()).padStart(2, '0');
+  return `${hours}:${mins} ${suffix}`;
+}
+
+function formatFullExactTooltip(ts: number, hasTime: boolean): string {
+  const d = new Date(ts);
+  const dateStr = `${SHORT_DAYS[d.getDay()]}, ${SHORT_MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
+  return hasTime ? `${dateStr}, ${formatTime12h(ts)}` : dateStr;
+}
+
+function parseExplicitCalendarDate(
+  raw: string,
+  now: number
+): { timestampMs: number; hasTime: boolean } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || RELATIVE_TIME_WORD_RE.test(trimmed)) return null;
+
+  const isoDate = trimmed.match(ISO_DATE_ONLY_RE);
+  if (isoDate) {
+    const year = Number(isoDate[1]);
+    const month = Number(isoDate[2]) - 1;
+    const day = Number(isoDate[3]);
+    const d = new Date(year, month, day, 12, 0, 0);
+    if (
+      d.getFullYear() === year &&
+      d.getMonth() === month &&
+      d.getDate() === day &&
+      isPlausibleTimestamp(d.getTime())
+    ) {
+      return { timestampMs: d.getTime(), hasTime: false };
+    }
+    return null;
+  }
+
+  const slashDate = trimmed.match(US_SLASH_DATE_RE);
+  if (slashDate) {
+    const month = Number(slashDate[1]) - 1;
+    const day = Number(slashDate[2]);
+    let year = Number(slashDate[3]);
+    if (year < 100) year += 2000;
+    const d = new Date(year, month, day, 12, 0, 0);
+    if (
+      d.getFullYear() === year &&
+      d.getMonth() === month &&
+      d.getDate() === day &&
+      isPlausibleTimestamp(d.getTime())
+    ) {
+      return { timestampMs: d.getTime(), hasTime: false };
+    }
+    return null;
+  }
+
+  const monthName = trimmed.match(MONTH_NAME_DATE_RE);
+  if (monthName) {
+    const month = MONTH_INDEX_BY_ABBR[monthName[1].toLowerCase()];
+    const day = Number(monthName[2]);
+    if (month === undefined || !Number.isFinite(day) || day < 1 || day > 31) return null;
+    const nowDate = new Date(now);
+    let year = monthName[3] ? Number(monthName[3]) : nowDate.getFullYear();
+    let d = new Date(year, month, day, 12, 0, 0);
+    if (!monthName[3] && d.getTime() > now + DAY_MS) {
+      year -= 1;
+      d = new Date(year, month, day, 12, 0, 0);
+    }
+    if (d.getMonth() === month && d.getDate() === day && isPlausibleTimestamp(d.getTime())) {
+      return { timestampMs: d.getTime(), hasTime: false };
+    }
+    return null;
+  }
+
+  // Full timestamp (ISO with time, RFC date, or locale date+time)
+  const parsed = Date.parse(trimmed);
+  if (isPlausibleTimestamp(parsed)) {
+    return {
+      timestampMs: parsed,
+      hasTime: HAS_CLOCK_TIME_RE.test(trimmed),
+    };
+  }
+  return null;
+}
+
+/**
+ * Parses an exact timestamp from a DOM attribute (ISO-8601, epoch ms/sec, or locale date/time).
+ * Rejects fuzzy relative phrases like "2 weeks ago" or "Yesterday".
+ */
+export function parseDomTimestampAttribute(
+  raw: string | null | undefined,
+  now: number = Date.now()
+): { timestampMs: number; hasTime: boolean } | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const cleaned = raw
+    .trim()
+    .replace(/^(?:last\s+)?(?:updated|modified)\s*(?:on|at|:)?\s*/i, '')
+    .trim();
+  if (!cleaned || RELATIVE_TIME_WORD_RE.test(cleaned)) return null;
+
+  if (/^\d{13}$/.test(cleaned)) {
+    const ms = Number(cleaned);
+    return isPlausibleTimestamp(ms) ? { timestampMs: ms, hasTime: true } : null;
+  }
+  if (/^\d{10}$/.test(cleaned)) {
+    const ms = Number(cleaned) * 1000;
+    return isPlausibleTimestamp(ms) ? { timestampMs: ms, hasTime: true } : null;
+  }
+
+  return parseExplicitCalendarDate(cleaned, now);
+}
+
+/**
+ * Parses AI Studio's fuzzy relative updated text ("4 minutes ago", "Yesterday",
+ * "2 weeks ago", "1 month ago", etc.) or an explicit date string in the cell.
+ */
+export function parseFuzzyRelativeUpdatedText(
+  rawText: string | null | undefined,
+  now: number = Date.now()
+): ResolvedHistoryTimestamp | null {
+  if (!rawText || typeof rawText !== 'string') return null;
+  const cleaned = rawText.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return null;
+  const lower = cleaned.toLowerCase();
+
+  if (
+    lower === 'just now' ||
+    lower === 'now' ||
+    lower === 'a moment ago' ||
+    lower === 'moments ago' ||
+    lower === 'a few seconds ago' ||
+    lower === 'less than a minute ago'
+  ) {
+    return {
+      timestampMs: now,
+      source: 'fuzzy',
+      isEstimated: true,
+      granularity: 'minute',
+      hasTime: true,
+      approxCount: 0,
+    };
+  }
+
+  if (lower === 'today') {
+    return {
+      timestampMs: startOfLocalDay(now) + 12 * 3_600_000,
+      source: 'fuzzy',
+      isEstimated: true,
+      granularity: 'day',
+      hasTime: false,
+      approxCount: 0,
+    };
+  }
+
+  if (lower === 'yesterday') {
+    return {
+      timestampMs: startOfLocalDay(now) - DAY_MS + 12 * 3_600_000,
+      source: 'fuzzy',
+      isEstimated: true,
+      granularity: 'day',
+      hasTime: false,
+      approxCount: 1,
+    };
+  }
+
+  const relMatch = lower.match(
+    /^(?:about\s+|over\s+|almost\s+)?(an?|one|\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mos|month|months|y|yr|yrs|year|years)\s+ago$/
+  );
+  if (relMatch) {
+    const rawNum = relMatch[1];
+    const count = rawNum === 'a' || rawNum === 'an' || rawNum === 'one' ? 1 : Number(rawNum);
+    const unit = relMatch[2];
+    if (!Number.isFinite(count) || count < 0) return null;
+
+    const nowDate = new Date(now);
+    const todayNoon = startOfLocalDay(now) + 12 * 3_600_000;
+
+    if (unit === 's' || unit.startsWith('sec')) {
+      return {
+        timestampMs: now - count * 1000,
+        source: 'fuzzy',
+        isEstimated: true,
+        granularity: 'minute',
+        hasTime: true,
+        approxCount: 0,
+      };
+    }
+    if (unit === 'm' || unit.startsWith('min')) {
+      return {
+        timestampMs: now - count * 60_000,
+        source: 'fuzzy',
+        isEstimated: true,
+        granularity: 'minute',
+        hasTime: true,
+        approxCount: count,
+      };
+    }
+    if (unit === 'h' || unit.startsWith('hr') || unit.startsWith('hour')) {
+      return {
+        timestampMs: now - count * 3_600_000,
+        source: 'fuzzy',
+        isEstimated: true,
+        granularity: 'hour',
+        hasTime: true,
+        approxCount: count,
+      };
+    }
+    if (unit === 'd' || unit.startsWith('day')) {
+      return {
+        timestampMs: todayNoon - count * DAY_MS,
+        source: 'fuzzy',
+        isEstimated: true,
+        granularity: 'day',
+        hasTime: false,
+        approxCount: count,
+      };
+    }
+    if (unit === 'w' || unit.startsWith('wk') || unit.startsWith('week')) {
+      return {
+        timestampMs: todayNoon - count * 7 * DAY_MS,
+        source: 'fuzzy',
+        isEstimated: true,
+        granularity: 'week',
+        hasTime: false,
+        approxCount: count,
+      };
+    }
+    if (unit === 'mo' || unit === 'mos' || unit.startsWith('month')) {
+      const targetDay = Math.min(nowDate.getDate(), 28);
+      const ts = new Date(nowDate.getFullYear(), nowDate.getMonth() - count, targetDay, 12, 0, 0).getTime();
+      return {
+        timestampMs: ts,
+        source: 'fuzzy',
+        isEstimated: true,
+        granularity: 'month',
+        hasTime: false,
+        approxCount: count,
+      };
+    }
+    if (unit === 'y' || unit.startsWith('yr') || unit.startsWith('year')) {
+      const targetDay = Math.min(nowDate.getDate(), 28);
+      const ts = new Date(nowDate.getFullYear() - count, nowDate.getMonth(), targetDay, 12, 0, 0).getTime();
+      return {
+        timestampMs: ts,
+        source: 'fuzzy',
+        isEstimated: true,
+        granularity: 'year',
+        hasTime: false,
+        approxCount: count,
+      };
+    }
+  }
+
+  // Fallback: explicit date rendered directly in the Updated column (e.g. "Dec 20, 2026")
+  const explicit = parseExplicitCalendarDate(cleaned, now);
+  if (explicit) {
+    return {
+      timestampMs: explicit.timestampMs,
+      source: 'dom_date_text',
+      isEstimated: false,
+      granularity: explicit.hasTime ? 'exact' : 'exact_date',
+      hasTime: explicit.hasTime,
+      approxCount: null,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Resolves the best timestamp for a `/library` row using strict precedence:
+ * 1. Exact `chatStats.lastActiveAt` (or max `lastActiveAt` across a grouped chain's members)
+ * 2. Exact parsed date from any DOM timestamp attribute
+ * 3. Approximate timestamp derived from AI Studio's fuzzy relative text (marked with `~`)
+ */
+export function resolveHistoryRowTimestamp(options: {
+  lastActiveAt?: number | null;
+  updatedTimestampRaw?: string | null;
+  updatedText?: string | null;
+  now?: number;
+}): ResolvedHistoryTimestamp {
+  const now = options.now ?? Date.now();
+
+  if (
+    typeof options.lastActiveAt === 'number' &&
+    isPlausibleTimestamp(options.lastActiveAt)
+  ) {
+    return {
+      timestampMs: options.lastActiveAt,
+      source: 'chat_stats',
+      isEstimated: false,
+      granularity: 'exact',
+      hasTime: true,
+      approxCount: null,
+    };
+  }
+
+  const domAttr = parseDomTimestampAttribute(options.updatedTimestampRaw, now);
+  if (domAttr) {
+    return {
+      timestampMs: domAttr.timestampMs,
+      source: 'dom_attr',
+      isEstimated: false,
+      granularity: domAttr.hasTime ? 'exact' : 'exact_date',
+      hasTime: domAttr.hasTime,
+      approxCount: null,
+    };
+  }
+
+  const parsedText = parseFuzzyRelativeUpdatedText(options.updatedText, now);
+  if (parsedText) {
+    return parsedText;
+  }
+
+  return {
+    timestampMs: null,
+    source: 'none',
+    isEstimated: true,
+    granularity: 'none',
+    hasTime: false,
+    approxCount: null,
+  };
+}
+
+/**
+ * Formats a resolved `/library` row timestamp for the `Updated` column,
+ * preserving the original DOM text in the tooltip.
+ */
+export function formatHistoryUpdatedDisplay(
+  resolved: ResolvedHistoryTimestamp,
+  rawUpdatedText: string,
+  now: number = Date.now()
+): HistoryRowUpdatedDisplay | null {
+  const rawTrimmed = (rawUpdatedText ?? '').trim();
+  if (resolved.timestampMs === null) {
+    return null;
+  }
+
+  const ts = resolved.timestampMs;
+  const d = new Date(ts);
+  const nowDate = new Date(now);
+  const dayDiff = Math.round((startOfLocalDay(now) - startOfLocalDay(ts)) / DAY_MS);
+  const diffMs = Math.max(0, now - ts);
+  const sameYear = d.getFullYear() === nowDate.getFullYear();
+
+  const shortMonth = SHORT_MONTHS[d.getMonth()];
+  const shortDay = SHORT_DAYS[d.getDay()];
+  const dayNum = d.getDate();
+  const year = d.getFullYear();
+
+  let primaryText = '';
+  let subText: string | null = null;
+
+  if (dayDiff <= 0) {
+    if (resolved.hasTime) {
+      const timeStr = formatTime12h(ts);
+      const timeToken = resolved.isEstimated ? `~${timeStr}` : timeStr;
+      if (diffMs < 3_600_000) {
+        const mins = Math.floor(diffMs / 60_000);
+        const rel = mins < 1 ? 'Just now' : `${mins}m ago`;
+        primaryText = `${rel} · ${timeToken}`;
+      } else {
+        primaryText = `Today · ${timeToken}`;
+      }
+    } else {
+      primaryText = 'Today';
+    }
+  } else if (dayDiff === 1) {
+    primaryText = `Yesterday · ${shortMonth} ${dayNum}`;
+    if (!resolved.isEstimated && resolved.hasTime) {
+      subText = formatTime12h(ts);
+    }
+  } else if (dayDiff <= 6) {
+    const label = `${shortDay}, ${shortMonth} ${dayNum}`;
+    primaryText = resolved.isEstimated ? `~${label}` : label;
+    subText = rawTrimmed && rawTrimmed.toLowerCase() !== primaryText.toLowerCase()
+      ? rawTrimmed
+      : `${dayDiff}d ago`;
+  } else if (sameYear) {
+    if (!resolved.isEstimated) {
+      primaryText = `${shortDay}, ${shortMonth} ${dayNum}`;
+    } else if (resolved.granularity === 'month' || resolved.granularity === 'year') {
+      primaryText = `~${shortMonth} ${year}`;
+    } else {
+      primaryText = `~${shortMonth} ${dayNum}`;
+    }
+    if (rawTrimmed && rawTrimmed.toLowerCase() !== primaryText.toLowerCase()) {
+      subText = rawTrimmed;
+    }
+  } else {
+    if (!resolved.isEstimated) {
+      primaryText = `${shortMonth} ${dayNum}, ${year}`;
+    } else if (resolved.granularity === 'month' || resolved.granularity === 'year') {
+      primaryText = `~${shortMonth} ${year}`;
+    } else {
+      primaryText = `~${shortMonth} ${dayNum}, ${year}`;
+    }
+    if (rawTrimmed && rawTrimmed.toLowerCase() !== primaryText.toLowerCase()) {
+      subText = rawTrimmed;
+    }
+  }
+
+  let tooltip: string;
+  if (!resolved.isEstimated) {
+    const exactLabel = formatFullExactTooltip(ts, resolved.hasTime);
+    tooltip = rawTrimmed && rawTrimmed.toLowerCase() !== exactLabel.toLowerCase()
+      ? `${exactLabel} · AI Studio: ${rawTrimmed}`
+      : exactLabel;
+  } else if (rawTrimmed) {
+    tooltip = `Estimated from AI Studio: "${rawTrimmed}"`;
+  } else {
+    tooltip = primaryText;
+  }
+
+  return {
+    primaryText,
+    subText,
+    tooltip,
+    isEstimated: resolved.isEstimated,
+    timestampMs: ts,
+    source: resolved.source,
+  };
+}
+
+/**
+ * Classifies a resolved timestamp into a sequential `/library` time bucket.
+ */
+export function resolveHistoryTimeBucket(
+  resolved: ResolvedHistoryTimestamp,
+  now: number = Date.now()
+): HistoryTimeBucket | null {
+  if (resolved.timestampMs === null) return null;
+
+  const ts = resolved.timestampMs;
+  const d = new Date(ts);
+  const nowDate = new Date(now);
+  const todayStart = startOfLocalDay(now);
+  const tsDayStart = startOfLocalDay(ts);
+  const dayDiff = Math.round((todayStart - tsDayStart) / DAY_MS);
+
+  if (dayDiff <= 0) {
+    return { key: 'today', label: 'Today' };
+  }
+  if (dayDiff === 1) {
+    return { key: 'yesterday', label: 'Yesterday' };
+  }
+
+  // Fuzzy multi-week buckets ("2 weeks ago · ~Dec 12") prevent older relative rows from collapsing into one wall
+  if (resolved.isEstimated && resolved.granularity === 'week' && resolved.approxCount !== null) {
+    if (resolved.approxCount <= 1) {
+      return { key: 'last-week', label: 'Last Week' };
+    }
+    const shortMonth = SHORT_MONTHS[d.getMonth()];
+    const sameYear = d.getFullYear() === nowDate.getFullYear();
+    const approxDate = sameYear
+      ? `~${shortMonth} ${d.getDate()}`
+      : `~${shortMonth} ${d.getDate()}, ${d.getFullYear()}`;
+    return {
+      key: `relweek:${resolved.approxCount}`,
+      label: `${resolved.approxCount} weeks ago · ${approxDate}`,
+    };
+  }
+
+  const weekStartMs = todayStart - nowDate.getDay() * DAY_MS;
+  const lastWeekStartMs = weekStartMs - 7 * DAY_MS;
+
+  if (tsDayStart >= weekStartMs) {
+    return { key: 'earlier-this-week', label: 'Earlier This Week' };
+  }
+  if (tsDayStart >= lastWeekStartMs) {
+    return { key: 'last-week', label: 'Last Week' };
+  }
+
+  const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  return {
+    key: `month:${monthKey}`,
+    label: `${FULL_MONTHS[d.getMonth()]} ${d.getFullYear()}`,
+  };
+}
+
+/**
+ * Builds subtle plain-English inline metadata chips for tracked non-chain single rows.
+ */
+export function buildSingleChatMetaItems(
+  stats: ChatTelemetryStats | null | undefined,
+  note?: string | null
+): HistoryRowMetaItem[] {
+  const items: HistoryRowMetaItem[] = [];
+  if (stats) {
+    if (stats.turns > 0) {
+      items.push({
+        kind: 'turns',
+        text: `${stats.turns} ${stats.turns === 1 ? 'turn' : 'turns'}`,
+        tooltip: 'Tracked turns in this chat',
+      });
+    }
+    if (stats.peakContextTokens > 0) {
+      items.push({
+        kind: 'size',
+        text: `${formatCompactTokens(stats.peakContextTokens)} size`,
+        tooltip: CONTEXT_SIZE_TOOLTIP,
+      });
+    }
+    if (stats.modelsUsed.length > 0) {
+      const latestModel = stats.modelsUsed[stats.modelsUsed.length - 1];
+      const shortName = formatShortModel(latestModel);
+      if (shortName && shortName !== 'unknown') {
+        items.push({
+          kind: 'model',
+          text: shortName,
+          tooltip: `Last tracked model: ${latestModel}`,
+        });
+      }
+    }
+  }
+  const cleanNote = note?.trim();
+  if (cleanNote) {
+    items.push({
+      kind: 'note',
+      text: `📝 ${cleanNote}`,
+      tooltip: cleanNote,
+    });
+  }
+  return items;
 }
 
 /**
@@ -475,6 +1101,7 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
   const groupChains = Boolean(options.groupChains);
   const searchBypassActive = (options.searchQuery ?? '').trim().length > 0;
   const renamePrefix = options.renamePrefix;
+  const now = options.now ?? Date.now();
 
   // 1. Index lineage chains & node metadata in O(V + E)
   const chains = getLineageChains(lineage);
@@ -483,6 +1110,7 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
   const chainLatestNodeId = new Map<string, string>();
   const chainTotalStepsById = new Map<string, number>();
   const chainTotalTurnsById = new Map<string, number>();
+  const chainMaxLastActiveById = new Map<string, number>();
   const stepByNodeId = new Map<string, OrderedChainStep>();
   const hasOutgoing = new Set<string>();
 
@@ -513,6 +1141,16 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
     const chainNodes = chain.nodeIds.map((id) => lineage.nodes[id] ?? { id });
     const rollup = computeChainTelemetryRollup(chainNodes, chatStats);
     chainTotalTurnsById.set(cid, rollup.totalTurns);
+    let maxLastActive = rollup.lastActiveAt ?? 0;
+    for (const nodeId of chain.nodeIds) {
+      const mergedStat = mergeChatTelemetryStats(lineage.nodes[nodeId]?.stats, chatStats[nodeId]);
+      if (mergedStat && mergedStat.lastActiveAt > maxLastActive) {
+        maxLastActive = mergedStat.lastActiveAt;
+      }
+    }
+    if (maxLastActive > 0) {
+      chainMaxLastActiveById.set(cid, maxLastActive);
+    }
 
     for (const nodeId of chain.nodeIds) {
       nodeToChainId.set(nodeId, cid);
@@ -685,6 +1323,7 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
 
   // 6. Assemble view models & filter counts in O(N)
   const viewModels: HistoryRowViewModel[] = new Array(rows.length);
+  const bucketLabels: Array<string | null> = new Array(rows.length).fill(null);
   let activeCount = 0;
   let pinnedCount = 0;
   let transferredCount = 0;
@@ -789,6 +1428,34 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
       }
     }
 
+    const resolvedPromptId = st.input.promptId ?? st.matchedNodeId;
+    const isGroupedHead = st.chainId !== null && chainRole === 'head' && foldedMembers.length > 0;
+
+    // Resolve exact or estimated row timestamp (chatStats.lastActiveAt / chain max > DOM attr > fuzzy text)
+    const rowMergedStats = resolvedPromptId
+      ? mergeChatTelemetryStats(lineage.nodes[resolvedPromptId]?.stats, chatStats[resolvedPromptId])
+      : null;
+    const rowLastActiveAt =
+      isGroupedHead && st.chainId !== null
+        ? Math.max(rowMergedStats?.lastActiveAt ?? 0, chainMaxLastActiveById.get(st.chainId) ?? 0)
+        : (rowMergedStats?.lastActiveAt ?? 0);
+
+    const resolvedTs = resolveHistoryRowTimestamp({
+      lastActiveAt: rowLastActiveAt > 0 ? rowLastActiveAt : null,
+      updatedTimestampRaw: st.input.updatedTimestampRaw,
+      updatedText: st.input.updatedText,
+      now,
+    });
+    const updatedDisplay = formatHistoryUpdatedDisplay(resolvedTs, st.input.updatedText, now);
+    const bucket = resolveHistoryTimeBucket(resolvedTs, now);
+    bucketLabels[i] = bucket?.label ?? null;
+
+    // Tracked non-chain single-row inline metadata (turns · size · model · note)
+    const singleChatMeta =
+      st.chainId === null && resolvedPromptId
+        ? buildSingleChatMetaItems(rowMergedStats, lineage.nodes[resolvedPromptId]?.note)
+        : [];
+
     viewModels[i] = {
       rowIndex: st.input.index,
       visible,
@@ -798,14 +1465,33 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
       chainRole,
       foldedIntoRowIndex,
       foldedMembers,
-      resolvedPromptId: st.input.promptId ?? st.matchedNodeId,
+      resolvedPromptId,
       chainRootId: st.chainId,
       chainStepNumber,
       chainTotalSteps,
       isChainRoot,
       isChainLatest,
       chainPill,
+      updatedDisplay,
+      bucketKey: bucket?.key ?? null,
+      bucketHeader: null,
+      isFirstVisibleBucket: false,
+      singleChatMeta,
     };
+  }
+
+  // 7. Assign sequential time-bucket section dividers on visible rows only
+  let lastBucketKey: string | null = null;
+  let assignedAnyBucket = false;
+  for (let i = 0; i < viewModels.length; i++) {
+    const vm = viewModels[i];
+    if (!vm.visible || !vm.bucketKey || !bucketLabels[i]) continue;
+    if (vm.bucketKey !== lastBucketKey) {
+      vm.bucketHeader = bucketLabels[i];
+      vm.isFirstVisibleBucket = !assignedAnyBucket;
+      assignedAnyBucket = true;
+      lastBucketKey = vm.bucketKey;
+    }
   }
 
   return {

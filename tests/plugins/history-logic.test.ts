@@ -2,11 +2,17 @@ import { describe, expect, it } from 'vitest';
 import type { ChatStatsMap, ChatTelemetryStats } from '../../src/plugins/handoff-workflow/chat-stats';
 import {
   buildHistoryChainPopoverModel,
+  buildSingleChatMetaItems,
   formatFlatChainPillLabel,
   formatGroupedChainPillLabel,
   formatHistoryStepTitle,
+  formatHistoryUpdatedDisplay,
   isTransferredTitle,
   organizeHistoryRows,
+  parseDomTimestampAttribute,
+  parseFuzzyRelativeUpdatedText,
+  resolveHistoryRowTimestamp,
+  resolveHistoryTimeBucket,
   resolveStepTimestampMs,
   type HistoryRowInput,
 } from '../../src/plugins/handoff-workflow/history-logic';
@@ -736,5 +742,286 @@ describe('handoff-workflow history-logic: popover model, title stripping, teleme
     expect(searchRes.viewModels[0].chainPill?.label).toBe('Latest · 3/3');
     expect(searchRes.viewModels[1].chainPill?.label).toBe('#2 · 2/3');
     expect(searchRes.viewModels[2].chainPill?.label).toBe('OG · 1/3');
+  });
+});
+
+describe('handoff-workflow history-logic: timestamps, formatting, sequential time buckets, and single-chat metadata', () => {
+  // Saturday, Dec 26, 2026 16:45 local time
+  const NOW = new Date(2026, 11, 26, 16, 45, 0).getTime();
+
+  it('resolves timestamps in strict precedence: chatStats.lastActiveAt > DOM attribute > fuzzy relative text', () => {
+    const exactStatsTs = new Date(2026, 11, 26, 16, 15, 0).getTime();
+    const domAttrRaw = '2026-12-24T10:00:00';
+
+    // 1. chatStats.lastActiveAt wins over DOM attribute and fuzzy text
+    const fromStats = resolveHistoryRowTimestamp({
+      lastActiveAt: exactStatsTs,
+      updatedTimestampRaw: domAttrRaw,
+      updatedText: '2 days ago',
+      now: NOW,
+    });
+    expect(fromStats).toMatchObject({
+      timestampMs: exactStatsTs,
+      source: 'chat_stats',
+      isEstimated: false,
+      hasTime: true,
+    });
+
+    // 2. DOM attribute wins over fuzzy text when chatStats is absent
+    const fromAttr = resolveHistoryRowTimestamp({
+      lastActiveAt: null,
+      updatedTimestampRaw: domAttrRaw,
+      updatedText: '2 weeks ago',
+      now: NOW,
+    });
+    expect(fromAttr.source).toBe('dom_attr');
+    expect(fromAttr.isEstimated).toBe(false);
+    expect(fromAttr.timestampMs).toBe(Date.parse(domAttrRaw));
+
+    // Epoch seconds / ms and prefixed DOM tooltips parse cleanly; fuzzy attrs are rejected
+    expect(parseDomTimestampAttribute('Updated: 2026-12-12')?.timestampMs).toBe(
+      new Date(2026, 11, 12, 12, 0, 0).getTime()
+    );
+    expect(parseDomTimestampAttribute(String(Math.floor(exactStatsTs / 1000)))?.timestampMs).toBe(
+      exactStatsTs
+    );
+    expect(parseDomTimestampAttribute('2 weeks ago')).toBeNull();
+
+    // 3. Fuzzy relative text produces clearly marked estimated timestamps
+    const fromFuzzy = resolveHistoryRowTimestamp({
+      lastActiveAt: null,
+      updatedTimestampRaw: null,
+      updatedText: '2 weeks ago',
+      now: NOW,
+    });
+    expect(fromFuzzy.source).toBe('fuzzy');
+    expect(fromFuzzy.isEstimated).toBe(true);
+    expect(fromFuzzy.granularity).toBe('week');
+    expect(fromFuzzy.approxCount).toBe(2);
+
+    const parsedMonth = parseFuzzyRelativeUpdatedText('1 month ago', NOW);
+    expect(parsedMonth?.isEstimated).toBe(true);
+    expect(parsedMonth?.granularity).toBe('month');
+    expect(new Date(parsedMonth!.timestampMs!).getMonth()).toBe(10); // Nov 2026
+  });
+
+  it('formats Today, Yesterday, within-7-days, older same year (exact vs estimated), and prior year while preserving raw DOM tooltip', () => {
+    // Today < 1h ago (exact)
+    const todayRecent = formatHistoryUpdatedDisplay(
+      resolveHistoryRowTimestamp({
+        lastActiveAt: new Date(2026, 11, 26, 16, 33, 0).getTime(),
+        updatedText: '12 minutes ago',
+        now: NOW,
+      }),
+      '12 minutes ago',
+      NOW
+    );
+    expect(todayRecent?.primaryText).toBe('12m ago · 4:33 PM');
+    expect(todayRecent?.tooltip).toContain('AI Studio: 12 minutes ago');
+
+    // Today >= 1h ago (exact)
+    const todayEarlier = formatHistoryUpdatedDisplay(
+      resolveHistoryRowTimestamp({
+        lastActiveAt: new Date(2026, 11, 26, 14, 15, 0).getTime(),
+        updatedText: '2 hours ago',
+        now: NOW,
+      }),
+      '2 hours ago',
+      NOW
+    );
+    expect(todayEarlier?.primaryText).toBe('Today · 2:15 PM');
+
+    // Today (estimated from fuzzy text)
+    const todayFuzzy = formatHistoryUpdatedDisplay(
+      resolveHistoryRowTimestamp({ updatedText: '2 hours ago', now: NOW }),
+      '2 hours ago',
+      NOW
+    );
+    expect(todayFuzzy?.primaryText).toBe('Today · ~2:45 PM');
+    expect(todayFuzzy?.isEstimated).toBe(true);
+
+    // Yesterday
+    const yesterdayDisp = formatHistoryUpdatedDisplay(
+      resolveHistoryRowTimestamp({ updatedText: 'Yesterday', now: NOW }),
+      'Yesterday',
+      NOW
+    );
+    expect(yesterdayDisp?.primaryText).toBe('Yesterday · Dec 25');
+    expect(yesterdayDisp?.tooltip).toContain('Yesterday');
+
+    // Within 7 days (exact Mon Dec 21)
+    const withinWeek = formatHistoryUpdatedDisplay(
+      resolveHistoryRowTimestamp({
+        lastActiveAt: new Date(2026, 11, 21, 11, 0, 0).getTime(),
+        updatedText: '5 days ago',
+        now: NOW,
+      }),
+      '5 days ago',
+      NOW
+    );
+    expect(withinWeek?.primaryText).toBe('Mon, Dec 21');
+    expect(withinWeek?.subText).toBe('5 days ago');
+
+    // Older same year: exact vs estimated
+    const exactOlder = formatHistoryUpdatedDisplay(
+      resolveHistoryRowTimestamp({
+        lastActiveAt: new Date(2026, 11, 12, 9, 30, 0).getTime(),
+        updatedText: '2 weeks ago',
+        now: NOW,
+      }),
+      '2 weeks ago',
+      NOW
+    );
+    expect(exactOlder?.primaryText).toBe('Sat, Dec 12');
+    expect(exactOlder?.subText).toBe('2 weeks ago');
+
+    const estTwoWeeks = formatHistoryUpdatedDisplay(
+      resolveHistoryRowTimestamp({ updatedText: '2 weeks ago', now: NOW }),
+      '2 weeks ago',
+      NOW
+    );
+    expect(estTwoWeeks?.primaryText).toBe('~Dec 12');
+    expect(estTwoWeeks?.subText).toBe('2 weeks ago');
+
+    const estOneMonth = formatHistoryUpdatedDisplay(
+      resolveHistoryRowTimestamp({ updatedText: '1 month ago', now: NOW }),
+      '1 month ago',
+      NOW
+    );
+    expect(estOneMonth?.primaryText).toBe('~Nov 2026');
+    expect(estOneMonth?.subText).toBe('1 month ago');
+
+    // Prior year: exact vs estimated
+    const exactPriorYear = formatHistoryUpdatedDisplay(
+      resolveHistoryRowTimestamp({
+        lastActiveAt: new Date(2025, 11, 12, 15, 0, 0).getTime(),
+        updatedText: '1 year ago',
+        now: NOW,
+      }),
+      '1 year ago',
+      NOW
+    );
+    expect(exactPriorYear?.primaryText).toBe('Dec 12, 2025');
+
+    const estPriorYear = formatHistoryUpdatedDisplay(
+      resolveHistoryRowTimestamp({ updatedText: '1 year ago', now: NOW }),
+      '1 year ago',
+      NOW
+    );
+    expect(estPriorYear?.primaryText).toBe('~Dec 2025');
+  });
+
+  it('assigns sequential time-bucket headers on visible rows and recomputes cleanly when rows are filtered or folded', () => {
+    expect(
+      resolveHistoryTimeBucket(
+        resolveHistoryRowTimestamp({ updatedText: '2 weeks ago', now: NOW }),
+        NOW
+      )?.label
+    ).toBe('2 weeks ago · ~Dec 12');
+
+    let lineage = createEmptyLineageStore();
+    lineage = addLineageLink(lineage, {
+      fromId: 'prompt_chain_01',
+      toId: 'prompt_chain_02',
+      fromTitle: 'Project Alpha Old',
+      toTitle: 'Project Alpha New',
+      createdAt: new Date(2026, 11, 25, 10, 0, 0).getTime(),
+    }).store;
+
+    // Grouped chain head should take max lastActiveAt across members (member 01 has newer lastActiveAt here to prove max)
+    const chatStats: ChatStatsMap = {
+      prompt_chain_01: makeStepStats('prompt_chain_01', {
+        lastActiveAt: new Date(2026, 11, 26, 16, 20, 0).getTime(),
+        turns: 10,
+      }),
+      prompt_chain_02: makeStepStats('prompt_chain_02', {
+        lastActiveAt: new Date(2026, 11, 26, 12, 0, 0).getTime(),
+        turns: 4,
+      }),
+      prompt_solo_01: makeStepStats('prompt_solo_01', {
+        lastActiveAt: new Date(2026, 11, 25, 14, 0, 0).getTime(),
+        turns: 18,
+        peakContextTokens: 64_000,
+        modelsUsed: ['gemini-4-helium'],
+      }),
+    };
+
+    const rows: HistoryRowInput[] = [
+      { index: 0, promptId: 'prompt_chain_02', title: 'Project Alpha New', updatedText: '4 hours ago' },
+      { index: 1, promptId: 'prompt_chain_01', title: '[TRANSFERRED] Project Alpha Old', updatedText: 'Yesterday' },
+      { index: 2, promptId: 'prompt_yest_transferred', title: '[TRANSFERRED] Old Spec', updatedText: 'Yesterday' },
+      { index: 3, promptId: 'prompt_solo_01', title: 'Standalone Tracked Chat', updatedText: 'Yesterday' },
+      { index: 4, promptId: 'prompt_week_01', title: 'Earlier Week Chat', updatedText: '3 days ago' },
+      { index: 5, promptId: 'prompt_lastwk_01', title: 'Last Week Chat', updatedText: '1 week ago' },
+      { index: 6, promptId: 'prompt_2w_01', title: 'Two Weeks Chat', updatedText: '2 weeks ago' },
+      { index: 7, promptId: 'prompt_nov_01', title: 'November Chat', updatedText: '1 month ago' },
+    ];
+
+    // All filter with Group Chains ON
+    const allRes = organizeHistoryRows({
+      rows,
+      lineage,
+      pins: [],
+      filter: 'all',
+      groupChains: true,
+      searchQuery: '',
+      chatStats,
+      now: NOW,
+    });
+
+    // Row 0 (grouped head) uses max lastActiveAt (16:20 -> 25m ago · 4:20 PM) and gets Today header
+    expect(allRes.viewModels[0].updatedDisplay?.primaryText).toBe('25m ago · 4:20 PM');
+    expect(allRes.viewModels[0].bucketHeader).toBe('Today');
+    expect(allRes.viewModels[0].isFirstVisibleBucket).toBe(true);
+    // Row 1 is folded/hidden so it never steals a bucket header
+    expect(allRes.viewModels[1].visible).toBe(false);
+    expect(allRes.viewModels[1].bucketHeader).toBeNull();
+    // Row 2 is first visible Yesterday row
+    expect(allRes.viewModels[2].bucketHeader).toBe('Yesterday');
+    expect(allRes.viewModels[2].isFirstVisibleBucket).toBe(false);
+    // Row 3 is second Yesterday row -> no duplicate header
+    expect(allRes.viewModels[3].bucketHeader).toBeNull();
+    // Subsequent buckets
+    expect(allRes.viewModels[4].bucketHeader).toBe('Earlier This Week');
+    expect(allRes.viewModels[5].bucketHeader).toBe('Last Week');
+    expect(allRes.viewModels[6].bucketHeader).toBe('2 weeks ago · ~Dec 12');
+    expect(allRes.viewModels[7].bucketHeader).toBe('November 2026');
+
+    // Tracked non-chain single row gets inline metadata; chain rows do not
+    expect(allRes.viewModels[3].singleChatMeta.map((m) => m.text)).toEqual([
+      '18 turns',
+      '64.0K size',
+      'helium',
+    ]);
+    expect(allRes.viewModels[0].singleChatMeta).toEqual([]);
+    expect(allRes.viewModels[4].singleChatMeta).toEqual([]);
+
+    // Active filter hides row 2 ([TRANSFERRED] Old Spec) -> row 3 now becomes the first visible Yesterday row!
+    const activeRes = organizeHistoryRows({
+      rows,
+      lineage,
+      pins: [],
+      filter: 'active',
+      groupChains: true,
+      searchQuery: '',
+      chatStats,
+      now: NOW,
+    });
+    expect(activeRes.viewModels[2].visible).toBe(false);
+    expect(activeRes.viewModels[2].bucketHeader).toBeNull();
+    expect(activeRes.viewModels[3].visible).toBe(true);
+    expect(activeRes.viewModels[3].bucketHeader).toBe('Yesterday');
+  });
+
+  it('builds single-chat inline metadata only for existing fields plus optional saved note', () => {
+    const items = buildSingleChatMetaItems(
+      makeStepStats('prompt_alpha_01', { turns: 1, peakContextTokens: 0, modelsUsed: [] }),
+      'Follow up on migration script'
+    );
+    expect(items).toEqual([
+      { kind: 'turns', text: '1 turn', tooltip: 'Tracked turns in this chat' },
+      { kind: 'note', text: '📝 Follow up on migration script', tooltip: 'Follow up on migration script' },
+    ]);
+    expect(buildSingleChatMetaItems(null, null)).toEqual([]);
   });
 });

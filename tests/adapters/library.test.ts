@@ -1,9 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   LIBRARY_BADGES_ATTR,
+  LIBRARY_BUCKET_HEADER_ATTR,
+  LIBRARY_COMPACT_ATTR,
   LIBRARY_ROW_HIDDEN_ATTR,
+  LIBRARY_ROW_META_ATTR,
   LIBRARY_STYLE_ATTR,
   LIBRARY_TOOLBAR_ATTR,
+  LIBRARY_UPDATED_DISPLAY_ATTR,
+  LIBRARY_UPDATED_ENHANCED_ATTR,
   aistudioAdapter,
   clearLibraryRowEnhancements,
   getLibraryElements,
@@ -12,8 +17,11 @@ import {
   isLibraryRoute,
   mountLibraryToolbar,
   openLibraryRow,
+  setLibraryCompactMode,
   setLibraryRowHidden,
   syncLibraryRowBadges,
+  syncLibraryRowBucket,
+  syncLibraryRowUpdatedCell,
 } from '../../src/adapters/aistudio';
 import { EventBus } from '../../src/core/event-bus';
 import { PluginManager } from '../../src/core/plugin-manager';
@@ -504,6 +512,126 @@ describe('AI Studio /library adapter', () => {
     expect(trs[0].querySelector('.aispp-lib-chain-btn')?.textContent).toBe('⛓ Latest · 3/3 ▾');
     expect(trs[1].querySelector('.aispp-lib-chain-btn')?.textContent).toBe('⛓ #2 · 2/3 ▾');
     expect(trs[2].querySelector('.aispp-lib-chain-btn')?.textContent).toBe('⛓ OG · 1/3 ▾');
+
+    await manager.disposeAll();
+    storage.dispose();
+  });
+
+  it('extracts DOM timestamp attributes, formats Updated cells, renders bucket dividers, persists Compact toggle, and shows single-chat metadata cleanly', async () => {
+    history.replaceState({}, '', '/library');
+    mountSampleLibraryDom([
+      { title: 'Project Alpha Solo', promptId: 'prompt_solo_01', updated: '2 hours ago' },
+      { title: 'Project Beta Attr', promptId: 'prompt_beta_01', updated: '2 weeks ago' },
+      { title: 'Project Gamma Fuzzy', promptId: 'prompt_gamma_01', updated: '2 weeks ago' },
+    ]);
+
+    // Add an exact DOM timestamp attribute on row 1's Updated cell
+    const trs = Array.from(document.querySelectorAll<HTMLElement>('tbody tr'));
+    const updatedCell1 = trs[1].querySelector<HTMLElement>('td.mat-column-updated');
+    updatedCell1?.setAttribute('title', '2026-12-12T15:45:00');
+
+    const parsedBefore = getLibraryRows(document);
+    expect(parsedBefore[1].updatedText).toBe('2 weeks ago');
+    expect(parsedBefore[1].updatedTimestampRaw).toBe('2026-12-12T15:45:00');
+
+    const now = Date.now();
+    const storage = new StorageManager(createMemoryBackend());
+    const chatStats: ChatStatsMap = {
+      prompt_solo_01: {
+        promptId: 'prompt_solo_01',
+        firstSeenAt: now - 3 * 3_600_000,
+        lastActiveAt: now - 30 * 60_000,
+        activeDurationMs: 25 * 60_000,
+        turns: 18,
+        peakContextTokens: 64_000,
+        totalTokens: 210_000,
+        totalInputTokens: 180_000,
+        totalOutputTokens: 20_000,
+        totalThinkingTokens: 10_000,
+        estimatedCostUsd: 0.42,
+        modelsUsed: ['gemini-4-helium'],
+        canceledTurns: 0,
+        safetyTurns: 0,
+      },
+    };
+    await storage.set(`aispp:data:handoff-workflow:${CHAT_STATS_DATA_KEY}`, chatStats);
+
+    const bus = new EventBus();
+    const ui = new ShadowHostManager(storage);
+    await ui.mount();
+
+    const manager = new PluginManager({
+      bus,
+      bridge: mockBridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+    });
+    manager.register(handoffPlugin);
+    await manager.boot();
+
+    // Verify zero <tr> reparenting
+    const tbody = document.querySelector('tbody');
+    expect(Array.from(tbody?.children ?? [])).toEqual(trs);
+
+    // Row 0: single-chat inline metadata chip line + Today bucket header
+    const metaEl = trs[0].querySelector<HTMLElement>(`[${LIBRARY_ROW_META_ATTR}="1"]`);
+    expect(metaEl?.textContent).toContain('18 turns');
+    expect(metaEl?.textContent).toContain('64.0K size');
+    expect(metaEl?.textContent).toContain('helium');
+    expect(trs[0].getAttribute(LIBRARY_BUCKET_HEADER_ATTR)).toBe('Today');
+    expect(trs[0].classList.contains('aispp-lib-bucket-start')).toBe(true);
+    expect(
+      trs[0].querySelector('td')?.getAttribute(LIBRARY_BUCKET_HEADER_ATTR)
+    ).toBe('Today');
+
+    // Row 1: exact date from DOM timestamp attribute, preserving original text in tooltip
+    const disp1 = trs[1].querySelector<HTMLElement>(`[${LIBRARY_UPDATED_DISPLAY_ATTR}="1"]`);
+    expect(disp1?.querySelector('.aispp-lib-updated-primary')?.textContent).toBe('Sat, Dec 12');
+    expect(disp1?.getAttribute('title')).toContain('AI Studio: 2 weeks ago');
+
+    // Row 2: estimated ~ date from fuzzy text
+    const disp2 = trs[2].querySelector<HTMLElement>(`[${LIBRARY_UPDATED_DISPLAY_ATTR}="1"]`);
+    expect(disp2?.querySelector('.aispp-lib-updated-primary')?.textContent).toMatch(/^~/);
+
+    // Re-reading rows still extracts clean original titles and original updatedText (no self-pollution!)
+    const parsedAfter = getLibraryRows(document);
+    expect(parsedAfter[0].title).toBe('Project Alpha Solo');
+    expect(parsedAfter[0].updatedText).toBe('2 hours ago');
+    expect(parsedAfter[1].updatedText).toBe('2 weeks ago');
+    expect(parsedAfter[1].updatedTimestampRaw).toBe('2026-12-12T15:45:00');
+
+    // Toggle persisted Compact button in toolbar
+    const toolbarHost = document.querySelector<HTMLElement>(`[${LIBRARY_TOOLBAR_ATTR}="1"]`);
+    const compactBtn = Array.from(
+      toolbarHost?.shadowRoot?.querySelectorAll<HTMLButtonElement>('button') ?? []
+    ).find((b) => b.textContent === 'Compact');
+    expect(compactBtn).toBeDefined();
+    expect(compactBtn?.getAttribute('aria-pressed')).toBe('false');
+
+    compactBtn?.click();
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(compactBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(document.querySelector('ms-library-table')?.getAttribute(LIBRARY_COMPACT_ATTR)).toBe(
+      'true'
+    );
+
+    // Direct helper tests + full cleanup on teardown
+    setLibraryCompactMode(document, false);
+    expect(document.querySelector('ms-library-table')?.hasAttribute(LIBRARY_COMPACT_ATTR)).toBe(
+      false
+    );
+    syncLibraryRowUpdatedCell(parsedAfter[0], null);
+    expect(trs[0].querySelector(`[${LIBRARY_UPDATED_ENHANCED_ATTR}="1"]`)).toBeNull();
+    syncLibraryRowBucket(parsedAfter[0], null);
+    expect(trs[0].hasAttribute(LIBRARY_BUCKET_HEADER_ATTR)).toBe(false);
+
+    clearLibraryRowEnhancements(document);
+    expect(document.querySelector(`[${LIBRARY_BUCKET_HEADER_ATTR}]`)).toBeNull();
+    expect(document.querySelector(`[${LIBRARY_UPDATED_DISPLAY_ATTR}]`)).toBeNull();
+    expect(document.querySelector(`[${LIBRARY_ROW_META_ATTR}]`)).toBeNull();
+    expect(document.querySelector(`[${LIBRARY_COMPACT_ATTR}]`)).toBeNull();
 
     await manager.disposeAll();
     storage.dispose();

@@ -10,12 +10,19 @@ import type {
 export const CORE_PRICING_MODELS: readonly string[] = [
   'gemini-4-neon',
   'gemini-4-hydrogen',
+  'gemini-helium',
   'gemini-4-carbon',
   'gemini-4-argon',
+  'gemini-3.8-flash',
+  'gemini-omni-1.2-flash',
   'gemini-2.5-pro',
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
 ];
+
+export const MODEL_PRICING_NOTES: Readonly<Record<string, string>> = {
+  'gemini-3.8-flash': 'Standard rate doubles to $1.50 / $7.50 on Jan 1, 2027',
+};
 
 export interface ResolvedModelPricing {
   inputPer1M: number;
@@ -23,6 +30,16 @@ export interface ResolvedModelPricing {
   outputPer1M: number;
   isCustom: boolean;
 }
+
+export type BulkPricingParseResult =
+  | {
+      ok: true;
+      effective: Record<string, ModelPricingRate>;
+      customPricing: Record<string, ModelPricingRate>;
+      totalModels: number;
+      customCount: number;
+    }
+  | { ok: false; error: string };
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -222,19 +239,170 @@ export function getDefaultModelPricing(modelId: string): {
   if (m.includes('neon')) {
     return { inputPer1M: 3.0, cachedInputPer1M: 0.15, outputPer1M: 15.0 };
   }
-  if (m.includes('hydrogen')) {
+  if (m.includes('hydrogen') || m.includes('helium')) {
     return { inputPer1M: 1.5, cachedInputPer1M: 0.075, outputPer1M: 7.5 };
   }
+  if (m.includes('omni') && m.includes('flash')) {
+    return { inputPer1M: 1.5, cachedInputPer1M: 0.15, outputPer1M: 9.0 };
+  }
   if (m.includes('flash-lite')) {
+    return { inputPer1M: 0.1, cachedInputPer1M: 0.01, outputPer1M: 0.4 };
+  }
+  if (m.includes('2.5-flash')) {
     return { inputPer1M: 0.3, cachedInputPer1M: 0.03, outputPer1M: 2.5 };
   }
   if (m.includes('flash')) {
     return { inputPer1M: 0.75, cachedInputPer1M: 0.075, outputPer1M: 3.75 };
   }
   if (m.includes('pro')) {
-    return { inputPer1M: 2.0, cachedInputPer1M: 0.2, outputPer1M: 12.0 };
+    return { inputPer1M: 1.25, cachedInputPer1M: 0.125, outputPer1M: 10.0 };
   }
   return { inputPer1M: 3.0, cachedInputPer1M: 0.15, outputPer1M: 15.0 };
+}
+
+const RATE_EPSILON = 1e-9;
+
+function ratesNearlyEqual(a: number, b: number): boolean {
+  return Math.abs(a - b) <= RATE_EPSILON;
+}
+
+export function isDefaultModelRate(modelId: string, rate: ModelPricingRate): boolean {
+  const def = getDefaultModelPricing(modelId);
+  if (!ratesNearlyEqual(rate.inputPer1M, def.inputPer1M)) return false;
+  if (!ratesNearlyEqual(rate.outputPer1M, def.outputPer1M)) return false;
+  if (
+    rate.cachedInputPer1M !== undefined &&
+    !ratesNearlyEqual(rate.cachedInputPer1M, def.cachedInputPer1M)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function serializePricingMapToJson(
+  modelIds: readonly string[],
+  customPricing?: Record<string, ModelPricingRate>
+): string {
+  const out: Record<string, { input: number; output: number; cachedInput?: number }> = {};
+  const seen = new Set<string>();
+
+  for (const rawId of modelIds) {
+    const canonical = normalizeModel(rawId);
+    if (!canonical || canonical === 'unknown' || FORBIDDEN_KEYS.has(canonical) || seen.has(canonical)) {
+      continue;
+    }
+    seen.add(canonical);
+    const resolved = getModelPricing(canonical, customPricing);
+    const customEntry = lookupCustomPricing(canonical, customPricing);
+    const entry: { input: number; output: number; cachedInput?: number } = {
+      input: Number(resolved.inputPer1M.toFixed(6)),
+      output: Number(resolved.outputPer1M.toFixed(6)),
+    };
+    if (customEntry && isValidRate(customEntry.cachedInputPer1M)) {
+      entry.cachedInput = Number(customEntry.cachedInputPer1M.toFixed(6));
+    }
+    out[canonical] = entry;
+  }
+
+  return JSON.stringify(out, null, 2);
+}
+
+export function parseAndValidatePricingJson(rawText: string): BulkPricingParseResult {
+  if (typeof rawText !== 'string' || !rawText.trim()) {
+    return { ok: false, error: 'Pricing JSON cannot be empty.' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err ?? 'Syntax error');
+    return { ok: false, error: `Invalid JSON: ${msg}` };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      error: 'Pricing JSON must be a plain object mapping model IDs to { "input", "output" } rates.',
+    };
+  }
+
+  const effective: Record<string, ModelPricingRate> = {};
+  const customPricing: Record<string, ModelPricingRate> = {};
+
+  for (const [rawKey, rawVal] of Object.entries(parsed as Record<string, unknown>)) {
+    const trimmedKey = rawKey.trim();
+    if (!trimmedKey) {
+      return { ok: false, error: 'Model ID keys cannot be empty.' };
+    }
+    if (FORBIDDEN_KEYS.has(trimmedKey)) {
+      return { ok: false, error: `Forbidden model ID key "${trimmedKey}".` };
+    }
+    const canonical = normalizeModel(trimmedKey);
+    if (!canonical || canonical === 'unknown' || FORBIDDEN_KEYS.has(canonical)) {
+      return { ok: false, error: `Invalid model ID "${rawKey}".` };
+    }
+    if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) {
+      return {
+        ok: false,
+        error: `Model "${canonical}" must map to an object with numeric "input" and "output" rates.`,
+      };
+    }
+
+    const rec = rawVal as Record<string, unknown>;
+    const rawIn = Object.prototype.hasOwnProperty.call(rec, 'input')
+      ? rec.input
+      : rec.inputPer1M;
+    const rawOut = Object.prototype.hasOwnProperty.call(rec, 'output')
+      ? rec.output
+      : rec.outputPer1M;
+    const hasCached =
+      Object.prototype.hasOwnProperty.call(rec, 'cachedInput') ||
+      Object.prototype.hasOwnProperty.call(rec, 'cachedInputPer1M');
+    const rawCached = Object.prototype.hasOwnProperty.call(rec, 'cachedInput')
+      ? rec.cachedInput
+      : rec.cachedInputPer1M;
+
+    if (!isValidRate(rawIn)) {
+      return {
+        ok: false,
+        error: `Model "${canonical}" has an invalid input rate (must be a finite non-negative number).`,
+      };
+    }
+    if (!isValidRate(rawOut)) {
+      return {
+        ok: false,
+        error: `Model "${canonical}" has an invalid output rate (must be a finite non-negative number).`,
+      };
+    }
+    if (hasCached && rawCached !== undefined && !isValidRate(rawCached)) {
+      return {
+        ok: false,
+        error: `Model "${canonical}" has an invalid cachedInput rate (must be a finite non-negative number).`,
+      };
+    }
+
+    const rate: ModelPricingRate = {
+      inputPer1M: rawIn,
+      outputPer1M: rawOut,
+      ...(hasCached && isValidRate(rawCached) ? { cachedInputPer1M: rawCached } : {}),
+    };
+
+    effective[canonical] = rate;
+    if (!isDefaultModelRate(canonical, rate)) {
+      customPricing[canonical] = rate;
+    } else {
+      delete customPricing[canonical];
+    }
+  }
+
+  return {
+    ok: true,
+    effective,
+    customPricing,
+    totalModels: Object.keys(effective).length,
+    customCount: Object.keys(customPricing).length,
+  };
 }
 
 function lookupCustomPricing(

@@ -17,6 +17,7 @@ export interface HandoffWorkflowSettings extends Record<string, unknown> {
   timeoutSeconds: number;
   organizeHistoryPage: boolean;
   historyGroupChains: boolean;
+  historyCompactView: boolean;
 }
 
 export const DEFAULT_HANDOFF_SETTINGS: HandoffWorkflowSettings = {
@@ -29,6 +30,7 @@ export const DEFAULT_HANDOFF_SETTINGS: HandoffWorkflowSettings = {
   timeoutSeconds: 180,
   organizeHistoryPage: true,
   historyGroupChains: true,
+  historyCompactView: false,
 };
 
 export function resolveEffectiveRenamePrefix(raw: unknown): {

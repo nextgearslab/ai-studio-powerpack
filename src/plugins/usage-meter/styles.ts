@@ -337,4 +337,53 @@ dialog.asum-modal-dialog[open] {
   display: inline-flex;
   justify-content: flex-end;
 }
+.asum-pricing-note {
+  font-size: 10.5px;
+  color: #fdd663;
+  opacity: 0.9;
+  line-height: 1.3;
+  flex-basis: 100%;
+}
+.asum-pricing-json-panel {
+  background: #17181c;
+  border: 1px solid #353842;
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.asum-pricing-json-textarea {
+  width: 100%;
+  min-height: 170px;
+  resize: vertical;
+  font-size: 11.5px;
+  line-height: 1.45;
+  box-sizing: border-box;
+}
+.asum-pricing-json-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.asum-pricing-json-error {
+  margin-top: 7px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: rgba(242, 139, 130, 0.14);
+  border: 1px solid rgba(242, 139, 130, 0.42);
+  color: #f28b82;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+.asum-pricing-json-status {
+  margin-top: 7px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: rgba(129, 201, 149, 0.14);
+  border: 1px solid rgba(129, 201, 149, 0.38);
+  color: #81c995;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
 `;

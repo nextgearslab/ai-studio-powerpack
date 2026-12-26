@@ -20,8 +20,12 @@ import {
   DEFAULT_PLAN_CAPS,
   getModelPricing,
   getModelRates,
+  isDefaultModelRate,
+  MODEL_PRICING_NOTES,
   normalizeModel,
   parseAndValidateMeterState,
+  parseAndValidatePricingJson,
+  serializePricingMapToJson,
 } from './pricing';
 import { fmtInt, fmtM, fmtUsd, getResetCountdown, weekdayLabelFromDayStr } from './timezone';
 import { statusColorsForPct, type DashboardTab } from './hud';
@@ -77,6 +81,10 @@ export class UsageMeterDashboard {
   private readonly cb: DashboardCallbacks;
   private dialogEl: HTMLDialogElement | null = null;
   private activeTab: DashboardTab = 'live';
+  private pricingJsonOpen = false;
+  private pricingJsonDraft: string | null = null;
+  private pricingJsonError: string | null = null;
+  private pricingJsonStatus: string | null = null;
 
   constructor(cb: DashboardCallbacks) {
     this.cb = cb;
@@ -130,6 +138,10 @@ export class UsageMeterDashboard {
   }
 
   close(): void {
+    this.pricingJsonOpen = false;
+    this.pricingJsonDraft = null;
+    this.pricingJsonError = null;
+    this.pricingJsonStatus = null;
     if (this.dialogEl?.open) {
       this.dialogEl.close();
     }
@@ -1732,28 +1744,53 @@ export class UsageMeterDashboard {
         'div',
         { className: 'asum-card-title' },
         h('span', {}, 'Model API Pricing ($ per 1M tokens)'),
-        customKeys.length > 0
-          ? h(
-              'button',
-              {
-                type: 'button',
-                className: 'asum-btn asum-btn-sm asum-btn-danger',
-                onClick: () => {
-                  void this.cb.mutateState(
-                    (st) => {
-                      st.settings.customPricing = {};
-                    },
-                    { immediateRender: true }
-                  );
-                  this.cb.toast('Reset all custom model pricing to defaults.', {
-                    level: 'info',
-                    durationMs: 3000,
-                  });
-                },
+        h(
+          'div',
+          { className: 'asum-flex', style: { gap: '6px' } },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: `asum-btn asum-btn-sm${this.pricingJsonOpen ? ' asum-btn-primary' : ''}`,
+              'aria-expanded': String(this.pricingJsonOpen),
+              onClick: () => {
+                this.pricingJsonOpen = !this.pricingJsonOpen;
+                this.pricingJsonError = null;
+                this.pricingJsonStatus = null;
+                this.pricingJsonDraft = this.pricingJsonOpen
+                  ? serializePricingMapToJson(unionModels, customPricing)
+                  : null;
+                this.render();
               },
-              'Reset All Pricing'
-            )
-          : null
+            },
+            'Edit JSON'
+          ),
+          customKeys.length > 0
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'asum-btn asum-btn-sm asum-btn-danger',
+                  onClick: () => {
+                    this.pricingJsonDraft = null;
+                    this.pricingJsonError = null;
+                    this.pricingJsonStatus = null;
+                    void this.cb.mutateState(
+                      (st) => {
+                        st.settings.customPricing = {};
+                      },
+                      { immediateRender: true }
+                    );
+                    this.cb.toast('Reset all custom model pricing to defaults.', {
+                      level: 'info',
+                      durationMs: 3000,
+                    });
+                  },
+                },
+                'Reset All Pricing'
+              )
+            : null
+        )
       ),
       h(
         'div',
@@ -1762,9 +1799,163 @@ export class UsageMeterDashboard {
       )
     );
 
+    if (this.pricingJsonOpen) {
+      const currentJson =
+        this.pricingJsonDraft ?? serializePricingMapToJson(unionModels, customPricing);
+
+      const errorEl = h(
+        'div',
+        {
+          className: 'asum-pricing-json-error',
+          role: 'alert',
+          hidden: !this.pricingJsonError,
+        },
+        this.pricingJsonError ?? ''
+      );
+
+      const statusEl = h(
+        'div',
+        {
+          className: 'asum-pricing-json-status',
+          role: 'status',
+          hidden: !this.pricingJsonStatus,
+        },
+        this.pricingJsonStatus ?? ''
+      );
+
+      const jsonTextarea = h('textarea', {
+        className: 'asum-input asum-mono asum-pricing-json-textarea',
+        spellcheck: false,
+        rows: 10,
+        'aria-label': 'Bulk model API pricing JSON',
+        value: currentJson,
+        onInput: (e: Event) => {
+          this.pricingJsonDraft = (e.target as HTMLTextAreaElement).value;
+          if (this.pricingJsonError) {
+            this.pricingJsonError = null;
+            errorEl.hidden = true;
+            errorEl.textContent = '';
+          }
+        },
+      });
+      jsonTextarea.value = currentJson;
+
+      const jsonPanel = h(
+        'div',
+        { className: 'asum-pricing-json-panel', 'data-section': 'model-pricing-json-editor' },
+        h(
+          'div',
+          { className: 'asum-muted', style: { marginBottom: '6px', lineHeight: '1.4' } },
+          'Format: { "model-id": { "input": 1.5, "output": 7.5 } } ($ per 1M tokens; inputPer1M / outputPer1M also accepted). Unchanged rates stay Default.'
+        ),
+        jsonTextarea,
+        errorEl,
+        statusEl,
+        h(
+          'div',
+          { className: 'asum-pricing-json-actions' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'asum-btn asum-btn-sm',
+              onClick: () => {
+                const textToCopy = jsonTextarea.value;
+                void navigator.clipboard?.writeText(textToCopy);
+                this.pricingJsonError = null;
+                this.pricingJsonStatus = 'Copied JSON to clipboard';
+                errorEl.hidden = true;
+                errorEl.textContent = '';
+                statusEl.hidden = false;
+                statusEl.textContent = this.pricingJsonStatus;
+                this.cb.toast('Copied model pricing JSON to clipboard.', {
+                  level: 'info',
+                  durationMs: 2500,
+                });
+              },
+            },
+            'Copy JSON'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'asum-btn asum-btn-primary asum-btn-sm',
+              onClick: () => {
+                const parsed = parseAndValidatePricingJson(jsonTextarea.value);
+                if (!parsed.ok) {
+                  this.pricingJsonError = parsed.error;
+                  this.pricingJsonStatus = null;
+                  errorEl.hidden = false;
+                  errorEl.textContent = parsed.error;
+                  statusEl.hidden = true;
+                  statusEl.textContent = '';
+                  return;
+                }
+                const nextCustom = parsed.customPricing;
+                const statusMsg = `Applied ${parsed.totalModels} ${parsed.totalModels === 1 ? 'model' : 'models'}${parsed.customCount > 0 ? ` (${parsed.customCount} custom)` : ' (all defaults)'}`;
+                this.pricingJsonError = null;
+                this.pricingJsonStatus = statusMsg;
+                this.pricingJsonDraft = null;
+                void this.cb.mutateState(
+                  (st) => {
+                    st.settings.customPricing = nextCustom;
+                  },
+                  { immediateRender: true }
+                );
+                this.cb.toast(statusMsg, { level: 'info', durationMs: 3000 });
+              },
+            },
+            'Apply JSON'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'asum-btn asum-btn-sm asum-btn-danger',
+              onClick: () => {
+                this.pricingJsonError = null;
+                this.pricingJsonDraft = null;
+                this.pricingJsonStatus = 'Reset all models to defaults';
+                void this.cb.mutateState(
+                  (st) => {
+                    st.settings.customPricing = {};
+                  },
+                  { immediateRender: true }
+                );
+                this.cb.toast('Reset all custom model pricing to defaults.', {
+                  level: 'info',
+                  durationMs: 3000,
+                });
+              },
+            },
+            'Reset All to Defaults'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'asum-btn asum-btn-sm',
+              onClick: () => {
+                this.pricingJsonOpen = false;
+                this.pricingJsonDraft = null;
+                this.pricingJsonError = null;
+                this.pricingJsonStatus = null;
+                this.render();
+              },
+            },
+            'Close'
+          )
+        )
+      );
+
+      card.appendChild(jsonPanel);
+    }
+
     const listEl = h('div', { className: 'asum-pricing-list' });
     for (const modelId of unionModels) {
       const pricing = getModelPricing(modelId, customPricing);
+      const pricingNote = MODEL_PRICING_NOTES[modelId];
 
       const saveRateChange = (field: 'inputPer1M' | 'outputPer1M', rawValue: string) => {
         const parsed = parseFloat(rawValue);
@@ -1772,14 +1963,20 @@ export class UsageMeterDashboard {
           this.render();
           return;
         }
+        this.pricingJsonDraft = null;
         void this.cb.mutateState(
           (st) => {
             if (!st.settings.customPricing) st.settings.customPricing = {};
             const current = getModelPricing(modelId, st.settings.customPricing);
-            st.settings.customPricing[modelId] = {
+            const nextRate = {
               inputPer1M: field === 'inputPer1M' ? parsed : current.inputPer1M,
               outputPer1M: field === 'outputPer1M' ? parsed : current.outputPer1M,
             };
+            if (isDefaultModelRate(modelId, nextRate)) {
+              delete st.settings.customPricing[modelId];
+            } else {
+              st.settings.customPricing[modelId] = nextRate;
+            }
           },
           { immediateRender: true }
         );
@@ -1820,6 +2017,7 @@ export class UsageMeterDashboard {
                 className: 'asum-btn asum-btn-sm',
                 title: `Revert ${modelId} to built-in default pricing`,
                 onClick: () => {
+                  this.pricingJsonDraft = null;
                   void this.cb.mutateState(
                     (st) => {
                       if (st.settings.customPricing) {
@@ -1855,7 +2053,17 @@ export class UsageMeterDashboard {
                   : 'asum-badge asum-badge-slate',
               },
               pricing.isCustom ? 'Custom' : 'Default'
-            )
+            ),
+            pricingNote
+              ? h(
+                  'span',
+                  {
+                    className: 'asum-pricing-note',
+                    title: pricingNote,
+                  },
+                  pricingNote
+                )
+              : null
           ),
           h(
             'div',
@@ -1921,13 +2129,19 @@ export class UsageMeterDashboard {
         });
         return;
       }
+      this.pricingJsonDraft = null;
       void this.cb.mutateState(
         (st) => {
           if (!st.settings.customPricing) st.settings.customPricing = {};
-          st.settings.customPricing[canonical] = {
+          const nextRate = {
             inputPer1M: inVal,
             outputPer1M: outVal,
           };
+          if (isDefaultModelRate(canonical, nextRate)) {
+            delete st.settings.customPricing[canonical];
+          } else {
+            st.settings.customPricing[canonical] = nextRate;
+          }
         },
         { immediateRender: true }
       );

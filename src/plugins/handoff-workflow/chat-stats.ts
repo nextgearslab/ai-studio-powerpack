@@ -187,15 +187,21 @@ function estimateDefaultTurnCostUsd(
   } else if (m.includes('hydrogen') || m.includes('helium')) {
     inputPer1M = 1.5;
     outputPer1M = 7.5;
+  } else if (m.includes('omni') && m.includes('flash')) {
+    inputPer1M = 1.5;
+    outputPer1M = 9.0;
   } else if (m.includes('flash-lite')) {
+    inputPer1M = 0.1;
+    outputPer1M = 0.4;
+  } else if (m.includes('2.5-flash')) {
     inputPer1M = 0.3;
     outputPer1M = 2.5;
   } else if (m.includes('flash')) {
     inputPer1M = 0.75;
     outputPer1M = 3.75;
   } else if (m.includes('pro')) {
-    inputPer1M = 2.0;
-    outputPer1M = 12.0;
+    inputPer1M = 1.25;
+    outputPer1M = 10.0;
   }
   const outTotal = Math.max(0, outTok) + Math.max(0, thinkTok);
   return roundUsd((Math.max(0, inTok) * inputPer1M + outTotal * outputPer1M) / 1_000_000);
