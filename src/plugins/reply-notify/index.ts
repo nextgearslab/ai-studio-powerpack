@@ -3,6 +3,8 @@ import { disposeAudioContext, playNotificationChime } from './audio';
 import {
   DEFAULT_REPLY_NOTIFY_SETTINGS,
   ReplyNotifyStateMachine,
+  formatTabTitle,
+  stripAlertPrefix,
   type ReplyAlertKind,
   type ReplyNotifySettings,
 } from './logic';
@@ -11,6 +13,8 @@ const QUICK_ACTION_TEST_ID = 'test-reply-chime';
 const FINISH_SETTLE_MS = 500;
 const POLL_INTERVAL_MS = 500;
 const MUTATION_THROTTLE_MS = 120;
+const POST_FINISH_TITLE_RECHECK_DELAYS_MS = [800, 2500] as const;
+const ROUTE_TITLE_SETTLE_DELAYS_MS = [400, 1500] as const;
 
 function isTabInBackground(): boolean {
   if (typeof document === 'undefined') return false;
@@ -32,19 +36,27 @@ class ReplyNotifyController {
   private userCanceledRun = false;
   private baselineLockoutCount = 0;
 
+  private lastRawTitle = '';
+  private lastAppliedTitle: string | null = null;
+  private titleObserver: MutationObserver | null = null;
+  private headTitleWaitObserver: MutationObserver | null = null;
+
   private settleTimerId = -1;
   private mutationCheckTimerId = -1;
+  private titleRecheckTimerIds: number[] = [];
   private stopWatcherDispose: (() => void) | null = null;
 
   async init(ctx: PluginContext<ReplyNotifySettings>): Promise<void> {
     this.ctx = ctx;
-    this.settings = await ctx.storage.getSettings();
+    this.settings = { ...DEFAULT_REPLY_NOTIFY_SETTINGS, ...(await ctx.storage.getSettings()) };
     this.machine.reset();
     this.wasGenerating = false;
     this.armedBySignal = false;
     this.sawErrorInRun = false;
     this.userCanceledRun = false;
     this.baselineLockoutCount = ctx.adapter.selectors.findLockoutAlertSignals().length;
+    this.lastRawTitle = typeof document !== 'undefined' ? stripAlertPrefix(document.title || '') : '';
+    this.lastAppliedTitle = null;
 
     ctx.ui.registerQuickAction({
       id: QUICK_ACTION_TEST_ID,
@@ -67,6 +79,12 @@ class ReplyNotifyController {
       },
     });
 
+    // Attach lightweight <title> observer (never observes document.body for title syncing)
+    this.attachTitleObserver();
+    if (document.readyState !== 'loading' || document.querySelector('title')) {
+      this.syncTabTitle();
+    }
+
     // Generation start signals (programmatic submit, rerun, or user Run click)
     ctx.bus.on('aistudio:generation-attempt', () => {
       this.beginRun();
@@ -85,13 +103,11 @@ class ReplyNotifyController {
 
     // User cancellation signals (Stop button or network AbortError)
     this.stopWatcherDispose = ctx.adapter.selectors.watchStopGeneration(() => {
-      this.userCanceledRun = true;
-      this.clearSettleTimer();
+      this.handleUserCancel();
     });
 
     ctx.bus.on('net:aborted', () => {
-      this.userCanceledRun = true;
-      this.clearSettleTimer();
+      this.handleUserCancel();
     });
 
     // Quota / rate-limit error signal
@@ -118,9 +134,17 @@ class ReplyNotifyController {
       }
     });
 
-    // Reset transient run tracking on route changes
+    // Refresh title immediately when active model changes in 'title-model' mode
+    ctx.bus.on('config:model-changed', () => {
+      if (this.settings.cleanTabTitles && this.settings.tabTitleFormat === 'title-model') {
+        this.syncTabTitle();
+      }
+    });
+
+    // Reset transient run tracking and re-sync tab title on route changes
     ctx.bus.on('route:change', () => {
       this.clearSettleTimer();
+      this.clearTitleRecheckTimers();
       this.wasGenerating = false;
       this.armedBySignal = false;
       this.sawErrorInRun = false;
@@ -128,25 +152,29 @@ class ReplyNotifyController {
       this.machine.clearRun();
       this.baselineLockoutCount = ctx.adapter.selectors.findLockoutAlertSignals().length;
       if (!isTabInBackground()) {
-        this.restoreTabTitleIfNeeded();
+        this.machine.clearTitleAlert();
       }
+      this.syncTabTitle();
+      this.scheduleTitleRechecks(ROUTE_TITLE_SETTLE_DELAYS_MS);
     });
 
-    // Restore tab title the instant the user returns to the tab
+    // Clear ready alert and restore clean title the instant the user returns to the tab
     ctx.timers.addEventListener(document, 'visibilitychange', () => {
       if (!document.hidden) {
-        this.restoreTabTitleIfNeeded();
+        this.clearReadyAlertAndSync();
       }
     });
 
     ctx.timers.addEventListener(window, 'focus', () => {
-      this.restoreTabTitleIfNeeded();
+      this.clearReadyAlertAndSync();
     });
 
     const startWatching = () => {
       if (!this.ctx) return;
+      this.attachTitleObserver();
       this.baselineLockoutCount = this.ctx.adapter.selectors.findLockoutAlertSignals().length;
       this.checkGeneratingState();
+      this.syncTabTitle();
 
       if (document.body) {
         this.ctx.timers.observeMutations(
@@ -178,41 +206,203 @@ class ReplyNotifyController {
   }
 
   onSettingsChange(next: ReplyNotifySettings): void {
-    this.settings = { ...next };
-    if (!next.flashTabTitle) {
-      this.restoreTabTitleIfNeeded();
+    this.settings = { ...DEFAULT_REPLY_NOTIFY_SETTINGS, ...next };
+    if (!this.settings.flashTabTitle) {
+      this.machine.clearTitleAlert();
     }
+    this.syncTabTitle();
   }
 
   dispose(): void {
     this.clearSettleTimer();
+    this.clearTitleRecheckTimers();
     if (this.ctx && this.mutationCheckTimerId !== -1) {
       this.ctx.timers.clearTimeout(this.mutationCheckTimerId);
       this.mutationCheckTimerId = -1;
     }
+    this.disconnectTitleObservers();
     this.stopWatcherDispose?.();
     this.stopWatcherDispose = null;
-    this.restoreTabTitleIfNeeded();
+    this.restoreRawTitleOnDispose();
     this.ctx?.ui.unregisterQuickAction(QUICK_ACTION_TEST_ID);
     this.machine.reset();
     this.wasGenerating = false;
     this.armedBySignal = false;
     this.sawErrorInRun = false;
     this.userCanceledRun = false;
+    this.lastRawTitle = '';
+    this.lastAppliedTitle = null;
     disposeAudioContext();
     this.ctx = null;
+  }
+
+  private attachTitleObserver(): void {
+    if (!this.ctx || typeof document === 'undefined' || this.titleObserver) return;
+
+    const titleEl = document.querySelector('title');
+    if (titleEl) {
+      this.headTitleWaitObserver?.disconnect();
+      this.headTitleWaitObserver = null;
+
+      this.titleObserver = this.ctx.timers.observeMutations(
+        titleEl,
+        { childList: true, characterData: true, subtree: true },
+        () => {
+          this.handleTitleMutation();
+        }
+      );
+      return;
+    }
+
+    // <title> has not mounted yet (early document_start): watch <head> shallowly until it appears
+    if (!this.headTitleWaitObserver) {
+      const waitTarget = document.head ?? document.documentElement;
+      if (!waitTarget) return;
+      this.headTitleWaitObserver = this.ctx.timers.observeMutations(
+        waitTarget,
+        { childList: true },
+        () => {
+          const found = document.querySelector('title');
+          if (!found) return;
+          this.headTitleWaitObserver?.disconnect();
+          this.headTitleWaitObserver = null;
+          this.attachTitleObserver();
+          this.handleTitleMutation();
+        }
+      );
+    }
+  }
+
+  private disconnectTitleObservers(): void {
+    this.titleObserver?.disconnect();
+    this.titleObserver = null;
+    this.headTitleWaitObserver?.disconnect();
+    this.headTitleWaitObserver = null;
+  }
+
+  private handleTitleMutation(): void {
+    if (!this.ctx || typeof document === 'undefined') return;
+    const current = document.title;
+    // Re-entrancy guard: ignore mutations triggered by our own document.title writes
+    if (this.lastAppliedTitle !== null && current === this.lastAppliedTitle) {
+      return;
+    }
+    this.lastRawTitle = stripAlertPrefix(current);
+    this.syncTabTitle();
+  }
+
+  private readActiveModelId(): string | null {
+    const ctx = this.ctx;
+    if (!ctx) return null;
+    const domModel = ctx.adapter.selectors.readModelForMeter('unknown');
+    if (domModel && domModel !== 'unknown') {
+      return domModel;
+    }
+    return ctx.adapter.selectors.getUrlModel();
+  }
+
+  private isGeneratingForTitle(): boolean {
+    return this.wasGenerating || this.armedBySignal;
+  }
+
+  private syncTabTitle(): void {
+    const ctx = this.ctx;
+    if (!ctx || typeof document === 'undefined') return;
+
+    const domChatTitle = this.settings.cleanTabTitles
+      ? ctx.adapter.selectors.readChatTitleFromDom()
+      : null;
+    const modelId =
+      this.settings.cleanTabTitles && this.settings.tabTitleFormat === 'title-model'
+        ? this.readActiveModelId()
+        : null;
+
+    const nextTitle = formatTabTitle({
+      cleanTabTitles: this.settings.cleanTabTitles,
+      format: this.settings.tabTitleFormat,
+      rawTitle: this.lastRawTitle,
+      domChatTitle,
+      pathname: typeof location !== 'undefined' ? location.pathname : '/',
+      modelId,
+      isGenerating: this.isGeneratingForTitle(),
+      showGeneratingIcon: this.settings.showGeneratingTitleIcon,
+      hasReadyAlert: this.machine.hasActiveTitleAlert(),
+      alertKind: this.machine.getActiveAlertKind() ?? 'done',
+    });
+
+    this.applyDocumentTitle(nextTitle);
+  }
+
+  private applyDocumentTitle(nextTitle: string): void {
+    if (typeof document === 'undefined') return;
+    if (document.title === nextTitle) {
+      this.lastAppliedTitle = nextTitle;
+      return;
+    }
+    this.lastAppliedTitle = nextTitle;
+    document.title = nextTitle;
+  }
+
+  private restoreRawTitleOnDispose(): void {
+    if (typeof document === 'undefined') return;
+    if (
+      this.lastAppliedTitle !== null &&
+      document.title === this.lastAppliedTitle &&
+      this.lastRawTitle
+    ) {
+      document.title = this.lastRawTitle;
+      return;
+    }
+    const stripped = stripAlertPrefix(document.title);
+    if (stripped !== document.title) {
+      document.title = stripped || this.lastRawTitle;
+    }
+  }
+
+  private scheduleTitleRechecks(delaysMs: readonly number[]): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    this.clearTitleRecheckTimers();
+    for (const delay of delaysMs) {
+      const id = ctx.timers.setTimeout(() => {
+        this.titleRecheckTimerIds = this.titleRecheckTimerIds.filter((t) => t !== id);
+        this.syncTabTitle();
+      }, delay);
+      this.titleRecheckTimerIds.push(id);
+    }
+  }
+
+  private clearTitleRecheckTimers(): void {
+    if (this.ctx) {
+      for (const id of this.titleRecheckTimerIds) {
+        this.ctx.timers.clearTimeout(id);
+      }
+    }
+    this.titleRecheckTimerIds = [];
+  }
+
+  private handleUserCancel(): void {
+    this.userCanceledRun = true;
+    this.wasGenerating = false;
+    this.armedBySignal = false;
+    this.clearSettleTimer();
+    this.machine.clearRun();
+    this.syncTabTitle();
   }
 
   private beginRun(): void {
     if (!this.ctx) return;
     this.clearSettleTimer();
+    this.clearTitleRecheckTimers();
     if (!this.wasGenerating && !this.armedBySignal) {
       this.sawErrorInRun = false;
       this.userCanceledRun = false;
       this.baselineLockoutCount = this.ctx.adapter.selectors.findLockoutAlertSignals().length;
     }
     this.armedBySignal = true;
+    this.machine.clearTitleAlert();
     this.machine.onGenerationStart(Date.now());
+    this.syncTabTitle();
   }
 
   private scheduleMutationCheck(): void {
@@ -238,7 +428,9 @@ class ReplyNotifyController {
           this.userCanceledRun = false;
           this.baselineLockoutCount = ctx.adapter.selectors.findLockoutAlertSignals().length;
         }
+        this.machine.clearTitleAlert();
         this.machine.onGenerationStart(Date.now());
+        this.syncTabTitle();
       }
       return;
     }
@@ -258,6 +450,7 @@ class ReplyNotifyController {
       if (!this.ctx) return;
       if (this.ctx.adapter.selectors.isGenerating()) {
         this.wasGenerating = true;
+        this.syncTabTitle();
         return;
       }
       this.finalizeRun(this.detectCompletionKind());
@@ -300,6 +493,7 @@ class ReplyNotifyController {
       this.userCanceledRun = false;
       this.sawErrorInRun = false;
       this.machine.clearRun();
+      this.syncTabTitle();
       return;
     }
 
@@ -313,23 +507,20 @@ class ReplyNotifyController {
 
     this.sawErrorInRun = false;
 
-    if (!outcome.shouldAlert) return;
-
-    if (outcome.playSound) {
+    if (outcome.shouldAlert && outcome.playSound) {
       playNotificationChime(outcome.kind, this.settings.volume);
     }
 
-    if (outcome.nextTitle !== null) {
-      document.title = outcome.nextTitle;
-    }
+    // Always re-sync title so ⏳ clears immediately and ✅ / ⚠️ applies if alerted
+    this.syncTabTitle();
+    // Re-check shortly after finish in case AI Studio auto-titles a new chat right after reply 1
+    this.scheduleTitleRechecks(POST_FINISH_TITLE_RECHECK_DELAYS_MS);
   }
 
-  private restoreTabTitleIfNeeded(): void {
+  private clearReadyAlertAndSync(): void {
     if (!this.machine.hasActiveTitleAlert()) return;
-    const restored = this.machine.restoreTitle(document.title);
-    if (restored !== null) {
-      document.title = restored;
-    }
+    this.machine.clearTitleAlert();
+    this.syncTabTitle();
   }
 }
 
@@ -339,13 +530,35 @@ export const plugin: PowerpackPlugin<ReplyNotifySettings> = {
   id: 'reply-notify',
   name: 'Reply Notify',
   description:
-    'Plays a subtle chime and updates the tab title when Gemini finishes a reply while this tab is in the background.',
+    'Smart clean tab titles (chat name first with live ⏳/✅ status) and a subtle chime when Gemini finishes a reply.',
   icon: '🔔',
   order: 65,
   dataPortability: 'portable',
   defaultEnabled: true,
   defaultSettings: { ...DEFAULT_REPLY_NOTIFY_SETTINGS },
   settingsSchema: [
+    {
+      type: 'boolean',
+      key: 'cleanTabTitles',
+      label: 'Smart tab titles (hide "Google AI Studio")',
+      description:
+        'Show the actual chat or page title first so browser tabs and taskbar previews stay readable.',
+    },
+    {
+      type: 'select',
+      key: 'tabTitleFormat',
+      label: 'Tab title format',
+      options: [
+        { value: 'title-only', label: 'Title only (Project Alpha)' },
+        { value: 'title-suffix', label: 'Title + suffix (Project Alpha · AI Studio)' },
+        { value: 'title-model', label: 'Title + model (Project Alpha (helium))' },
+      ],
+    },
+    {
+      type: 'boolean',
+      key: 'showGeneratingTitleIcon',
+      label: 'Show ⏳ icon while generating',
+    },
     {
       type: 'boolean',
       key: 'onlyWhenBackground',

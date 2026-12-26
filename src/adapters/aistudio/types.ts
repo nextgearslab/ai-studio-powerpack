@@ -187,6 +187,7 @@ export interface AiStudioSelectors {
   getPromptIdFromLocation(url?: string): string | null;
   getCurrentChatId(urlStr?: string): string;
   getCurrentChatTitle(): string;
+  readChatTitleFromDom(): string | null;
   getChatTurnCount(root?: Document): number;
   getHeaderTokenCount(root?: Document): number | null;
   getUnsentPromptText(root?: Document): string;

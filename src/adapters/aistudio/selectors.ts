@@ -125,6 +125,35 @@ export function getCurrentChatId(urlStr?: string): string {
   return `session:${pathname || 'new'}`;
 }
 
+export function readChatTitleFromDom(): string | null {
+  const directCandidates = [
+    document.querySelector<HTMLInputElement>('ms-prompt-header input'),
+    document.querySelector<HTMLElement>('[data-test-id="prompt-title"]'),
+    document.querySelector<HTMLElement>('ms-prompt-header h1, ms-toolbar h1, header h1'),
+  ];
+  for (const el of directCandidates) {
+    if (!el || isOwnUiNode(el)) continue;
+    const raw = ('value' in el ? (el as HTMLInputElement).value : el.textContent) || '';
+    const txt = raw.replace(/\s+/g, ' ').trim();
+    if (txt) return txt;
+  }
+
+  const headings = document.querySelectorAll<HTMLElement>('h1');
+  for (const h1 of headings) {
+    if (
+      isOwnUiNode(h1) ||
+      h1.closest(
+        'ms-chat-turn, ms-autoscroll-container, [role="dialog"], mat-dialog-container, .cdk-overlay-container, nav, aside, ms-navbar'
+      )
+    ) {
+      continue;
+    }
+    const txt = (h1.textContent || '').replace(/\s+/g, ' ').trim();
+    if (txt) return txt;
+  }
+  return null;
+}
+
 export function getCurrentChatTitle(): string {
   const elTitle =
     document.querySelector<HTMLInputElement>('ms-prompt-header input') ||
@@ -2570,6 +2599,7 @@ export const aistudioSelectors: AiStudioSelectors = {
   getPromptIdFromLocation,
   getCurrentChatId,
   getCurrentChatTitle,
+  readChatTitleFromDom,
   getChatTurnCount,
   getHeaderTokenCount,
   getUnsentPromptText,

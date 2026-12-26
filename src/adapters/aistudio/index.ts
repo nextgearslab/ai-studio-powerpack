@@ -32,6 +32,7 @@ export {
   isPromptBoxRelatedMutation,
   isSidebarRelatedMutation,
   isStreamingContentMutation,
+  readChatTitleFromDom,
 } from './selectors';
 export {
   extractMarkdownFromRpcPayload,
