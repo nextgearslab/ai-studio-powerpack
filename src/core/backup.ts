@@ -82,6 +82,7 @@ const DATA_PREFIX = 'aispp:data:';
 const SETTINGS_PREFIX = 'aispp:settings:';
 const SAFETY_BACKUP_RE = /_backup_\d+$/;
 const TRANSIENT_SUFFIXES = [':pendingHandoff', ':pendingLink'] as const;
+const TRANSIENT_EXACT_KEYS = new Set<string>([STORAGE_KEYS.HEALTH_HISTORY]);
 const ACCOUNT_SCOPED_DATA_SUBKEYS = new Set(['pins']);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -100,6 +101,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 export function isExcludedBackupKey(key: string): boolean {
   if (typeof key !== 'string' || !key.startsWith(AISPP_PREFIX)) return true;
   if (FORBIDDEN_KEYS.has(key)) return true;
+  if (TRANSIENT_EXACT_KEYS.has(key)) return true;
   if (SAFETY_BACKUP_RE.test(key)) return true;
   for (const suffix of TRANSIENT_SUFFIXES) {
     if (key.endsWith(suffix)) return true;

@@ -145,9 +145,10 @@ class WideChatController {
 
     ctx.ui.registerQuickAction({
       id: ZEN_QUICK_ACTION_ID,
-      label: 'Toggle Zen Mode (Alt+Z)',
+      label: 'Toggle Zen Mode',
       icon: '🧘',
       shortcut: 'Alt+Z',
+      group: 'view',
       onClick: () => {
         this.toggleZenMode();
       },

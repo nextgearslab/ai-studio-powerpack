@@ -133,6 +133,7 @@ class ConfigSaveController {
       id: QA_PRESETS_ID,
       label: 'System Instruction Presets',
       icon: '📝',
+      group: 'writing',
       onClick: () => this.openPresetsModal(),
     });
 
@@ -444,6 +445,7 @@ class ConfigSaveController {
         id: actionId,
         label: `System Prompt: ${preset.name}`,
         icon: '📝',
+        group: 'writing',
         paletteOnly: true,
         onClick: async () => {
           await this.applyPreset(preset);

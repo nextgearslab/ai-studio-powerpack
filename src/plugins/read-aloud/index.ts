@@ -214,6 +214,7 @@ class ReadAloudController {
       label: 'Read Latest Reply',
       icon: '🔊',
       shortcut: 'Alt+R',
+      group: 'view',
       onClick: () => this.readLatestReply(),
     });
 
@@ -221,6 +222,7 @@ class ReadAloudController {
       id: QUICK_VOICE_SETTINGS_ID,
       label: 'Read Aloud Voice & Audio…',
       icon: '🎚️',
+      group: 'view',
       onClick: () => this.openVoicePopover(),
     });
 

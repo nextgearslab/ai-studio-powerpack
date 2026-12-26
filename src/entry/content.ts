@@ -74,11 +74,25 @@ async function bootstrap(): Promise<void> {
   if (win.__aisppIsoBooted) return;
   win.__aisppIsoBooted = true;
 
+  const getExtensionVersion = (): string => {
+    try {
+      return chrome.runtime?.getManifest?.().version || 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  };
+
   const bus = new EventBus();
   const storage = new StorageManager();
   const bridge = new IsolatedBridgeClient(bus);
   const ui = new ShadowHostManager(storage);
-  const health = new HealthMonitor();
+  const health = new HealthMonitor({
+    storage,
+    getVersion: getExtensionVersion,
+    getRoute: () => getSanitizedRoutePattern(location.pathname),
+    collectDomSnapshot: () => collectSanitizedDomHints(document),
+  });
+  await health.loadHistory();
 
   // One-time non-destructive migration of legacy Tampermonkey localStorage data
   await runMigrationIfNeeded(storage);
@@ -162,14 +176,6 @@ async function bootstrap(): Promise<void> {
   bridge.connect(initialMainFlags);
 
   // Mount Shadow DOM UI host, Diagnostics modal, & auto-generated Settings Drawer
-  const getExtensionVersion = (): string => {
-    try {
-      return chrome.runtime?.getManifest?.().version || 'unknown';
-    } catch {
-      return 'unknown';
-    }
-  };
-
   const healthModal = new HealthDiagnosticsModal({
     health,
     ui,

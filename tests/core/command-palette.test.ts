@@ -182,11 +182,14 @@ describe('CommandPalette UI & keyboard behavior', () => {
     const shadow = host?.shadowRoot;
     expect(shadow).toBeTruthy();
 
-    // Top item in quick-actions menu is Command Palette (Alt+K)
+    // Top item in quick-actions menu is Command Palette with right-aligned Alt+K kbd badge
     const quickMenuItems = Array.from(
       shadow?.querySelectorAll<HTMLButtonElement>('.aispp-quick-menu [role="menuitem"]') ?? []
     );
-    expect(quickMenuItems[0]?.textContent).toContain('Command Palette (Alt+K)');
+    expect(quickMenuItems[0]?.querySelector('.aispp-quick-item-label')?.textContent).toBe(
+      'Command Palette'
+    );
+    expect(quickMenuItems[0]?.querySelector('kbd.aispp-quick-item-kbd')?.textContent).toBe('Alt+K');
 
     // Focus an external page button to verify focus restoration on Escape
     const outsideBtn = document.createElement('button');

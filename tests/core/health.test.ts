@@ -521,6 +521,100 @@ describe('AI Studio sanitized DOM hints & route-aware probes', () => {
 
     dispose();
   });
+
+  it('dom:chat-title-and-tokens passes for ms-token-status and collapsed Run Settings panel, and warns when panel is open without token counter', async () => {
+    const makeBaseChatDom = () => {
+      document.body.innerHTML = '';
+      const header = document.createElement('ms-prompt-header');
+      const titleInput = document.createElement('input');
+      titleInput.value = 'Sample Chat Title';
+      header.appendChild(titleInput);
+
+      const turn = document.createElement('ms-chat-turn');
+      const model = document.createElement('div');
+      model.setAttribute('data-turn-role', 'Model');
+      model.textContent = 'Model output';
+      turn.appendChild(model);
+
+      document.body.append(header, turn);
+    };
+
+    const opts = {
+      doc: document,
+      getPathname: () => '/prompts/1AbCdEfGhIjKlMnOpQr',
+      getHref: () => 'https://aistudio.google.com/prompts/1AbCdEfGhIjKlMnOpQr',
+    };
+
+    const health = new HealthMonitor({ retryDelayMs: 0 });
+    const dispose = registerAiStudioHealthProbes(health, opts);
+
+    // Case 1: ms-token-status renders visible token text -> ok
+    makeBaseChatDom();
+    const tokenStatus = document.createElement('ms-token-status');
+    tokenStatus.textContent = '12,345 / 1,048,576';
+    document.body.appendChild(tokenStatus);
+
+    const statusOk = (await health.runAllChecks()).checks.find(
+      (c) => c.id === 'dom:chat-title-and-tokens'
+    );
+    expect(statusOk?.status).toBe('ok');
+    expect(statusOk?.details).toContain('token counter');
+
+    // Case 2: Run Settings panel is collapsed (ms-sliding-right-panel mounted but closed/collapsed, ms-token-status hidden/empty) -> ok (no false positive!)
+    makeBaseChatDom();
+    const collapsedPanel = document.createElement('ms-sliding-right-panel');
+    collapsedPanel.className = 'sliding-panel-closed';
+    const hiddenToken = document.createElement('ms-token-status');
+    hiddenToken.setAttribute('hidden', '');
+    hiddenToken.textContent = '12,345 / 1,048,576';
+    collapsedPanel.appendChild(hiddenToken);
+    document.body.appendChild(collapsedPanel);
+
+    const collapsedOk = (await health.runAllChecks()).checks.find(
+      (c) => c.id === 'dom:chat-title-and-tokens'
+    );
+    expect(collapsedOk?.status).toBe('ok');
+    expect(collapsedOk?.details).toContain('panel collapsed');
+
+    // Case 3: Zen Mode hides panels (data-aispp-zen-hide="true") -> ok
+    makeBaseChatDom();
+    const zenPanel = document.createElement('ms-run-settings');
+    zenPanel.setAttribute('data-aispp-zen-hide', 'true');
+    document.body.appendChild(zenPanel);
+
+    const zenOk = (await health.runAllChecks()).checks.find(
+      (c) => c.id === 'dom:chat-title-and-tokens'
+    );
+    expect(zenOk?.status).toBe('ok');
+    expect(zenOk?.details).toContain('panel collapsed');
+
+    // Case 4: Run Settings panel IS open/visible and NO token counter matches -> warn!
+    makeBaseChatDom();
+    const openPanel = document.createElement('ms-run-settings');
+    openPanel.textContent = 'Run settings Thinking level';
+    document.body.appendChild(openPanel);
+
+    const openWarn = (await health.runAllChecks()).checks.find(
+      (c) => c.id === 'dom:chat-title-and-tokens'
+    );
+    expect(openWarn?.status).toBe('warn');
+    expect(openWarn?.details).toContain('token counter was not found');
+
+    // Case 5: Chat title missing even when panel is collapsed -> warn!
+    document.body.innerHTML = '';
+    const turnOnly = document.createElement('ms-chat-turn');
+    turnOnly.textContent = 'Turn';
+    const collapsedOnly = document.createElement('ms-sliding-right-panel');
+    collapsedOnly.className = 'collapsed';
+    document.body.append(turnOnly, collapsedOnly);
+
+    const missingTitleWarn = (await health.runAllChecks()).checks.find(
+      (c) => c.id === 'dom:chat-title-and-tokens'
+    );
+    expect(missingTitleWarn?.status).toBe('warn');
+
+    dispose();
+  });
 });
 
 describe('Bridge ping/pong heartbeat & PluginManager/Modal integration', () => {

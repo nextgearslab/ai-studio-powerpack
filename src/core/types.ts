@@ -156,9 +156,34 @@ export interface DiagnosticReportMeta {
   now?: Date;
 }
 
+export type PersistedHealthEventKind = 'check-warn' | 'check-fail' | 'anomaly' | 'error';
+
+export interface PersistedHealthEvent {
+  id: string;
+  fingerprint: string;
+  kind: PersistedHealthEventKind;
+  sourceId: string;
+  label: string;
+  category?: string;
+  severity: 'warn' | 'fail';
+  message: string;
+  details?: string;
+  route: string;
+  version: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  count: number;
+  domSnapshot?: string;
+}
+
 export interface HealthMonitorApi {
   registerCheck(def: HealthCheckDefinition): () => void;
   reportAnomaly(input: HealthAnomalyInput): HealthAnomaly;
+  reportError(
+    sourceId: string,
+    err: unknown,
+    opts?: { label?: string; category?: HealthCategory }
+  ): HealthAnomaly;
   clearAnomaly(id: string): void;
   clearAllAnomalies(): void;
   dismissIssue(id: string): void;
@@ -167,6 +192,10 @@ export interface HealthMonitorApi {
   getSummary(): HealthSummary;
   subscribe(listener: (summary: HealthSummary) => void): () => void;
   buildDiagnosticReport(meta: DiagnosticReportMeta): string;
+  getHistory(): PersistedHealthEvent[];
+  clearHistory(): Promise<void>;
+  buildIncidentReport(eventId: string): string;
+  buildHistoryReport(): string;
 }
 
 export interface PowerpackEvents {
@@ -214,16 +243,25 @@ export interface ToolbarButtonDef {
   onClick: () => void | Promise<void>;
 }
 
+export type QuickActionGroup = 'navigation' | 'workflow' | 'writing' | 'view' | 'other';
+
 export interface QuickActionDef {
   id: string;
   label: string;
   icon?: string;
   shortcut?: string;
+  group?: QuickActionGroup;
   /** When true, surfaces in the Alt+K Command Palette without cluttering the compact ⋮ quick menu. */
   paletteOnly?: boolean;
   pluginId?: string;
   pluginName?: string;
   onClick: () => void | Promise<void>;
+}
+
+export interface QuickMenuPrefs {
+  pinnedIds: string[];
+  hiddenIds: string[];
+  customOrder: string[];
 }
 
 export interface PillBadgeOptions {
@@ -449,6 +487,8 @@ export const STORAGE_KEYS = {
   REGISTRY: 'aispp:registry',
   MIGRATED_V1: 'aispp:migrated_v1',
   LAUNCHER_POS: 'aispp:ui:launcher_pos',
+  QUICK_MENU_PREFS: 'aispp:ui:quickMenuPrefs',
+  HEALTH_HISTORY: 'aispp:data:core:healthHistory',
   settingsKey: (pluginId: string) => `aispp:settings:${pluginId}`,
   dataKey: (pluginId: string, key: string) => `aispp:data:${pluginId}:${key}`,
 } as const;

@@ -50,6 +50,7 @@ class ReplyNotifyController {
       id: QUICK_ACTION_TEST_ID,
       label: 'Test Reply Chime',
       icon: '🔔',
+      group: 'view',
       onClick: () => {
         const played = playNotificationChime('done', this.settings.volume);
         if (played) {

@@ -1563,9 +1563,9 @@ export function readModelForMeter(fallback = 'unknown'): string {
   return fallback || 'unknown';
 }
 
-function parseTokenCountText(txt: string): number | null {
+function parseTokenCountText(txt: string, allowBareDigits = false): number | null {
   if (!txt) return null;
-  const slashMatch = txt.match(/([\d,]+)\s*\/\s*[\d,]+/);
+  const slashMatch = txt.match(/([\d,]+)\s*\/\s*[\d,.]+\s*[kmb]?/i);
   if (slashMatch) {
     const val = parseInt(slashMatch[1].replace(/,/g, ''), 10);
     if (Number.isFinite(val) && val >= 0) return val;
@@ -1575,17 +1575,161 @@ function parseTokenCountText(txt: string): number | null {
     const val = parseInt(tokMatch[1].replace(/,/g, ''), 10);
     if (Number.isFinite(val) && val >= 0) return val;
   }
+  if (allowBareDigits) {
+    const bareMatch = txt.match(/^\s*([\d,]+)\s*$/);
+    if (bareMatch) {
+      const val = parseInt(bareMatch[1].replace(/,/g, ''), 10);
+      if (Number.isFinite(val) && val >= 0) return val;
+    }
+  }
   return null;
+}
+
+function isElementVisiblyHidden(el: Element, root: Document): boolean {
+  let cur: Element | null = el;
+  while (cur && cur !== root.body && cur !== root.documentElement) {
+    if (
+      cur.hasAttribute('hidden') ||
+      cur.getAttribute('aria-hidden') === 'true' ||
+      cur.getAttribute('data-aispp-zen-hide') === 'true'
+    ) {
+      return true;
+    }
+    if (cur instanceof HTMLElement) {
+      if (cur.style.display === 'none' || cur.style.visibility === 'hidden') {
+        return true;
+      }
+      const computed = root.defaultView?.getComputedStyle?.(cur);
+      if (computed && (computed.display === 'none' || computed.visibility === 'hidden')) {
+        return true;
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function isRightPanelNodeCollapsed(el: Element, doc: Document): boolean {
+  if (isElementVisiblyHidden(el, doc)) return true;
+
+  let cur: Element | null = el;
+  const bodyWidth = doc.body?.getBoundingClientRect?.().width ?? 0;
+
+  while (cur && cur !== doc.body && cur !== doc.documentElement) {
+    if (cur.getAttribute('aria-expanded') === 'false') return true;
+
+    const cls = (typeof cur.className === 'string' ? cur.className : '').toLowerCase();
+    const hasExplicitOpenClass = /\b(open|opened|expanded|mat-drawer-opened)\b/.test(cls);
+    const hasExplicitClosedClass =
+      /\b(collapsed|closed|hidden|mat-drawer-closed|panel-collapsed|sliding-panel-closed)\b/.test(
+        cls
+      );
+    if (hasExplicitClosedClass && !hasExplicitOpenClass) {
+      return true;
+    }
+
+    if (
+      cur === el ||
+      cur.matches('ms-sliding-right-panel, ms-right-side-panel, ms-run-settings')
+    ) {
+      const rect = cur.getBoundingClientRect();
+      if ((rect.height > 0 || bodyWidth > 0) && rect.width < 48) {
+        return true;
+      }
+    }
+
+    cur = cur.parentElement;
+  }
+
+  return false;
+}
+
+/**
+ * Detects whether AI Studio's right-hand Run Settings panel is currently collapsed
+ * or hidden (including via Powerpack Zen Mode), so health probes avoid false-positive
+ * warnings when panel-hosted token counters are intentionally not rendered visibly.
+ */
+export function isRunSettingsPanelCollapsed(doc: Document = document): boolean {
+  const rightPanelContainers = Array.from(
+    doc.querySelectorAll('ms-run-settings, ms-right-side-panel, ms-sliding-right-panel')
+  ).filter((el) => !isOwnUiNode(el));
+
+  const runSettingsEls = rightPanelContainers.filter(
+    (el) => el.tagName.toLowerCase() === 'ms-run-settings'
+  );
+
+  // If any mounted ms-run-settings element is open & visible, the panel is NOT collapsed
+  for (const el of runSettingsEls) {
+    if (!isRightPanelNodeCollapsed(el, doc)) {
+      return false;
+    }
+  }
+
+  // Check sliding/right-side panel shells
+  const shellEls = rightPanelContainers.filter(
+    (el) => el.tagName.toLowerCase() !== 'ms-run-settings'
+  );
+  let sawOpenShell = false;
+  for (const shell of shellEls) {
+    if (isRightPanelNodeCollapsed(shell, doc)) continue;
+    const cls = (typeof shell.className === 'string' ? shell.className : '').toLowerCase();
+    const ariaExpanded = shell.getAttribute('aria-expanded');
+    const txt = (shell.textContent || '').trim();
+    const rect = shell.getBoundingClientRect();
+    const looksPopulatedOrOpen =
+      ariaExpanded === 'true' ||
+      /\b(open|opened|expanded|mat-drawer-opened)\b/.test(cls) ||
+      /run settings|thinking level|temperature|model settings/i.test(txt) ||
+      rect.width >= 120;
+    if (looksPopulatedOrOpen) {
+      sawOpenShell = true;
+      break;
+    }
+  }
+
+  if (sawOpenShell) {
+    return false;
+  }
+
+  // Explicit Zen Mode hiding right panel or sidebars
+  if (doc.querySelector('[data-aispp-zen-hide="true"]')) {
+    return true;
+  }
+
+  // If right-panel containers exist in DOM and none are open/visible, the panel is collapsed
+  if (rightPanelContainers.length > 0) {
+    return true;
+  }
+
+  // Fallback: explicit collapsed Run Settings toggle button in header/rail
+  const toggleButtons = Array.from(
+    doc.querySelectorAll('button[aria-label], [role="button"][aria-label]')
+  ).filter((el) => !isOwnUiNode(el));
+  for (const btn of toggleButtons) {
+    const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+    if (!aria.includes('run settings')) continue;
+    if (
+      btn.getAttribute('aria-expanded') === 'false' ||
+      /\b(open|show|expand)\b/.test(aria)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export function getHeaderTokenCount(root: Document = document): number | null {
   const candidates = root.querySelectorAll(
-    'ms-token-count .v3-token-count-value, ms-token-count, .v3-token-count-value, .token-count-container, .token-count'
+    'ms-token-status, ms-token-count .v3-token-count-value, ms-token-count, .v3-token-count-value, .token-count-container, .token-count'
   );
   for (const node of candidates) {
-    if (isOwnUiNode(node) || isHiddenAlertNode(node)) continue;
+    if (isOwnUiNode(node) || isHiddenAlertNode(node) || isElementVisiblyHidden(node, root)) {
+      continue;
+    }
     const txt = (node.textContent || '').replace(/\s+/g, ' ').trim();
-    const parsed = parseTokenCountText(txt);
+    if (!txt) continue;
+    const parsed = parseTokenCountText(txt, true);
     if (parsed !== null) return parsed;
   }
 
@@ -1593,9 +1737,11 @@ export function getHeaderTokenCount(root: Document = document): number | null {
     'ms-prompt-header, ms-header, header, .prompt-header, [class*="prompt-header"]'
   );
   for (const header of headerNodes) {
-    if (isOwnUiNode(header) || isHiddenAlertNode(header)) continue;
+    if (isOwnUiNode(header) || isHiddenAlertNode(header) || isElementVisiblyHidden(header, root)) {
+      continue;
+    }
     const txt = (header.textContent || '').replace(/\s+/g, ' ').trim();
-    const parsed = parseTokenCountText(txt);
+    const parsed = parseTokenCountText(txt, false);
     if (parsed !== null) return parsed;
   }
   return null;

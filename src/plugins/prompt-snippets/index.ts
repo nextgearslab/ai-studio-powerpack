@@ -72,6 +72,7 @@ class PromptSnippetsController {
       id: QA_MANAGE_ID,
       label: 'Manage Prompt Snippets',
       icon: '✂️',
+      group: 'writing',
       onClick: () => this.openManager(),
     });
 

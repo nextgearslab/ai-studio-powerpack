@@ -1,5 +1,6 @@
 import type { PluginManager } from '../plugin-manager';
 import { clearChildren, h } from './dom';
+import { normalizeQuickActionLabel } from './quick-menu-logic';
 import type { ShadowHostManager } from './shadow-host';
 
 const PALETTE_DIALOG_ID = '__core:command-palette';
@@ -236,15 +237,6 @@ export function filterAndRankCommands<T extends CommandPaletteItem>(
   return scored.map((entry) => entry.item);
 }
 
-function stripTrailingShortcutHint(label: string, shortcut?: string): string {
-  if (!shortcut) return label;
-  const suffix = ` (${shortcut})`;
-  if (label.toLowerCase().endsWith(suffix.toLowerCase())) {
-    return label.slice(0, -suffix.length).trimEnd();
-  }
-  return label;
-}
-
 function isAltKEvent(e: KeyboardEvent): boolean {
   if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
   return e.key.toLowerCase() === 'k' || e.code === 'KeyK';
@@ -389,7 +381,7 @@ export class CommandPalette {
       const prefixId = qa.pluginId ?? (qa.id.includes(':') ? qa.id.split(':')[0] : undefined);
       const pluginName =
         qa.pluginName ?? (prefixId ? this.manager.getPlugin(prefixId)?.name : undefined);
-      const displayLabel = stripTrailingShortcutHint(qa.label, qa.shortcut);
+      const displayLabel = normalizeQuickActionLabel(qa.label, qa.shortcut);
       items.push({
         id: `qa:${qa.id}`,
         label: displayLabel,

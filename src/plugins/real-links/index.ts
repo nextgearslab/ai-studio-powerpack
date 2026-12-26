@@ -109,6 +109,7 @@ class RealLinksController {
       id: QA_MANAGE_PINS_ID,
       label: 'Pinned Chats',
       icon: '📌',
+      group: 'navigation',
       onClick: () => this.openPinsModal(),
     });
 
@@ -312,6 +313,7 @@ class RealLinksController {
       id: QA_PIN_CURRENT_ID,
       label: pinnedCurrent ? 'Unpin Current Chat' : 'Pin Current Chat',
       icon: '📌',
+      group: 'navigation',
       onClick: () => this.togglePinCurrentChat(),
     });
 
@@ -327,6 +329,7 @@ class RealLinksController {
         id: actionId,
         label: `Jump: ${displayLabel}${hint}`,
         icon: '📌',
+        group: 'navigation',
         paletteOnly: true,
         onClick: () => {
           const liveId = ctx.adapter.selectors.getPromptIdFromLocation();

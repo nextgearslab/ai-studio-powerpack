@@ -325,6 +325,7 @@ class HandoffWorkflowController {
       id: QUICK_ACTION_ID,
       label: 'Continue in New Chat',
       icon: '↪',
+      group: 'workflow',
       onClick: () => {
         void this.openDialog();
       },
@@ -333,6 +334,7 @@ class HandoffWorkflowController {
       id: LINEAGE_QUICK_ACTION_ID,
       label: 'Chat Lineage Map',
       icon: '🗺',
+      group: 'navigation',
       onClick: () => {
         void this.openLineageMap();
       },

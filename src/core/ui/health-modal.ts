@@ -5,11 +5,14 @@ import type {
   HealthCheckSnapshot,
   HealthMonitorApi,
   HealthSummary,
+  PersistedHealthEvent,
 } from '../types';
 import { clearChildren, h } from './dom';
 import type { ShadowHostManager } from './shadow-host';
 
 const HEALTH_DIALOG_ID = '__core:health-modal';
+
+type HealthModalTab = 'live' | 'history';
 
 const CATEGORY_GROUPS: Array<{ key: HealthCategory; title: string }> = [
   { key: 'core', title: 'Core & Bridge' },
@@ -60,11 +63,48 @@ function formatClockTime(ts: number): string {
   }
 }
 
+function formatDateTime(ts: number): string {
+  try {
+    return new Date(ts).toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return new Date(ts).toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
 function statusIconForCheck(status: HealthCheckSnapshot['status']): string {
   if (status === 'ok') return '✅';
   if (status === 'warn') return '⚠️';
   if (status === 'error') return '❌';
   return '⏭';
+}
+
+function severityBadgeLabel(event: PersistedHealthEvent): string {
+  if (event.kind === 'error') return 'ERROR';
+  return event.severity === 'fail' ? 'FAIL' : 'WARN';
+}
+
+function severityRowClass(event: PersistedHealthEvent): string {
+  return event.severity === 'fail' ? 'is-error' : 'is-warn';
+}
+
+function isEventActiveInSummary(event: PersistedHealthEvent, summary: HealthSummary): boolean {
+  const dismissedSet = new Set(summary.dismissedIds);
+  if (event.kind === 'check-warn' || event.kind === 'check-fail') {
+    return summary.checks.some(
+      (c) =>
+        c.id === event.sourceId &&
+        (c.status === 'warn' || c.status === 'error') &&
+        !dismissedSet.has(c.id)
+    );
+  }
+  return summary.anomalies.some(
+    (a) => a.id === event.sourceId && !dismissedSet.has(a.id)
+  );
 }
 
 export class HealthDiagnosticsModal {
@@ -76,10 +116,13 @@ export class HealthDiagnosticsModal {
   private statusBadgeEl: HTMLSpanElement | null = null;
   private runBtn: HTMLButtonElement | null = null;
   private copyBtn: HTMLButtonElement | null = null;
+  private liveTabBtn: HTMLButtonElement | null = null;
+  private historyTabBtn: HTMLButtonElement | null = null;
   private bodyEl: HTMLDivElement | null = null;
   private unsubHealth: (() => void) | null = null;
   private copyResetTimerId: number | null = null;
   private copiedFeedback = false;
+  private activeTab: HealthModalTab = 'live';
 
   constructor(opts: HealthModalOptions) {
     this.health = opts.health;
@@ -97,9 +140,13 @@ export class HealthDiagnosticsModal {
     return Boolean(this.dialogEl?.open);
   }
 
-  open(): void {
+  open(initialTab?: HealthModalTab): void {
     this.ensureDialog();
     if (!this.dialogEl) return;
+
+    if (initialTab) {
+      this.activeTab = initialTab;
+    }
 
     if (!this.dialogEl.open) {
       if (typeof this.dialogEl.showModal === 'function') {
@@ -139,6 +186,8 @@ export class HealthDiagnosticsModal {
     this.statusBadgeEl = null;
     this.runBtn = null;
     this.copyBtn = null;
+    this.liveTabBtn = null;
+    this.historyTabBtn = null;
     this.bodyEl = null;
   }
 
@@ -206,6 +255,39 @@ export class HealthDiagnosticsModal {
       h('div', { className: 'aispp-health-head-actions' }, this.runBtn, this.copyBtn, closeBtn)
     );
 
+    this.liveTabBtn = h(
+      'button',
+      {
+        type: 'button',
+        role: 'tab',
+        className: 'aispp-health-tab is-active',
+        'aria-selected': 'true',
+        dataset: { tab: 'live' },
+        onClick: () => this.switchTab('live'),
+      },
+      'Live Status'
+    );
+
+    this.historyTabBtn = h(
+      'button',
+      {
+        type: 'button',
+        role: 'tab',
+        className: 'aispp-health-tab',
+        'aria-selected': 'false',
+        dataset: { tab: 'history' },
+        onClick: () => this.switchTab('history'),
+      },
+      'Issue History (0)'
+    );
+
+    const tabs = h(
+      'div',
+      { className: 'aispp-health-tabs', role: 'tablist', 'aria-label': 'Diagnostics views' },
+      this.liveTabBtn,
+      this.historyTabBtn
+    );
+
     this.bodyEl = h('div', { className: 'aispp-health-body' });
 
     const footer = h(
@@ -226,6 +308,7 @@ export class HealthDiagnosticsModal {
         closedby: 'any',
       },
       header,
+      tabs,
       this.bodyEl,
       footer
     );
@@ -247,6 +330,12 @@ export class HealthDiagnosticsModal {
 
     this.dialogEl = dialog;
     this.ui.mountDialog(HEALTH_DIALOG_ID, dialog);
+  }
+
+  private switchTab(tab: HealthModalTab): void {
+    if (this.activeTab === tab) return;
+    this.activeTab = tab;
+    this.render(this.health.getSummary());
   }
 
   private async handleCopyReport(): Promise<void> {
@@ -281,10 +370,35 @@ export class HealthDiagnosticsModal {
     }
   }
 
+  private async copyWithButtonFeedback(
+    btn: HTMLButtonElement,
+    originalLabel: string,
+    text: string,
+    toastMessage: string
+  ): Promise<void> {
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      btn.textContent = '✓ Copied!';
+      window.setTimeout(() => {
+        if (btn.isConnected) {
+          btn.textContent = originalLabel;
+        }
+      }, 1800);
+      this.ui.toast(toastMessage, { level: 'info', durationMs: 2200 });
+    } else {
+      this.ui.toast('Clipboard copy unavailable in this browser context', {
+        level: 'warn',
+        durationMs: 2600,
+      });
+    }
+  }
+
   private render(summary: HealthSummary): void {
     if (!this.bodyEl || !this.statusBadgeEl || !this.runBtn) return;
 
-    // Update overall header badge
+    const history = this.health.getHistory();
+
+    // Update overall header badge (always reflects live status only)
     if (summary.overall === 'error') {
       this.statusBadgeEl.className = 'aispp-health-status-pill is-error';
       this.statusBadgeEl.textContent = `${summary.activeIssueCount} Error${summary.activeIssueCount === 1 ? '' : 's'}`;
@@ -302,7 +416,27 @@ export class HealthDiagnosticsModal {
       this.copyBtn.textContent = '📋 Copy AI Fix Report';
     }
 
+    if (this.liveTabBtn && this.historyTabBtn) {
+      const liveActive = this.activeTab === 'live';
+      this.liveTabBtn.classList.toggle('is-active', liveActive);
+      this.liveTabBtn.setAttribute('aria-selected', String(liveActive));
+
+      this.historyTabBtn.classList.toggle('is-active', !liveActive);
+      this.historyTabBtn.setAttribute('aria-selected', String(!liveActive));
+      this.historyTabBtn.textContent = `Issue History (${history.length})`;
+    }
+
     clearChildren(this.bodyEl);
+
+    if (this.activeTab === 'history') {
+      this.renderHistoryTab(history, summary);
+    } else {
+      this.renderLiveTab(summary);
+    }
+  }
+
+  private renderLiveTab(summary: HealthSummary): void {
+    if (!this.bodyEl) return;
     const dismissedSet = new Set(summary.dismissedIds);
 
     // Top meta bar (last checked time + restore dismissed button)
@@ -405,6 +539,147 @@ export class HealthDiagnosticsModal {
 
     this.bodyEl.appendChild(
       h('section', { className: 'aispp-health-section' }, anomalySectionHead, anomalyBody)
+    );
+  }
+
+  private renderHistoryTab(history: PersistedHealthEvent[], summary: HealthSummary): void {
+    if (!this.bodyEl) return;
+
+    const copyFullBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-btn aispp-btn-sm',
+        disabled: history.length === 0,
+        onClick: () => {
+          void this.copyWithButtonFeedback(
+            copyFullBtn,
+            'Copy Full History',
+            this.health.buildHistoryReport(),
+            'Copied persisted issue history to clipboard'
+          );
+        },
+      },
+      'Copy Full History'
+    );
+
+    const clearHistoryBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-btn aispp-btn-sm aispp-btn-danger',
+        disabled: history.length === 0,
+        onClick: () => {
+          void this.health.clearHistory().then(() => {
+            this.ui.toast('Cleared persisted issue history', { level: 'info', durationMs: 2000 });
+          });
+        },
+      },
+      'Clear History'
+    );
+
+    const toolbar = h(
+      'div',
+      { className: 'aispp-health-history-bar' },
+      h(
+        'span',
+        { className: 'aispp-health-history-note' },
+        'Saved locally across page reloads (PII-scrubbed, max 75). Reloading never clears this log.'
+      ),
+      h('div', { className: 'aispp-health-history-actions' }, copyFullBtn, clearHistoryBtn)
+    );
+    this.bodyEl.appendChild(toolbar);
+
+    if (history.length === 0) {
+      this.bodyEl.appendChild(
+        h('div', { className: 'aispp-health-empty' }, 'No past warnings or errors recorded.')
+      );
+      return;
+    }
+
+    const list = h(
+      'div',
+      { className: 'aispp-health-list' },
+      history.map((event) => this.renderHistoryCard(event, isEventActiveInSummary(event, summary)))
+    );
+    this.bodyEl.appendChild(list);
+  }
+
+  private renderHistoryCard(event: PersistedHealthEvent, isActiveNow: boolean): HTMLElement {
+    const severityText = severityBadgeLabel(event);
+    const severityPillCls =
+      event.severity === 'fail'
+        ? 'aispp-health-sev-pill is-error'
+        : 'aispp-health-sev-pill is-warn';
+
+    const copyCardBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-btn aispp-btn-sm',
+        onClick: () => {
+          const report = this.health.buildIncidentReport(event.id);
+          void this.copyWithButtonFeedback(
+            copyCardBtn,
+            'Copy',
+            report,
+            'Copied incident report to clipboard'
+          );
+        },
+      },
+      'Copy'
+    );
+
+    const metaParts: string[] = [`Last: ${formatDateTime(event.lastSeenAt)}`];
+    if (event.count > 1) {
+      metaParts.push(`First: ${formatDateTime(event.firstSeenAt)}`);
+    }
+    metaParts.push(`Route: ${event.route}`);
+    metaParts.push(`v${event.version}`);
+
+    const snapshotDetails = event.domSnapshot
+      ? h(
+          'details',
+          { className: 'aispp-health-snapshot-details' },
+          h('summary', { className: 'aispp-health-snapshot-summary' }, 'Captured DOM Snapshot'),
+          h('pre', { className: 'aispp-health-snapshot-pre' }, event.domSnapshot)
+        )
+      : null;
+
+    return h(
+      'div',
+      {
+        className: `aispp-health-row aispp-health-history-card ${severityRowClass(event)}`,
+        dataset: { eventId: event.id },
+      },
+      h(
+        'div',
+        { className: 'aispp-health-row-main' },
+        h(
+          'div',
+          { className: 'aispp-health-row-top' },
+          h('span', { className: severityPillCls }, severityText),
+          h('span', { className: 'aispp-health-row-name' }, event.label),
+          h('span', { className: 'aispp-health-source-id' }, event.sourceId),
+          event.count > 1
+            ? h('span', { className: 'aispp-health-count-pill' }, `×${event.count}`)
+            : null,
+          h(
+            'span',
+            {
+              className: `aispp-health-state-chip ${isActiveNow ? 'is-active' : 'is-past'}`,
+            },
+            isActiveNow ? 'Active' : 'Past'
+          )
+        ),
+        h('div', { className: 'aispp-health-row-detail' }, event.message),
+        event.details
+          ? h('div', { className: 'aispp-health-row-hint' }, event.details)
+          : null,
+        h('div', { className: 'aispp-health-row-meta' }, metaParts.join(' • ')),
+        snapshotDetails
+      ),
+      copyCardBtn
     );
   }
 

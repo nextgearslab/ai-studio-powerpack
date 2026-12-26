@@ -520,6 +520,7 @@ export class PluginManager {
         return disposables.track(unsub);
       },
       reportAnomaly: (input) => this.health.reportAnomaly(input),
+      reportError: (sourceId, err, opts) => this.health.reportError(sourceId, err, opts),
       clearAnomaly: (id) => this.health.clearAnomaly(id),
       clearAllAnomalies: () => this.health.clearAllAnomalies(),
       dismissIssue: (id) => this.health.dismissIssue(id),
@@ -531,6 +532,10 @@ export class PluginManager {
         return disposables.track(unsub);
       },
       buildDiagnosticReport: (meta) => this.health.buildDiagnosticReport(meta),
+      getHistory: () => this.health.getHistory(),
+      clearHistory: () => this.health.clearHistory(),
+      buildIncidentReport: (eventId) => this.health.buildIncidentReport(eventId),
+      buildHistoryReport: () => this.health.buildHistoryReport(),
     };
 
     return {

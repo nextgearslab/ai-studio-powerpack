@@ -19,6 +19,7 @@ import {
   isGenerating,
   isNewChatPath,
   isPromptPagePath,
+  isRunSettingsPanelCollapsed,
   readModelForMeter,
 } from './selectors';
 
@@ -524,20 +525,26 @@ export function registerAiStudioHealthProbes(
         if (hasTitle && hasTokens) {
           return {
             status: 'ok',
-            details: 'Chat title element and header token counter are readable',
+            details: 'Chat title element and token counter are readable',
+          };
+        }
+        if (hasTitle && isRunSettingsPanelCollapsed(doc)) {
+          return {
+            status: 'ok',
+            details: 'Chat title matched (token counter panel collapsed)',
           };
         }
         if (hasTitle || hasTokens) {
           return {
             status: 'warn',
             details: hasTitle
-              ? 'Chat title element matched, but header token counter was not found'
-              : 'Header token counter readable, but chat title element did not match',
+              ? 'Chat title element matched, but token counter was not found'
+              : 'Token counter readable, but chat title element did not match',
           };
         }
         return {
           status: 'warn',
-          details: 'Neither chat title element nor header token counter matched',
+          details: 'Neither chat title element nor token counter matched',
         };
       },
     })

@@ -1,14 +1,27 @@
-import type {
-  DiagnosticReportMeta,
-  HealthAnomaly,
-  HealthAnomalyInput,
-  HealthCategory,
-  HealthCheckDefinition,
-  HealthCheckResult,
-  HealthCheckSnapshot,
-  HealthMonitorApi,
-  HealthSeverity,
-  HealthSummary,
+import {
+  formatHistoryReport,
+  formatSingleIncidentReport,
+  mergePersistedHealthHistories,
+  normalizePersistedHealthHistory,
+  recordHealthHistoryEvent,
+  scrubHealthRoute,
+  type RecordHealthHistoryInput,
+} from './health-history';
+import type { StorageManager } from './storage';
+import {
+  STORAGE_KEYS,
+  type DiagnosticReportMeta,
+  type HealthAnomaly,
+  type HealthAnomalyInput,
+  type HealthCategory,
+  type HealthCheckDefinition,
+  type HealthCheckResult,
+  type HealthCheckSnapshot,
+  type HealthMonitorApi,
+  type HealthSeverity,
+  type HealthSummary,
+  type PersistedHealthEvent,
+  type PersistedHealthEventKind,
 } from './types';
 
 export const DEFAULT_MAX_ANOMALIES = 40;
@@ -65,6 +78,14 @@ export interface HealthMonitorOptions {
   now?: () => number;
   /** Delay provider for deterministic testing. */
   delay?: (ms: number) => Promise<void>;
+  /** Optional StorageManager for persisting PII-safe issue history across reloads. */
+  storage?: StorageManager;
+  /** Optional extension version provider for persisted issue history records. */
+  getVersion?: () => string;
+  /** Optional sanitized route provider for persisted issue history records. */
+  getRoute?: () => string;
+  /** Optional structural DOM snapshot collector invoked at failure time. */
+  collectDomSnapshot?: () => string | undefined;
 }
 
 function defaultDelay(ms: number): Promise<void> {
@@ -99,6 +120,16 @@ export class HealthMonitor implements HealthMonitorApi {
   private readonly maxAnomalies: number;
   private readonly now: () => number;
   private readonly delay: (ms: number) => Promise<void>;
+  private readonly storage: StorageManager | null;
+  private readonly getVersion: () => string;
+  private readonly getRoute: () => string;
+  private readonly collectDomSnapshot: (() => string | undefined) | null;
+
+  private history: PersistedHealthEvent[] = [];
+  private historyLoaded = false;
+  private historyLoadPromise: Promise<PersistedHealthEvent[]> | null = null;
+  private historyPersistQueue: Promise<void> = Promise.resolve();
+  private unsubHistoryStorage: (() => void) | null = null;
 
   private lastRunAt: number | null = null;
   private running = false;
@@ -109,6 +140,100 @@ export class HealthMonitor implements HealthMonitorApi {
     this.maxAnomalies = Math.max(1, opts.maxAnomalies ?? DEFAULT_MAX_ANOMALIES);
     this.now = opts.now ?? (() => Date.now());
     this.delay = opts.delay ?? defaultDelay;
+    this.storage = opts.storage ?? null;
+    this.getVersion =
+      opts.getVersion ??
+      (() => {
+        try {
+          const v = globalThis.chrome?.runtime?.getManifest?.()?.version;
+          return typeof v === 'string' && v.trim() ? v.trim() : 'unknown';
+        } catch {
+          return 'unknown';
+        }
+      });
+    this.getRoute =
+      opts.getRoute ??
+      (() => {
+        try {
+          return typeof location !== 'undefined' ? location.pathname : '/';
+        } catch {
+          return '/';
+        }
+      });
+    this.collectDomSnapshot = opts.collectDomSnapshot ?? null;
+
+    if (this.storage) {
+      this.unsubHistoryStorage = this.storage.onKeyChange<unknown>(
+        STORAGE_KEYS.HEALTH_HISTORY,
+        (next) => {
+          this.history = normalizePersistedHealthHistory(next);
+          this.historyLoaded = true;
+          this.notify();
+        }
+      );
+      void this.loadHistory();
+    } else {
+      this.historyLoaded = true;
+    }
+  }
+
+  /**
+   * Loads persisted PII-safe issue history from chrome.storage.local (if configured).
+   * Safe to call multiple times; gracefully tolerates unavailable or invalidated storage.
+   */
+  async loadHistory(): Promise<PersistedHealthEvent[]> {
+    if (!this.storage) {
+      this.historyLoaded = true;
+      return this.getHistory();
+    }
+    if (this.historyLoaded) {
+      return this.getHistory();
+    }
+    if (this.historyLoadPromise) {
+      return await this.historyLoadPromise;
+    }
+
+    this.historyLoadPromise = (async () => {
+      try {
+        if (!this.storage || !this.storage.isAvailable()) {
+          this.historyLoaded = true;
+          return this.getHistory();
+        }
+        const read = await this.storage.getWithStatus<unknown>(STORAGE_KEYS.HEALTH_HISTORY);
+        if (read.status === 'ok') {
+          const stored = read.found ? normalizePersistedHealthHistory(read.value) : [];
+          if (this.history.length > 0) {
+            this.history = mergePersistedHealthHistories(this.history, stored);
+            this.scheduleHistoryPersist();
+          } else {
+            this.history = stored;
+          }
+        }
+      } catch {
+        // Gracefully tolerate storage errors or invalidated extension context
+      } finally {
+        this.historyLoaded = true;
+        this.historyLoadPromise = null;
+        this.notify();
+      }
+      return this.getHistory();
+    })();
+
+    return await this.historyLoadPromise;
+  }
+
+  /** Waits for any pending persisted history reads/writes to settle (useful in tests). */
+  async flushHistory(): Promise<void> {
+    if (this.historyLoadPromise) {
+      await this.historyLoadPromise;
+    }
+    await this.historyPersistQueue;
+  }
+
+  dispose(): void {
+    this.unsubHistoryStorage?.();
+    this.unsubHistoryStorage = null;
+    this.listeners.clear();
   }
 
   registerCheck(def: HealthCheckDefinition): () => void {
@@ -126,6 +251,36 @@ export class HealthMonitor implements HealthMonitorApi {
   }
 
   reportAnomaly(input: HealthAnomalyInput): HealthAnomaly {
+    return this.recordLiveAnomaly(input, 'anomaly');
+  }
+
+  reportError(
+    sourceId: string,
+    err: unknown,
+    opts: { label?: string; category?: HealthCategory } = {}
+  ): HealthAnomaly {
+    const formatted = formatDiagnosticError(err);
+    const category: HealthCategory = opts.category ?? 'plugin';
+    const label = opts.label || `${sourceId} error`;
+    return this.recordLiveAnomaly(
+      {
+        id: `${category}:${sourceId}:error`,
+        source: sourceId,
+        category,
+        severity: 'error',
+        message: formatted.message,
+        details: formatted.details,
+      },
+      'error',
+      label
+    );
+  }
+
+  private recordLiveAnomaly(
+    input: HealthAnomalyInput,
+    historyKind: PersistedHealthEventKind,
+    historyLabel?: string
+  ): HealthAnomaly {
     const ts = this.now();
     const sanitizedMessage = sanitizeDiagnosticText(input.message);
     const sanitizedDetails =
@@ -170,6 +325,26 @@ export class HealthMonitor implements HealthMonitorApi {
       while (this.anomalies.length > this.maxAnomalies) {
         this.anomalies.shift();
       }
+    }
+
+    // Avoid self-referential persistence loops if storage read/write of healthHistory itself failed
+    if (!input.id.includes(STORAGE_KEYS.HEALTH_HISTORY)) {
+      const shouldSnapshot =
+        input.category === 'dom' || input.category === 'plugin' || input.category === 'network';
+      const domSnapshot = shouldSnapshot ? this.safeCollectDomSnapshot() : undefined;
+      this.appendHistoryEvent({
+        kind: historyKind,
+        sourceId: input.id,
+        label: historyLabel ?? `${input.source} (${input.category})`,
+        category: input.category,
+        severity: input.severity === 'error' ? 'fail' : 'warn',
+        message: sanitizedMessage,
+        details: [sanitizedDetails, sanitizedHint].filter(Boolean).join(' | ') || undefined,
+        route: this.safeGetRoute(),
+        version: this.safeGetVersion(),
+        now: ts,
+        domSnapshot,
+      });
     }
 
     this.notify();
@@ -305,9 +480,13 @@ export class HealthMonitor implements HealthMonitorApi {
     }
 
     // Commit snapshots only for still-registered checks
+    const issueSnapshots: HealthCheckSnapshot[] = [];
     for (const [id, snap] of pendingSnapshots.entries()) {
       if (this.checks.has(id)) {
         this.snapshots.set(id, snap);
+        if (snap.status === 'warn' || snap.status === 'error') {
+          issueSnapshots.push(snap);
+        }
       }
     }
     for (const id of Array.from(this.snapshots.keys())) {
@@ -316,10 +495,78 @@ export class HealthMonitor implements HealthMonitorApi {
       }
     }
 
+    // Persist failing/warning checks AFTER the anti-flake retry pass completes
+    if (issueSnapshots.length > 0) {
+      const needsDomSnapshot = issueSnapshots.some(
+        (s) => s.category === 'dom' || s.category === 'plugin'
+      );
+      const capturedDomSnapshot = needsDomSnapshot ? this.safeCollectDomSnapshot() : undefined;
+      const route = this.safeGetRoute();
+      const version = this.safeGetVersion();
+      const recordedAt = this.now();
+
+      for (const snap of issueSnapshots) {
+        const isFail = snap.status === 'error';
+        this.appendHistoryEvent(
+          {
+            kind: isFail ? 'check-fail' : 'check-warn',
+            sourceId: snap.id,
+            label: snap.name,
+            category: snap.category,
+            severity: isFail ? 'fail' : 'warn',
+            message: snap.details || `${snap.name} reported ${snap.status}`,
+            details: snap.hint,
+            route,
+            version,
+            now: recordedAt,
+            domSnapshot:
+              snap.category === 'dom' || snap.category === 'plugin'
+                ? capturedDomSnapshot
+                : undefined,
+          },
+          false
+        );
+      }
+      this.scheduleHistoryPersist();
+    }
+
     this.lastRunAt = this.now();
     this.running = false;
     this.notify();
     return this.getSummary();
+  }
+
+  getHistory(): PersistedHealthEvent[] {
+    return this.history.map((item) => ({ ...item }));
+  }
+
+  async clearHistory(): Promise<void> {
+    this.history = [];
+    this.notify();
+    if (this.storage && this.storage.isAvailable()) {
+      this.historyPersistQueue = this.historyPersistQueue
+        .catch(() => undefined)
+        .then(async () => {
+          try {
+            if (this.storage?.isAvailable()) {
+              await this.storage.set(STORAGE_KEYS.HEALTH_HISTORY, []);
+            }
+          } catch {
+            // Gracefully tolerate storage unavailability / invalidated context
+          }
+        });
+      await this.historyPersistQueue;
+    }
+  }
+
+  buildIncidentReport(eventId: string): string {
+    const found = this.history.find((item) => item.id === eventId);
+    if (!found) return '';
+    return formatSingleIncidentReport(found);
+  }
+
+  buildHistoryReport(): string {
+    return formatHistoryReport(this.history, this.safeGetVersion(), new Date(this.now()));
   }
 
   getSummary(): HealthSummary {
@@ -462,12 +709,76 @@ export class HealthMonitor implements HealthMonitorApi {
       );
     }
 
+    if (this.history.length > 0) {
+      const recentHistory = this.history.slice(0, 5);
+      lines.push('', '## Persisted Issue History (Last 5)');
+      for (const ev of recentHistory) {
+        const icon = ev.severity === 'fail' ? '❌' : '⚠️';
+        const countTag = ev.count > 1 ? ` (×${ev.count})` : '';
+        const at = new Date(ev.lastSeenAt).toISOString();
+        lines.push(
+          `- ${icon} **${ev.label}** (\`${ev.sourceId}\` · \`${ev.kind}\`)${countTag} @ ${at} on \`${ev.route}\`: ${ev.message}`
+        );
+      }
+    }
+
     lines.push(
       '',
       '_Privacy: structural tags & error details only — zero chat text, titles, emails, or prompt IDs._'
     );
 
     return sanitizeDiagnosticText(lines.join('\n'));
+  }
+
+  private appendHistoryEvent(input: RecordHealthHistoryInput, persistNow = true): void {
+    const res = recordHealthHistoryEvent(this.history, input);
+    this.history = res.next;
+    if (persistNow) {
+      this.scheduleHistoryPersist();
+    }
+  }
+
+  private scheduleHistoryPersist(): void {
+    if (!this.storage || !this.storage.isAvailable()) return;
+    this.historyPersistQueue = this.historyPersistQueue
+      .catch(() => undefined)
+      .then(async () => {
+        if (this.historyLoadPromise) {
+          await this.historyLoadPromise;
+        }
+        if (!this.storage || !this.storage.isAvailable()) return;
+        try {
+          await this.storage.set(STORAGE_KEYS.HEALTH_HISTORY, this.history);
+        } catch {
+          // Gracefully tolerate storage errors or invalidated extension context
+        }
+      });
+  }
+
+  private safeGetVersion(): string {
+    try {
+      const v = this.getVersion();
+      return typeof v === 'string' && v.trim() ? v.trim() : 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  private safeGetRoute(): string {
+    try {
+      return scrubHealthRoute(this.getRoute());
+    } catch {
+      return '/';
+    }
+  }
+
+  private safeCollectDomSnapshot(): string | undefined {
+    if (!this.collectDomSnapshot) return undefined;
+    try {
+      return this.collectDomSnapshot();
+    } catch {
+      return undefined;
+    }
   }
 
   private notify(): void {

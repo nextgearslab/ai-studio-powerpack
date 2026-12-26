@@ -101,9 +101,10 @@ class TurnNavigatorController {
 
     ctx.ui.registerQuickAction({
       id: QA_NAVIGATOR_ID,
-      label: 'Turn Navigator (Alt+J)',
+      label: 'Turn Navigator',
       icon: '🧭',
       shortcut: 'Alt+J',
+      group: 'navigation',
       onClick: () => this.openDialog(false),
     });
 
@@ -111,6 +112,7 @@ class TurnNavigatorController {
       id: QA_EXPORT_ID,
       label: 'Export Chat as Markdown (.md)',
       icon: '📄',
+      group: 'workflow',
       onClick: () => this.openDialog(true),
     });
 

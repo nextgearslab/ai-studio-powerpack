@@ -93,6 +93,11 @@ function createSampleSnapshot(): Record<string, unknown> {
       order: p.order ?? 100,
     })),
     [STORAGE_KEYS.LAUNCHER_POS]: { left: 400, top: 600 },
+    [STORAGE_KEYS.QUICK_MENU_PREFS]: {
+      pinnedIds: ['wide-chat:toggle-zen-mode'],
+      hiddenIds: ['reply-notify:test-chime'],
+      customOrder: [],
+    },
     [STORAGE_KEYS.settingsKey('config-save')]: { showToasts: true },
     [STORAGE_KEYS.settingsKey('usage-meter')]: { showHud: true },
     [STORAGE_KEYS.dataKey('config-save', 'savedConfig')]: {
@@ -137,6 +142,7 @@ function createSampleSnapshot(): Record<string, unknown> {
       { id: 'h1', text: 'Sample brief body', createdAt: 2, sourceTitle: 'Sample Root', templateId: 'universal' },
     ],
     // Transient & safety backup keys that must be excluded
+    [STORAGE_KEYS.HEALTH_HISTORY]: [{ id: 'hh_1', kind: 'check-warn', sourceId: 'dom:test' }],
     [STORAGE_KEYS.dataKey('handoff-workflow', 'pendingHandoff')]: { text: 'temp' },
     [STORAGE_KEYS.dataKey('handoff-workflow', 'pendingLink')]: { fromId: 'chat-sample-1' },
     [STORAGE_KEYS.dataKey('usage-meter', 'state_backup_1700000000000')]: 'corrupted-raw',
@@ -152,6 +158,7 @@ describe('isExcludedBackupKey', () => {
     expect(isExcludedBackupKey('')).toBe(true);
     expect(isExcludedBackupKey('aispp:data:handoff-workflow:pendingHandoff')).toBe(true);
     expect(isExcludedBackupKey('aispp:data:handoff-workflow:pendingLink')).toBe(true);
+    expect(isExcludedBackupKey(STORAGE_KEYS.HEALTH_HISTORY)).toBe(true);
     expect(isExcludedBackupKey('aispp:data:usage-meter:state_backup_1700000000000')).toBe(true);
     expect(isExcludedBackupKey('aispp:data:any-plugin:foo_backup_42')).toBe(true);
   });
@@ -160,6 +167,7 @@ describe('isExcludedBackupKey', () => {
     expect(isExcludedBackupKey('aispp:enabled')).toBe(false);
     expect(isExcludedBackupKey('aispp:registry')).toBe(false);
     expect(isExcludedBackupKey('aispp:ui:launcher_pos')).toBe(false);
+    expect(isExcludedBackupKey(STORAGE_KEYS.QUICK_MENU_PREFS)).toBe(false);
     expect(isExcludedBackupKey('aispp:settings:config-save')).toBe(false);
     expect(isExcludedBackupKey('aispp:data:usage-meter:state')).toBe(false);
     expect(isExcludedBackupKey('aispp:data:handoff-workflow:lineage')).toBe(false);
@@ -185,6 +193,7 @@ describe('categorizeStorageSnapshot', () => {
     expect(settings.keys).toContain(STORAGE_KEYS.ENABLED_MAP);
     expect(settings.keys).toContain(STORAGE_KEYS.REGISTRY);
     expect(settings.keys).toContain(STORAGE_KEYS.LAUNCHER_POS);
+    expect(settings.keys).toContain(STORAGE_KEYS.QUICK_MENU_PREFS);
     expect(settings.keys).toContain(STORAGE_KEYS.settingsKey('config-save'));
     expect(settings.keys).toContain(STORAGE_KEYS.dataKey('config-save', 'savedConfig'));
     expect(settings.keys).toContain(STORAGE_KEYS.dataKey('config-save', 'presets'));
@@ -199,6 +208,7 @@ describe('categorizeStorageSnapshot', () => {
     // Excluded keys must not appear anywhere
     const allIncludedKeys = categories.flatMap((c) => c.keys);
     expect(allIncludedKeys).not.toContain('unrelated_extension_key');
+    expect(allIncludedKeys).not.toContain(STORAGE_KEYS.HEALTH_HISTORY);
     expect(allIncludedKeys).not.toContain(STORAGE_KEYS.dataKey('handoff-workflow', 'pendingHandoff'));
     expect(allIncludedKeys).not.toContain(STORAGE_KEYS.dataKey('handoff-workflow', 'pendingLink'));
     expect(allIncludedKeys).not.toContain(STORAGE_KEYS.dataKey('usage-meter', 'state_backup_1700000000000'));
@@ -268,7 +278,9 @@ describe('createBackupBundle', () => {
     expect(res.bundle.exportedAt).toBe('2026-04-15T12:30:00.000Z');
     expect(res.filename).toBe('ai-studio-powerpack-full-2026-04-15.json');
     expect(res.bundle.data).toHaveProperty(STORAGE_KEYS.dataKey('usage-meter', 'state'));
+    expect(res.bundle.data).toHaveProperty(STORAGE_KEYS.QUICK_MENU_PREFS);
     expect(res.bundle.data).toHaveProperty(STORAGE_KEYS.dataKey('config-save', 'savedConfig'));
+    expect(res.bundle.data).not.toHaveProperty(STORAGE_KEYS.HEALTH_HISTORY);
     expect(res.bundle.data).not.toHaveProperty('unrelated_extension_key');
     expect(res.bundle.data).not.toHaveProperty(
       STORAGE_KEYS.dataKey('usage-meter', 'state_backup_1700000000000')
@@ -286,7 +298,9 @@ describe('createBackupBundle', () => {
     expect(res.bundle.preset).toBe('settings-only');
     expect(res.bundle.categories).toEqual([SETTINGS_CATEGORY_ID]);
     expect(res.filename).toBe('ai-studio-powerpack-settings-2026-04-15.json');
+    expect(res.bundle.data).toHaveProperty(STORAGE_KEYS.QUICK_MENU_PREFS);
     expect(res.bundle.data).toHaveProperty(STORAGE_KEYS.dataKey('config-save', 'savedConfig'));
+    expect(res.bundle.data).not.toHaveProperty(STORAGE_KEYS.HEALTH_HISTORY);
     expect(res.bundle.data).toHaveProperty(STORAGE_KEYS.dataKey('config-save', 'presets'));
     expect(res.bundle.data).toHaveProperty(STORAGE_KEYS.dataKey('real-links', 'routes'));
     expect(res.bundle.data).not.toHaveProperty(STORAGE_KEYS.dataKey('real-links', 'pins'));

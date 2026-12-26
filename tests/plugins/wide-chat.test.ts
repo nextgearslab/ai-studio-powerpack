@@ -403,9 +403,10 @@ describe('Wide Chat layout discovery and plugin', () => {
     expect(ui.registerQuickAction).toHaveBeenCalledWith(
       expect.objectContaining({
         id: 'wide-chat:toggle-zen-mode',
-        label: 'Toggle Zen Mode (Alt+Z)',
+        label: 'Toggle Zen Mode',
         icon: '🧘',
         shortcut: 'Alt+Z',
+        group: 'view',
       })
     );
 

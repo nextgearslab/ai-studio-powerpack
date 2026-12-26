@@ -165,8 +165,8 @@ export const CORE_SHADOW_CSS = `
 .aispp-quick-menu {
   position: fixed;
   z-index: 2147483635;
-  min-width: 204px;
-  max-width: 280px;
+  min-width: 248px;
+  max-width: 310px;
   padding: 5px;
   border-radius: 12px;
   background: rgba(28, 29, 34, 0.98);
@@ -178,8 +178,37 @@ export const CORE_SHADOW_CSS = `
   gap: 2px;
 }
 
+.aispp-quick-menu.is-customizing {
+  min-width: 292px;
+  max-width: 348px;
+}
+
 .aispp-quick-menu[hidden] {
   display: none;
+}
+
+.aispp-quick-top {
+  flex-shrink: 0;
+}
+
+.aispp-quick-body {
+  max-height: min(65vh, 460px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-right: 1px;
+}
+
+.aispp-quick-section-label {
+  padding: 5px 10px 2px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--aispp-muted);
+  user-select: none;
 }
 
 .aispp-quick-item {
@@ -191,7 +220,7 @@ export const CORE_SHADOW_CSS = `
   color: var(--aispp-text);
   border: none;
   border-radius: 8px;
-  padding: 8px 10px;
+  padding: 7px 10px;
   font-family: var(--aispp-font);
   font-size: 12.5px;
   font-weight: 500;
@@ -237,8 +266,167 @@ export const CORE_SHADOW_CSS = `
 
 .aispp-quick-divider {
   height: 1px;
-  margin: 3px 6px;
+  margin: 4px 6px;
   background: var(--aispp-border-soft);
+  flex-shrink: 0;
+}
+
+.aispp-quick-empty-hint {
+  padding: 12px 10px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--aispp-muted);
+  line-height: 1.35;
+}
+
+.aispp-quick-footer {
+  flex-shrink: 0;
+  margin-top: 4px;
+  padding: 6px 6px 2px;
+  border-top: 1px solid var(--aispp-border-soft);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.aispp-quick-hidden-count {
+  font-size: 11px;
+  color: var(--aispp-muted);
+  padding-left: 4px;
+}
+
+.aispp-quick-footer-btn {
+  background: transparent;
+  color: var(--aispp-muted);
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 4px 8px;
+  font-family: var(--aispp-font);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.aispp-quick-footer-btn:hover,
+.aispp-quick-footer-btn:focus-visible {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--aispp-text);
+  outline: none;
+}
+
+.aispp-quick-footer-btn.is-primary {
+  background: rgba(138, 180, 248, 0.16);
+  border-color: rgba(138, 180, 248, 0.4);
+  color: var(--aispp-accent);
+}
+
+.aispp-quick-footer-btn.is-primary:hover {
+  background: rgba(138, 180, 248, 0.25);
+  color: #e8f1ff;
+}
+
+.aispp-quick-custom-head {
+  flex-shrink: 0;
+  padding: 4px 8px 6px;
+  border-bottom: 1px solid var(--aispp-border-soft);
+  margin-bottom: 3px;
+}
+
+.aispp-quick-custom-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--aispp-text);
+}
+
+.aispp-quick-custom-hint {
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--aispp-muted);
+  line-height: 1.3;
+}
+
+.aispp-quick-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 7px;
+}
+
+.aispp-quick-custom-row:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.aispp-quick-custom-row.is-hidden .aispp-quick-custom-label {
+  color: var(--aispp-muted);
+  text-decoration: line-through;
+  opacity: 0.72;
+}
+
+.aispp-quick-custom-label {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--aispp-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aispp-quick-custom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.aispp-quick-ctrl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: #272930;
+  border: 1px solid #3c3f47;
+  color: var(--aispp-muted);
+  font-family: var(--aispp-font);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  line-height: 1;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.aispp-quick-ctrl-btn:hover:not(:disabled) {
+  background: #343741;
+  color: var(--aispp-text);
+  border-color: #555966;
+}
+
+.aispp-quick-ctrl-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.aispp-quick-ctrl-btn.is-pinned {
+  color: var(--aispp-amber);
+  border-color: rgba(253, 214, 99, 0.45);
+  background: rgba(253, 214, 99, 0.12);
+}
+
+.aispp-quick-ctrl-toggle {
+  min-width: 40px;
+  font-size: 10.5px;
+}
+
+.aispp-quick-ctrl-toggle.is-active {
+  color: var(--aispp-accent);
+  border-color: rgba(138, 180, 248, 0.42);
+  background: rgba(138, 180, 248, 0.12);
 }
 
 .aispp-toolbar-slot {
@@ -1155,6 +1343,151 @@ dialog.aispp-health-dialog[open] {
   background: rgba(242, 139, 130, 0.16);
   border: 1px solid rgba(242, 139, 130, 0.48);
   color: var(--aispp-red);
+}
+
+.aispp-health-tabs {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+  padding: 9px 16px;
+  background: #1a1b1f;
+  border-bottom: 1px solid var(--aispp-border-soft);
+}
+
+.aispp-health-tab {
+  background: var(--aispp-surface);
+  color: var(--aispp-muted);
+  border: 1px solid var(--aispp-border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-family: var(--aispp-font);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.aispp-health-tab:hover {
+  background: var(--aispp-surface-2);
+  color: var(--aispp-text);
+}
+
+.aispp-health-tab.is-active {
+  background: rgba(138, 180, 248, 0.16);
+  border-color: var(--aispp-accent);
+  color: var(--aispp-accent);
+}
+
+.aispp-health-tab:focus-visible,
+.aispp-health-snapshot-summary:focus-visible {
+  outline: 2px solid var(--aispp-accent);
+  outline-offset: 2px;
+}
+
+.aispp-health-history-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.aispp-health-history-note {
+  flex: 1;
+  min-width: 200px;
+  font-size: 11.5px;
+  color: var(--aispp-muted);
+  line-height: 1.35;
+}
+
+.aispp-health-history-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.aispp-health-sev-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  font-family: var(--aispp-mono);
+}
+
+.aispp-health-sev-pill.is-warn {
+  background: rgba(253, 214, 99, 0.18);
+  border: 1px solid rgba(253, 214, 99, 0.45);
+  color: var(--aispp-amber);
+}
+
+.aispp-health-sev-pill.is-error {
+  background: rgba(242, 139, 130, 0.18);
+  border: 1px solid rgba(242, 139, 130, 0.48);
+  color: var(--aispp-red);
+}
+
+.aispp-health-source-id {
+  font-family: var(--aispp-mono);
+  font-size: 10.5px;
+  color: var(--aispp-muted);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--aispp-border-soft);
+  border-radius: 5px;
+  padding: 0 5px;
+  line-height: 1.45;
+}
+
+.aispp-health-state-chip {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.aispp-health-state-chip.is-active {
+  background: rgba(242, 139, 130, 0.16);
+  color: var(--aispp-red);
+}
+
+.aispp-health-state-chip.is-past {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--aispp-muted);
+}
+
+.aispp-health-snapshot-details {
+  margin-top: 4px;
+  border: 1px solid var(--aispp-border-soft);
+  border-radius: 7px;
+  background: #141519;
+  overflow: hidden;
+}
+
+.aispp-health-snapshot-summary {
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--aispp-accent);
+  cursor: pointer;
+  user-select: none;
+}
+
+.aispp-health-snapshot-pre {
+  margin: 0;
+  padding: 7px 9px;
+  border-top: 1px solid var(--aispp-border-soft);
+  font-family: var(--aispp-mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--aispp-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
 }
 
 .aispp-health-body {
