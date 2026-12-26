@@ -2,11 +2,17 @@ import type { DisposableTracker } from '../../core/types';
 import { clearChildren, h } from '../../core/ui/dom';
 import { getViewportSize, listenViewportResize } from '../../core/ui/position';
 import {
+  analyzeChainSearchMatch,
+  cleanDisplayTitle,
   extractPromptIdFromUrl,
+  filterChains,
+  flattenChainSteps,
+  getChainDisplayTitle,
   getChatLineagePosition,
   getLineageChains,
+  isPlaceholderTitle,
   parsePromptIdInput,
-  stripTransferPrefix,
+  type ChainSearchMatchInfo,
   type ChatLineagePosition,
   type LineageChain,
   type LineageEdge,
@@ -18,7 +24,7 @@ import type { HandoffHistoryEntry } from './state';
 export const PROMPT_BASE_URL = 'https://aistudio.google.com/prompts';
 
 export function buildPromptHref(chatId: string): string {
-  return `${PROMPT_BASE_URL}/${encodeURIComponent(chatId)}`;
+  return `/prompts/${encodeURIComponent(chatId)}`;
 }
 
 export function formatTemplateLabel(template?: string): string {
@@ -59,8 +65,20 @@ export function formatRelativeTime(ts: number, now: number = Date.now()): string
 }
 
 function getDisplayTitle(rawTitle: string, chatId: string, renamePrefix?: string): string {
-  const clean = stripTransferPrefix(rawTitle, renamePrefix);
+  const clean = cleanDisplayTitle(rawTitle, renamePrefix);
   return clean || chatId;
+}
+
+function isPlainLeftClick(e: MouseEvent): boolean {
+  return e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;
+}
+
+function defaultNavigateToPrompt(chatId: string): void {
+  try {
+    location.assign(buildPromptHref(chatId));
+  } catch {
+    // ignore in restricted environments
+  }
 }
 
 function createPromptLink(
@@ -69,21 +87,29 @@ function createPromptLink(
   className: string,
   titleAttr: string,
   onNavigateClose: () => void,
+  onNavigate: ((chatId: string) => void) | undefined,
   ...children: Array<Node | string | null | undefined>
 ): HTMLAnchorElement {
   return h(
     'a',
     {
       href: buildPromptHref(chatId),
+      rel: 'noopener',
       className,
       title: titleAttr,
       onClick: (e: MouseEvent) => {
-        if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) {
+        if (!isPlainLeftClick(e)) {
           return;
         }
+        e.preventDefault();
         onNavigateClose();
         if (currentChatId && chatId === currentChatId) {
-          e.preventDefault();
+          return;
+        }
+        if (onNavigate) {
+          onNavigate(chatId);
+        } else {
+          defaultNavigateToPrompt(chatId);
         }
       },
     },
@@ -91,10 +117,22 @@ function createPromptLink(
   );
 }
 
+function findHistoryBrief(
+  history: readonly HandoffHistoryEntry[],
+  edge: LineageEdge | null
+): HandoffHistoryEntry | null {
+  if (!edge || !edge.historyId) return null;
+  return history.find((item) => item.id === edge.historyId) ?? null;
+}
+
 export interface LineagePopoverCallbacks {
   getStore: () => LineageStore;
   getCurrentChatId: () => string | null;
   getRenamePrefix: () => string;
+  getHistorySync?: () => HandoffHistoryEntry[];
+  getHistory?: () => Promise<HandoffHistoryEntry[]>;
+  onCopyBrief?: (text: string) => Promise<void> | void;
+  onNavigate?: (chatId: string) => void;
   onOpenFullMap: (chainRootId?: string) => void;
   mountFloatingPanel: (id: string, el: HTMLElement) => void;
   unmountFloatingPanel: (id: string) => void;
@@ -109,6 +147,7 @@ export class LineageQuickJumpPopover {
   private anchorEl: HTMLElement | null = null;
   private anchorWasConnected = false;
   private unbindDismiss: Array<() => void> = [];
+  private historyCache: HandoffHistoryEntry[] = [];
 
   constructor(cb: LineagePopoverCallbacks) {
     this.cb = cb;
@@ -143,11 +182,29 @@ export class LineageQuickJumpPopover {
     this.close();
     this.anchorEl = anchorEl;
     this.anchorWasConnected = anchorEl.isConnected;
+    if (this.cb.getHistorySync) {
+      this.historyCache = this.cb.getHistorySync();
+    }
+
     const el = this.buildPopover(pos, store, chatId);
     this.popoverEl = el;
     this.cb.mountFloatingPanel(POPOVER_PANEL_ID, el);
     this.positionToAnchor();
+    this.scrollActiveStepIntoView();
     this.bindDismissListeners();
+
+    if (this.cb.getHistory) {
+      const openedEl = el;
+      void this.cb.getHistory().then((entries) => {
+        if (this.popoverEl !== openedEl) return;
+        const prevSig = this.historyCache.map((hItem) => hItem.id).join(',');
+        const nextSig = entries.map((hItem) => hItem.id).join(',');
+        this.historyCache = entries;
+        if (prevSig !== nextSig) {
+          this.refresh();
+        }
+      });
+    }
   }
 
   refresh(): void {
@@ -163,10 +220,14 @@ export class LineageQuickJumpPopover {
       this.close();
       return;
     }
+    if (this.cb.getHistorySync) {
+      this.historyCache = this.cb.getHistorySync();
+    }
     const nextEl = this.buildPopover(pos, store, chatId);
     this.popoverEl = nextEl;
     this.cb.mountFloatingPanel(POPOVER_PANEL_ID, nextEl);
     this.positionToAnchor();
+    this.scrollActiveStepIntoView();
   }
 
   close(): void {
@@ -182,6 +243,18 @@ export class LineageQuickJumpPopover {
     this.anchorWasConnected = false;
   }
 
+  private scrollActiveStepIntoView(): void {
+    if (!this.popoverEl) return;
+    const activeItem = this.popoverEl.querySelector<HTMLElement>('.aispp-lineage-tl-item.is-current');
+    if (activeItem && typeof activeItem.scrollIntoView === 'function') {
+      try {
+        activeItem.scrollIntoView({ block: 'nearest' });
+      } catch {
+        // ignore in restricted environments
+      }
+    }
+  }
+
   private buildPopover(
     pos: ChatLineagePosition,
     store: LineageStore,
@@ -189,11 +262,15 @@ export class LineageQuickJumpPopover {
   ): HTMLDivElement {
     const renamePrefix = this.cb.getRenamePrefix();
     const closeSelf = () => this.close();
+    const navigate = this.cb.onNavigate;
 
     const chains = getLineageChains(store);
-    const matchingChain = chains.find((c) => c.nodeIds.includes(currentChatId));
+    const matchingChain = chains.find((c) => c.nodeIds.includes(currentChatId)) ?? null;
     const branchSuffix =
       matchingChain && matchingChain.branchCount > 0 ? ` · ⑂ ${matchingChain.branchCount}` : '';
+    const customChainName = matchingChain
+      ? store.chainNames?.[matchingChain.rootNode.id]?.trim() || ''
+      : '';
 
     const header = h(
       'div',
@@ -222,8 +299,18 @@ export class LineageQuickJumpPopover {
       )
     );
 
+    const chainNameRow = customChainName
+      ? h(
+          'div',
+          { className: 'aispp-lineage-pop-chain-name', title: customChainName },
+          customChainName
+        )
+      : null;
+
     const jumpButtons: HTMLElement[] = [];
     const primaryParent = pos.parents[0] ?? null;
+    const primaryChild = pos.children[0] ?? null;
+
     if (primaryParent) {
       jumpButtons.push(
         createPromptLink(
@@ -232,7 +319,36 @@ export class LineageQuickJumpPopover {
           'aispp-lineage-jump-btn',
           `Go to previous: ${getDisplayTitle(primaryParent.title, primaryParent.id, renamePrefix)}`,
           closeSelf,
-          '← Previous'
+          navigate,
+          '← Prev'
+        )
+      );
+    }
+
+    if (primaryChild) {
+      jumpButtons.push(
+        createPromptLink(
+          primaryChild.id,
+          currentChatId,
+          `aispp-lineage-jump-btn${pos.latestDescendant?.id === primaryChild.id ? ' is-accent' : ''}`,
+          `Go to next: ${getDisplayTitle(primaryChild.title, primaryChild.id, renamePrefix)}`,
+          closeSelf,
+          navigate,
+          'Next →'
+        )
+      );
+    }
+
+    if (pos.latestDescendant && pos.latestDescendant.id !== primaryChild?.id) {
+      jumpButtons.push(
+        createPromptLink(
+          pos.latestDescendant.id,
+          currentChatId,
+          'aispp-lineage-jump-btn is-accent',
+          `Jump to latest: ${getDisplayTitle(pos.latestDescendant.title, pos.latestDescendant.id, renamePrefix)}`,
+          closeSelf,
+          navigate,
+          '↗ Latest'
         )
       );
     }
@@ -245,95 +361,112 @@ export class LineageQuickJumpPopover {
           'aispp-lineage-jump-btn',
           `Go to OG Root: ${getDisplayTitle(pos.rootNode.title, pos.rootNode.id, renamePrefix)}`,
           closeSelf,
-          '↖ OG Root'
+          navigate,
+          '↖ OG'
         )
       );
     }
 
-    if (pos.latestDescendant) {
-      jumpButtons.push(
-        createPromptLink(
-          pos.latestDescendant.id,
-          currentChatId,
-          'aispp-lineage-jump-btn is-accent',
-          `Jump to latest: ${getDisplayTitle(pos.latestDescendant.title, pos.latestDescendant.id, renamePrefix)}`,
-          closeSelf,
-          '↗ Jump to Latest'
-        )
-      );
-    }
-
-    const sections: Array<HTMLElement | null> = [];
-
-    if (jumpButtons.length > 0) {
-      sections.push(h('div', { className: 'aispp-lineage-jump-strip' }, jumpButtons));
-    }
-
-    if (pos.parents.length > 0) {
-      const parentRows = pos.parents.map((parent) => {
-        const edge = pos.parentEdges.find((e) => e.fromId === parent.id);
-        const displayTitle = getDisplayTitle(parent.title, parent.id, renamePrefix);
-        return createPromptLink(
-          parent.id,
-          currentChatId,
-          'aispp-lineage-pop-row',
-          displayTitle,
-          closeSelf,
-          h('span', { className: 'aispp-lineage-pop-row-title' }, displayTitle),
-          h(
-            'span',
-            { className: 'aispp-lineage-pop-row-meta' },
-            formatRelativeTime(edge?.createdAt ?? parent.updatedAt)
-          )
+    const timelineItems: HTMLElement[] = [];
+    if (matchingChain) {
+      const steps = flattenChainSteps(matchingChain);
+      const isBranched = matchingChain.branchCount > 0;
+      for (const step of steps) {
+        const isCurrent = step.node.id === currentChatId;
+        const displayTitle = getDisplayTitle(step.node.title, step.node.id, renamePrefix);
+        const savedBrief = findHistoryBrief(this.historyCache, step.edgeFromParent);
+        const relTime = formatRelativeTime(
+          step.edgeFromParent?.createdAt ?? step.node.updatedAt
         );
-      });
-      sections.push(
-        h(
-          'div',
-          { className: 'aispp-lineage-pop-section' },
-          h('div', { className: 'aispp-lineage-pop-section-label' }, 'Came from'),
-          h('div', { className: 'aispp-lineage-pop-list' }, parentRows)
-        )
-      );
-    }
 
-    if (pos.children.length > 0) {
-      const childRows = pos.children.map((child) => {
-        const edge = pos.childEdges.find((e) => e.toId === child.id);
-        const displayTitle = getDisplayTitle(child.title, child.id, renamePrefix);
-        return createPromptLink(
-          child.id,
-          currentChatId,
-          'aispp-lineage-pop-row',
-          displayTitle,
-          closeSelf,
-          h('span', { className: 'aispp-lineage-pop-row-title' }, displayTitle),
+        const microPills: HTMLElement[] = [];
+        if (step.isRoot) {
+          microPills.push(h('span', { className: 'aispp-lineage-pill is-og is-micro' }, 'OG'));
+        }
+        if (isCurrent) {
+          microPills.push(
+            h('span', { className: 'aispp-lineage-pill is-here is-micro' }, 'You are here')
+          );
+        }
+        if (step.isLatestInChain) {
+          microPills.push(
+            h('span', { className: 'aispp-lineage-pill is-latest is-micro' }, 'Latest')
+          );
+        }
+
+        const copyBtn = savedBrief
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'aispp-lineage-tl-copy',
+                title: 'Copy handoff brief',
+                'aria-label': `Copy handoff brief for step #${step.stepNumber}`,
+                onClick: (e: MouseEvent) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void this.cb.onCopyBrief?.(savedBrief.text);
+                },
+              },
+              'Copy'
+            )
+          : null;
+
+        const indentPx = isBranched ? Math.min(3, Math.max(0, step.depth - 1)) * 10 : 0;
+
+        timelineItems.push(
           h(
-            'span',
-            { className: 'aispp-lineage-pop-row-right' },
-            edge?.template
-              ? h('span', { className: 'aispp-lineage-mini-tag' }, formatTemplateLabel(edge.template))
-              : null,
+            'div',
+            {
+              className: `aispp-lineage-tl-item${isCurrent ? ' is-current' : ''}`,
+              role: 'listitem',
+              dataset: { promptId: step.node.id },
+              style: indentPx > 0 ? { paddingLeft: `${indentPx}px` } : undefined,
+            },
             h(
-              'span',
-              { className: 'aispp-lineage-pop-row-meta' },
-              formatRelativeTime(edge?.createdAt ?? child.createdAt)
+              'div',
+              { className: 'aispp-lineage-tl-rail', 'aria-hidden': 'true' },
+              h('span', { className: `aispp-lineage-tl-dot${isCurrent ? ' is-current' : ''}` })
+            ),
+            h(
+              'div',
+              { className: 'aispp-lineage-tl-content' },
+              h(
+                'div',
+                { className: 'aispp-lineage-tl-top' },
+                h('span', { className: 'aispp-lineage-step-badge is-mini' }, `#${step.stepNumber}`),
+                createPromptLink(
+                  step.node.id,
+                  currentChatId,
+                  'aispp-lineage-tl-link',
+                  displayTitle,
+                  closeSelf,
+                  navigate,
+                  displayTitle
+                ),
+                h(
+                  'span',
+                  { className: 'aispp-lineage-tl-right' },
+                  relTime
+                    ? h('span', { className: 'aispp-lineage-pop-row-meta' }, relTime)
+                    : null,
+                  copyBtn
+                )
+              ),
+              microPills.length > 0
+                ? h('div', { className: 'aispp-lineage-tl-pills' }, microPills)
+                : null,
+              step.node.note
+                ? h(
+                    'div',
+                    { className: 'aispp-lineage-tl-note', title: step.node.note },
+                    `📝 ${step.node.note}`
+                  )
+                : null
             )
           )
         );
-      });
-      sections.push(
-        h(
-          'div',
-          { className: 'aispp-lineage-pop-section' },
-          h(
-            'div',
-            { className: 'aispp-lineage-pop-section-label' },
-            `Transferred to (${pos.children.length})`
-          ),
-          h('div', { className: 'aispp-lineage-pop-list' }, childRows)
-        )
-      );
+      }
     }
 
     return h(
@@ -344,7 +477,21 @@ export class LineageQuickJumpPopover {
         'aria-label': 'Chat Lineage Quick Jump',
       },
       header,
-      ...sections
+      chainNameRow,
+      jumpButtons.length > 0
+        ? h('div', { className: 'aispp-lineage-jump-strip' }, jumpButtons)
+        : null,
+      timelineItems.length > 0
+        ? h(
+            'div',
+            {
+              className: 'aispp-lineage-timeline',
+              role: 'list',
+              'aria-label': 'Active chat chain timeline',
+            },
+            timelineItems
+          )
+        : null
     );
   }
 
@@ -357,8 +504,8 @@ export class LineageQuickJumpPopover {
     const anchor = this.anchorEl.getBoundingClientRect();
     const popRect = this.popoverEl.getBoundingClientRect();
     const viewport = getViewportSize();
-    const popW = popRect.width || 320;
-    const popH = popRect.height || 180;
+    const popW = popRect.width || 368;
+    const popH = popRect.height || 260;
     const pad = 10;
 
     let left = anchor.left + anchor.width / 2 - popW / 2;
@@ -429,6 +576,9 @@ export interface LineageMapModalCallbacks {
   }) => Promise<{ ok: boolean; error?: string }>;
   onRemoveEdge: (fromId: string, toId: string) => Promise<void>;
   onRemoveNode: (chatId: string) => Promise<void>;
+  onRenameChain?: (rootId: string, name: string) => Promise<void> | void;
+  onSetNodeNote?: (promptId: string, note: string) => Promise<void> | void;
+  onNavigate?: (chatId: string) => void;
   onCopyBrief: (text: string) => Promise<void>;
   mountDialog: (id: string, dialogEl: HTMLDialogElement) => void;
   unmountDialog: (id: string) => void;
@@ -458,6 +608,9 @@ export class LineageMapModal {
   private selectedChainRootId: string | null = null;
   private linkPanelOpen = false;
   private confirmingRootDeleteId: string | null = null;
+  private renamingChainRootId: string | null = null;
+  private editingNoteNodeId: string | null = null;
+  private expandedBriefNodeIds = new Set<string>();
   private historyCache: HandoffHistoryEntry[] = [];
 
   constructor(cb: LineageMapModalCallbacks) {
@@ -474,6 +627,9 @@ export class LineageMapModal {
 
     this.historyCache = await this.cb.getHistory();
     this.confirmingRootDeleteId = null;
+    this.renamingChainRootId = null;
+    this.editingNoteNodeId = null;
+    this.expandedBriefNodeIds.clear();
     this.searchQuery = '';
     if (this.searchInputEl) this.searchInputEl.value = '';
     this.setLinkPanelOpen(false);
@@ -527,6 +683,9 @@ export class LineageMapModal {
     this.canvasEl = null;
     this.mainGridEl = null;
     this.emptyStateEl = null;
+    this.renamingChainRootId = null;
+    this.editingNoteNodeId = null;
+    this.expandedBriefNodeIds.clear();
   }
 
   private ensureDialog(): void {
@@ -538,8 +697,8 @@ export class LineageMapModal {
     this.searchInputEl = h('input', {
       type: 'search',
       className: 'aispp-input aispp-lineage-search',
-      placeholder: 'Filter chains or chats…',
-      'aria-label': 'Filter lineage chains and chats',
+      placeholder: 'Filter chains, titles, notes, or briefs...',
+      'aria-label': 'Filter chains, titles, notes, or briefs',
       onInput: () => {
         this.searchQuery = (this.searchInputEl?.value ?? '').trim().toLowerCase();
         this.render();
@@ -635,7 +794,7 @@ export class LineageMapModal {
       }
       if (urlInput) urlInput.value = buildPromptHref(curId);
       if (titleInput && !titleInput.value.trim()) {
-        const clean = stripTransferPrefix(this.cb.getCurrentChatTitle(), this.cb.getRenamePrefix());
+        const clean = cleanDisplayTitle(this.cb.getCurrentChatTitle(), this.cb.getRenamePrefix());
         if (clean && clean !== curId) {
           titleInput.value = clean;
         }
@@ -791,6 +950,22 @@ export class LineageMapModal {
     this.linkErrorEl.hidden = false;
   }
 
+  private buildHistoryByPromptId(store: LineageStore): Map<string, string> {
+    const map = new Map<string, string>();
+    for (const edge of store.edges) {
+      const saved = findHistoryBrief(this.historyCache, edge);
+      if (saved && saved.text) {
+        map.set(edge.toId, saved.text);
+        map.set(saved.id, saved.text);
+      } else if (edge.briefPreview) {
+        if (!map.has(edge.toId)) {
+          map.set(edge.toId, edge.briefPreview);
+        }
+      }
+    }
+    return map;
+  }
+
   private async handleManualLinkSubmit(): Promise<void> {
     this.clearLinkError();
     const rawParent = this.parentUrlInput?.value ?? '';
@@ -858,15 +1033,25 @@ export class LineageMapModal {
 
     const query = this.searchQuery;
     const renamePrefix = this.cb.getRenamePrefix();
-    const filteredChains = query
-      ? allChains.filter((chain) =>
-          chain.nodeIds.some((id) => {
-            const node = store.nodes[id];
-            const title = node ? getDisplayTitle(node.title, id, renamePrefix).toLowerCase() : '';
-            return title.includes(query) || id.toLowerCase().includes(query);
-          })
-        )
-      : allChains;
+    const historyByPromptId = this.buildHistoryByPromptId(store);
+
+    const filteredChains = filterChains(
+      allChains,
+      store,
+      query,
+      historyByPromptId,
+      renamePrefix
+    );
+
+    const matchByRootId = new Map<string, ChainSearchMatchInfo>();
+    if (query) {
+      for (const chain of filteredChains) {
+        matchByRootId.set(
+          chain.rootNode.id,
+          analyzeChainSearchMatch(chain, store, query, historyByPromptId, renamePrefix)
+        );
+      }
+    }
 
     if (
       filteredChains.length > 0 &&
@@ -875,15 +1060,21 @@ export class LineageMapModal {
       this.selectedChainRootId = filteredChains[0].rootNode.id;
     }
 
-    this.renderSidebar(filteredChains, renamePrefix);
+    this.renderSidebar(filteredChains, store, renamePrefix, matchByRootId);
     const activeChain =
       filteredChains.find((c) => c.rootNode.id === this.selectedChainRootId) ??
       filteredChains[0] ??
       null;
-    this.renderCanvas(activeChain, renamePrefix, query);
+    const activeMatch = activeChain ? (matchByRootId.get(activeChain.rootNode.id) ?? null) : null;
+    this.renderCanvas(activeChain, store, renamePrefix, query, activeMatch);
   }
 
-  private renderSidebar(chains: LineageChain[], renamePrefix: string): void {
+  private renderSidebar(
+    chains: LineageChain[],
+    store: LineageStore,
+    renamePrefix: string,
+    matchByRootId: Map<string, ChainSearchMatchInfo>
+  ): void {
     if (!this.sidebarListEl) return;
     clearChildren(this.sidebarListEl);
 
@@ -899,18 +1090,32 @@ export class LineageMapModal {
     for (const chain of chains) {
       const isSelected = chain.rootNode.id === this.selectedChainRootId;
       const hasCurrent = Boolean(currentChatId && chain.nodeIds.includes(currentChatId));
-      const rootTitle = getDisplayTitle(chain.rootNode.title, chain.rootNode.id, renamePrefix);
+      const displayTitle = getChainDisplayTitle(chain, store, renamePrefix);
+      const ogClean = cleanDisplayTitle(chain.rootNode.title, renamePrefix);
+      const showOgSubtitle =
+        Boolean(ogClean) &&
+        !isPlaceholderTitle(ogClean, chain.rootNode.id) &&
+        ogClean.toLowerCase() !== displayTitle.toLowerCase();
+      const matchInfo = matchByRootId.get(chain.rootNode.id);
+      const chatLabel = chain.totalNodes === 1 ? '1 chat' : `${chain.totalNodes} chats`;
 
       const item = h(
-        'button',
+        'a',
         {
-          type: 'button',
+          href: buildPromptHref(chain.latestNodeId),
+          rel: 'noopener',
           role: 'option',
           'aria-selected': String(isSelected),
           className: `aispp-lineage-chain-item${isSelected ? ' is-selected' : ''}${hasCurrent ? ' has-current' : ''}`,
-          onClick: () => {
+          onClick: (e: MouseEvent) => {
+            if (!isPlainLeftClick(e)) {
+              return;
+            }
+            e.preventDefault();
             this.selectedChainRootId = chain.rootNode.id;
             this.confirmingRootDeleteId = null;
+            this.renamingChainRootId = null;
+            this.editingNoteNodeId = null;
             this.render();
           },
         },
@@ -924,17 +1129,31 @@ export class LineageMapModal {
                 'aria-hidden': 'true',
               })
             : null,
-          h('span', { className: 'aispp-lineage-chain-title', title: rootTitle }, rootTitle)
+          h('span', { className: 'aispp-lineage-chain-title', title: displayTitle }, displayTitle)
         ),
+        showOgSubtitle
+          ? h(
+              'div',
+              { className: 'aispp-lineage-chain-subtitle', title: `OG: ${ogClean}` },
+              `OG: ${ogClean}`
+            )
+          : null,
         h(
           'div',
           { className: 'aispp-lineage-chain-meta' },
-          h('span', { className: 'aispp-lineage-meta-pill' }, `${chain.totalNodes} chats`),
+          h('span', { className: 'aispp-lineage-meta-pill' }, chatLabel),
           chain.branchCount > 0
             ? h(
                 'span',
                 { className: 'aispp-lineage-meta-pill is-branch' },
                 `⑂ ${chain.branchCount} branches`
+              )
+            : null,
+          matchInfo?.matchedBrief
+            ? h(
+                'span',
+                { className: 'aispp-lineage-meta-pill is-brief-match' },
+                'Brief match'
               )
             : null,
           h(
@@ -950,8 +1169,10 @@ export class LineageMapModal {
 
   private renderCanvas(
     chain: LineageChain | null,
+    store: LineageStore,
     renamePrefix: string,
-    searchQuery: string
+    searchQuery: string,
+    matchInfo: ChainSearchMatchInfo | null
   ): void {
     if (!this.canvasEl) return;
     clearChildren(this.canvasEl);
@@ -963,31 +1184,162 @@ export class LineageMapModal {
       return;
     }
 
+    const displayTitle = getChainDisplayTitle(chain, store, renamePrefix);
+    const customName = store.chainNames?.[chain.rootNode.id] ?? '';
+    const isRenaming = this.renamingChainRootId === chain.rootNode.id;
+
+    let renameInputToFocus: HTMLInputElement | null = null;
+    let canvasHeader: HTMLElement;
+
+    if (isRenaming) {
+      const renameInput = h('input', {
+        type: 'text',
+        className: 'aispp-input aispp-lineage-rename-input',
+        value: customName || displayTitle,
+        placeholder: 'Custom chain name (leave empty to reset)',
+        'aria-label': 'Custom chain name',
+        onKeydown: (e: KeyboardEvent) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            void commitRename();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            this.renamingChainRootId = null;
+            this.render();
+          }
+        },
+      });
+      renameInputToFocus = renameInput;
+
+      const commitRename = async () => {
+        const nextVal = renameInput.value;
+        this.renamingChainRootId = null;
+        if (this.cb.onRenameChain) {
+          await this.cb.onRenameChain(chain.rootNode.id, nextVal);
+        }
+        this.render();
+      };
+
+      canvasHeader = h(
+        'div',
+        { className: 'aispp-lineage-canvas-head is-editing' },
+        renameInput,
+        h(
+          'div',
+          { className: 'aispp-lineage-inline-actions' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'aispp-btn aispp-btn-sm aispp-btn-primary',
+              onClick: () => {
+                void commitRename();
+              },
+            },
+            'Save'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'aispp-btn aispp-btn-sm',
+              onClick: () => {
+                this.renamingChainRootId = null;
+                this.render();
+              },
+            },
+            'Cancel'
+          )
+        )
+      );
+    } else {
+      canvasHeader = h(
+        'div',
+        { className: 'aispp-lineage-canvas-head' },
+        h(
+          'div',
+          { className: 'aispp-lineage-canvas-title-wrap' },
+          h('h3', { className: 'aispp-lineage-canvas-title', title: displayTitle }, displayTitle),
+          customName
+            ? h('span', { className: 'aispp-lineage-meta-pill is-custom-name' }, 'Renamed')
+            : null
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'aispp-btn aispp-btn-sm',
+            title: 'Rename this chain (empty resets to automatic latest title)',
+            onClick: () => {
+              this.renamingChainRootId = chain.rootNode.id;
+              this.editingNoteNodeId = null;
+              this.render();
+            },
+          },
+          '✏️ Rename'
+        )
+      );
+    }
+
+    this.canvasEl.appendChild(canvasHeader);
+
+    const stepNumberByNodeId = new Map<string, number>();
+    for (const step of flattenChainSteps(chain)) {
+      stepNumberByNodeId.set(step.node.id, step.stepNumber);
+    }
+
+    let noteInputToFocus: HTMLInputElement | null = null;
     const treeWrap = h('div', { className: 'aispp-lineage-tree' });
     for (const rootTree of chain.roots) {
-      treeWrap.appendChild(this.renderTreeNode(rootTree, renamePrefix, searchQuery));
+      treeWrap.appendChild(
+        this.renderTreeNode(
+          rootTree,
+          renamePrefix,
+          searchQuery,
+          stepNumberByNodeId,
+          matchInfo,
+          (el) => {
+            noteInputToFocus = el;
+          }
+        )
+      );
     }
     this.canvasEl.appendChild(treeWrap);
+
+    if (renameInputToFocus) {
+      renameInputToFocus.focus();
+      renameInputToFocus.select();
+    } else if (noteInputToFocus) {
+      (noteInputToFocus as HTMLInputElement).focus();
+      (noteInputToFocus as HTMLInputElement).select();
+    }
   }
 
   private findSavedBrief(edge: LineageEdge | null): HandoffHistoryEntry | null {
-    if (!edge || !edge.historyId) return null;
-    return this.historyCache.find((item) => item.id === edge.historyId) ?? null;
+    return findHistoryBrief(this.historyCache, edge);
   }
 
   private renderTreeNode(
     treeNode: LineageTreeNode,
     renamePrefix: string,
-    searchQuery: string
+    searchQuery: string,
+    stepNumberByNodeId: Map<string, number>,
+    matchInfo: ChainSearchMatchInfo | null,
+    onNoteInputMounted: (input: HTMLInputElement) => void
   ): HTMLElement {
     const { node, edgeFromParent, children, isRoot, isLatestInChain } = treeNode;
     const currentChatId = this.cb.getCurrentChatId();
     const isCurrent = Boolean(currentChatId && node.id === currentChatId);
     const displayTitle = getDisplayTitle(node.title, node.id, renamePrefix);
+    const stepNumber = stepNumberByNodeId.get(node.id) ?? treeNode.depth;
+    const isBriefMatch = Boolean(searchQuery && matchInfo?.briefMatchedNodeIds.has(node.id));
     const isMatch =
       Boolean(searchQuery) &&
-      (displayTitle.toLowerCase().includes(searchQuery) ||
-        node.id.toLowerCase().includes(searchQuery));
+      (Boolean(matchInfo?.matchedNodeIds.has(node.id)) ||
+        displayTitle.toLowerCase().includes(searchQuery) ||
+        node.id.toLowerCase().includes(searchQuery) ||
+        Boolean(node.note && node.note.toLowerCase().includes(searchQuery)));
 
     const pills: HTMLElement[] = [];
     if (isRoot) {
@@ -1001,6 +1353,9 @@ export class LineageMapModal {
     }
     if (children.length > 0) {
       pills.push(h('span', { className: 'aispp-lineage-pill is-transferred' }, 'Transferred'));
+    }
+    if (isBriefMatch) {
+      pills.push(h('span', { className: 'aispp-lineage-pill is-brief-match' }, 'Brief match'));
     }
 
     const metaParts: Array<HTMLElement | string | null> = [
@@ -1026,6 +1381,8 @@ export class LineageMapModal {
     }
 
     const savedBrief = this.findSavedBrief(edgeFromParent);
+    const isPreviewOpen = Boolean(savedBrief && this.expandedBriefNodeIds.has(node.id));
+    const isEditingNote = this.editingNoteNodeId === node.id;
     const isConfirmingRoot = isRoot && this.confirmingRootDeleteId === node.id;
 
     const actions: HTMLElement[] = [
@@ -1035,12 +1392,44 @@ export class LineageMapModal {
         'aispp-btn aispp-btn-sm aispp-lineage-open-link',
         `Open ${displayTitle}`,
         () => this.close(),
+        this.cb.onNavigate,
         'Open'
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: `aispp-btn aispp-btn-sm${isEditingNote ? ' aispp-btn-primary' : ''}`,
+          title: node.note ? 'Edit step milestone note' : 'Add step milestone note',
+          onClick: () => {
+            this.editingNoteNodeId = isEditingNote ? null : node.id;
+            this.renamingChainRootId = null;
+            this.render();
+          },
+        },
+        '📝 Note'
       ),
     ];
 
     if (savedBrief) {
       actions.push(
+        h(
+          'button',
+          {
+            type: 'button',
+            className: `aispp-btn aispp-btn-sm${isPreviewOpen ? ' aispp-btn-primary' : ''}`,
+            'aria-expanded': String(isPreviewOpen),
+            onClick: () => {
+              if (this.expandedBriefNodeIds.has(node.id)) {
+                this.expandedBriefNodeIds.delete(node.id);
+              } else {
+                this.expandedBriefNodeIds.add(node.id);
+              }
+              this.render();
+            },
+          },
+          isPreviewOpen ? 'Hide Brief' : 'Preview Brief'
+        ),
         h(
           'button',
           {
@@ -1084,30 +1473,139 @@ export class LineageMapModal {
       )
     );
 
+    let noteSection: HTMLElement | null = null;
+    if (isEditingNote) {
+      const noteInput = h('input', {
+        type: 'text',
+        className: 'aispp-input aispp-lineage-note-input',
+        value: node.note ?? '',
+        placeholder: '1-line milestone note (leave empty to clear)...',
+        'aria-label': `Milestone note for step #${stepNumber}`,
+        onKeydown: (e: KeyboardEvent) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            void commitNote();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            this.editingNoteNodeId = null;
+            this.render();
+          }
+        },
+      });
+      onNoteInputMounted(noteInput);
+
+      const commitNote = async () => {
+        const nextNote = noteInput.value;
+        this.editingNoteNodeId = null;
+        if (this.cb.onSetNodeNote) {
+          await this.cb.onSetNodeNote(node.id, nextNote);
+        }
+        this.render();
+      };
+
+      noteSection = h(
+        'div',
+        { className: 'aispp-lineage-note-editor' },
+        noteInput,
+        h(
+          'div',
+          { className: 'aispp-lineage-inline-actions' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'aispp-btn aispp-btn-sm aispp-btn-primary',
+              onClick: () => {
+                void commitNote();
+              },
+            },
+            'Save'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'aispp-btn aispp-btn-sm',
+              onClick: () => {
+                this.editingNoteNodeId = null;
+                this.render();
+              },
+            },
+            'Cancel'
+          )
+        )
+      );
+    } else if (node.note) {
+      noteSection = h(
+        'div',
+        { className: 'aispp-lineage-node-note', title: node.note },
+        `📝 ${node.note}`
+      );
+    }
+
+    const briefPreviewPanel =
+      savedBrief && isPreviewOpen
+        ? h(
+            'div',
+            { className: 'aispp-lineage-brief-preview' },
+            h(
+              'div',
+              { className: 'aispp-lineage-brief-preview-head' },
+              h(
+                'span',
+                { className: 'aispp-lineage-brief-preview-meta' },
+                `Handoff Brief · ${savedBrief.text.length.toLocaleString()} chars`
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'aispp-btn aispp-btn-sm',
+                  onClick: () => {
+                    void this.cb.onCopyBrief(savedBrief.text);
+                  },
+                },
+                'Copy'
+              )
+            ),
+            h('pre', { className: 'aispp-lineage-brief-body' }, savedBrief.text)
+          )
+        : null;
+
     const card = h(
       'div',
       {
         className: `aispp-lineage-node-card${isCurrent ? ' is-current' : ''}${isMatch ? ' is-match' : ''}`,
+        dataset: { promptId: node.id },
       },
       h(
         'div',
         { className: 'aispp-lineage-node-top' },
-        createPromptLink(
-          node.id,
-          currentChatId,
-          'aispp-lineage-node-title',
-          displayTitle,
-          () => this.close(),
-          displayTitle
+        h(
+          'div',
+          { className: 'aispp-lineage-node-heading' },
+          h('span', { className: 'aispp-lineage-step-badge' }, `#${stepNumber}`),
+          createPromptLink(
+            node.id,
+            currentChatId,
+            'aispp-lineage-node-title',
+            displayTitle,
+            () => this.close(),
+            this.cb.onNavigate,
+            displayTitle
+          )
         ),
         pills.length > 0 ? h('div', { className: 'aispp-lineage-node-pills' }, pills) : null
       ),
+      noteSection,
       h(
         'div',
         { className: 'aispp-lineage-node-bottom' },
         h('div', { className: 'aispp-lineage-node-meta' }, ...metaParts),
         h('div', { className: 'aispp-lineage-node-actions' }, actions)
-      )
+      ),
+      briefPreviewPanel
     );
 
     const childrenContainer =
@@ -1115,7 +1613,16 @@ export class LineageMapModal {
         ? h(
             'div',
             { className: 'aispp-lineage-children' },
-            children.map((child) => this.renderTreeNode(child, renamePrefix, searchQuery))
+            children.map((child) =>
+              this.renderTreeNode(
+                child,
+                renamePrefix,
+                searchQuery,
+                stepNumberByNodeId,
+                matchInfo,
+                onNoteInputMounted
+              )
+            )
           )
         : null;
 

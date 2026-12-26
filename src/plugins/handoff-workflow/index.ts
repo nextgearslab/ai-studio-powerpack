@@ -22,8 +22,10 @@ import {
   normalizeLineageStore,
   removeEdge,
   removeNode,
+  setChainName,
+  setNodeNote,
   stripTransferPrefix,
-  updateNodeTitle,
+  syncNodeTitle,
   type LineageStore,
   type PendingLineageLink,
 } from './lineage';
@@ -235,6 +237,7 @@ class HandoffWorkflowController {
   private selectedTemplate: HandoffTemplateId = 'universal';
 
   private lineageStore: LineageStore = createEmptyLineageStore();
+  private historyCache: HandoffHistoryEntry[] = [];
   private lineagePopover: LineageQuickJumpPopover | null = null;
   private lineageMapModal: LineageMapModal | null = null;
   private historyOrganizer: HistoryPageOrganizer | null = null;
@@ -325,11 +328,24 @@ class HandoffWorkflowController {
     this.lineageStore = normalizeLineageStore(
       await ctx.storage.getData<LineageStore>(LINEAGE_DATA_KEY, createEmptyLineageStore())
     );
+    this.historyCache = await loadHandoffHistory(ctx.storage);
+
+    const copyBriefWithToast = async (text: string) => {
+      const ok = await copyTextBestEffort(text);
+      ctx.ui.toast(
+        ok ? 'Copied handoff brief to clipboard' : 'Clipboard copy unavailable',
+        { level: ok ? 'info' : 'warn', durationMs: 2200 }
+      );
+    };
 
     this.lineagePopover = new LineageQuickJumpPopover({
       getStore: () => this.lineageStore,
       getCurrentChatId: () => this.getCurrentPromptId(),
       getRenamePrefix: () => this.settings.renamePrefix,
+      getHistorySync: () => this.historyCache,
+      getHistory: () => loadHandoffHistory(ctx.storage),
+      onCopyBrief: copyBriefWithToast,
+      onNavigate: (chatId) => this.navigateToPrompt(chatId),
       onOpenFullMap: (rootId) => {
         void this.openLineageMap(rootId);
       },
@@ -347,13 +363,10 @@ class HandoffWorkflowController {
       onManualLink: async (params) => this.handleManualLineageLink(params),
       onRemoveEdge: async (fromId, toId) => this.handleRemoveLineageEdge(fromId, toId),
       onRemoveNode: async (chatId) => this.handleRemoveLineageNode(chatId),
-      onCopyBrief: async (text) => {
-        const ok = await copyTextBestEffort(text);
-        ctx.ui.toast(
-          ok ? 'Copied handoff brief to clipboard' : 'Clipboard copy unavailable',
-          { level: ok ? 'info' : 'warn', durationMs: 2200 }
-        );
-      },
+      onRenameChain: async (rootId, name) => this.handleRenameLineageChain(rootId, name),
+      onSetNodeNote: async (promptId, note) => this.handleSetLineageNodeNote(promptId, note),
+      onNavigate: (chatId) => this.navigateToPrompt(chatId),
+      onCopyBrief: copyBriefWithToast,
       mountDialog: (id, dlg) => ctx.ui.mountDialog(id, dlg),
       unmountDialog: (id) => ctx.ui.unmountDialog(id),
       timers: ctx.timers,
@@ -389,6 +402,11 @@ class HandoffWorkflowController {
             this.rpcCapturedRawText = extracted;
           }
         }
+        const genChatId = this.getCurrentPromptId();
+        if (genChatId && this.lineageStore.nodes[genChatId]) {
+          void this.syncCurrentChatTitleToLineage();
+          this.scheduleDelayedTitleSync(genChatId, 2000);
+        }
         return;
       }
 
@@ -404,8 +422,11 @@ class HandoffWorkflowController {
           this.sawSaveAfterGenerate = true;
           this.saveWaitResolve?.('saved');
         }
-        if (this.sawNewChatForPendingLink && this.getCurrentPromptId()) {
+        const curChatId = this.getCurrentPromptId();
+        if (this.sawNewChatForPendingLink && curChatId) {
           void this.handlePromptRouteSettled();
+        } else if (curChatId && this.lineageStore.nodes[curChatId]) {
+          void this.syncCurrentChatTitleToLineage();
         }
       }
     });
@@ -432,9 +453,13 @@ class HandoffWorkflowController {
     });
 
     // Keep history list fresh if open across tabs
-    ctx.storage.onDataChange<HandoffHistoryEntry[]>('history', () => {
+    ctx.storage.onDataChange<HandoffHistoryEntry[]>('history', (next) => {
+      this.historyCache = Array.isArray(next) ? next : [];
       if (this.dialogEl?.open) {
         void this.renderHistoryList();
+      }
+      if (this.lineagePopover?.isOpen()) {
+        this.lineagePopover.refresh();
       }
       if (this.lineageMapModal?.isOpen()) {
         void this.lineageMapModal.refresh();
@@ -550,6 +575,7 @@ class HandoffWorkflowController {
     this.lineagePopover = null;
     this.lineageMapModal?.dispose();
     this.lineageMapModal = null;
+    this.historyCache = [];
 
     if (this.ctx) {
       this.ctx.ui.setPillBadge(LINEAGE_BADGE_ID, null);
@@ -2922,7 +2948,8 @@ class HandoffWorkflowController {
         sourceTitle: run.sourceTitle,
         templateId: run.templateId,
       };
-      await appendHandoffHistory(ctx.storage, historyEntry);
+      const updatedHistory = await appendHandoffHistory(ctx.storage, historyEntry);
+      this.historyCache = updatedHistory;
       if (signal.aborted) return;
 
       // Step 4: Wait for AI Studio Drive autosave (UpdatePrompt) before navigating away
@@ -2953,6 +2980,7 @@ class HandoffWorkflowController {
 
       if (run.sourceId) {
         const now = Date.now();
+        const trimmedNote = run.customNote.replace(/\r?\n+/g, ' ').trim();
         const pendingLink: PendingLineageLink = {
           fromId: run.sourceId,
           fromTitle: run.sourceCleanTitle || run.sourceTitle,
@@ -2963,6 +2991,7 @@ class HandoffWorkflowController {
           briefPreview: brief.replace(/\s+/g, ' ').trim().slice(0, 160),
           promptFingerprint: computePromptFingerprint(brief),
           historyId: historyEntry.id,
+          ...(trimmedNote ? { note: trimmedNote } : {}),
         };
         await ctx.storage.setData(PENDING_LINEAGE_KEY, pendingLink);
       }
@@ -3101,6 +3130,19 @@ class HandoffWorkflowController {
     return extractPromptIdFromUrl(location.href);
   }
 
+  private navigateToPrompt(chatId: string): void {
+    const ctx = this.ctx;
+    if (ctx && typeof ctx.adapter.actions.navigateToPrompt === 'function') {
+      ctx.adapter.actions.navigateToPrompt(chatId);
+      return;
+    }
+    try {
+      location.assign(`/prompts/${encodeURIComponent(chatId)}`);
+    } catch {
+      // ignore in restricted environments
+    }
+  }
+
   private syncLineageEntryButton(): void {
     if (!this.lineageMapEntryBtn) return;
     const chains = getLineageChains(this.lineageStore);
@@ -3168,6 +3210,10 @@ class HandoffWorkflowController {
   private async handlePromptRouteSettled(): Promise<void> {
     await this.tryCommitPendingLineageLink();
     await this.syncCurrentChatTitleToLineage();
+    const chatId = this.getCurrentPromptId();
+    if (chatId && this.lineageStore.nodes[chatId]) {
+      this.scheduleDelayedTitleSync(chatId, 1800);
+    }
     this.refreshLineagePillBadge();
   }
 
@@ -3219,6 +3265,7 @@ class HandoffWorkflowController {
             charCount: pendingLink.charCount,
             briefPreview: pendingLink.briefPreview,
             historyId: pendingLink.historyId,
+            note: pendingLink.note,
           });
           if (res.added || res.reason === undefined) {
             committed = true;
@@ -3267,7 +3314,7 @@ class HandoffWorkflowController {
     if (!chatId || !this.lineageStore.nodes[chatId]) return;
 
     const liveTitle = ctx.adapter.selectors.getCurrentChatTitle();
-    const preview = updateNodeTitle(this.lineageStore, chatId, liveTitle);
+    const preview = syncNodeTitle(this.lineageStore, chatId, liveTitle);
     if (!preview.changed) return;
 
     const updated = await ctx.storage.mutateData<LineageStore>(
@@ -3275,11 +3322,57 @@ class HandoffWorkflowController {
       createEmptyLineageStore(),
       (raw) => {
         const base = normalizeLineageStore(raw);
-        return updateNodeTitle(base, chatId, liveTitle).store;
+        return syncNodeTitle(base, chatId, liveTitle).store;
       }
     );
     this.lineageStore = normalizeLineageStore(updated);
     this.refreshLineagePillBadge();
+    if (this.lineagePopover?.isOpen()) {
+      this.lineagePopover.refresh();
+    }
+    if (this.lineageMapModal?.isOpen()) {
+      void this.lineageMapModal.refresh();
+    }
+  }
+
+  private async handleRenameLineageChain(rootId: string, name: string): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const trimmed = name.replace(/\r?\n+/g, ' ').trim();
+    const updated = await ctx.storage.mutateData<LineageStore>(
+      LINEAGE_DATA_KEY,
+      createEmptyLineageStore(),
+      (raw) => setChainName(normalizeLineageStore(raw), rootId, trimmed)
+    );
+    this.lineageStore = normalizeLineageStore(updated);
+    this.refreshLineagePillBadge();
+    this.historyOrganizer?.handleLineageUpdated();
+    if (this.lineagePopover?.isOpen()) {
+      this.lineagePopover.refresh();
+    }
+    ctx.ui.toast(
+      trimmed ? `Renamed chain to "${trimmed}"` : 'Reset chain name to automatic',
+      { level: 'info', durationMs: 2200 }
+    );
+  }
+
+  private async handleSetLineageNodeNote(promptId: string, note: string): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const trimmed = note.replace(/\r?\n+/g, ' ').trim();
+    const updated = await ctx.storage.mutateData<LineageStore>(
+      LINEAGE_DATA_KEY,
+      createEmptyLineageStore(),
+      (raw) => setNodeNote(normalizeLineageStore(raw), promptId, trimmed)
+    );
+    this.lineageStore = normalizeLineageStore(updated);
+    if (this.lineagePopover?.isOpen()) {
+      this.lineagePopover.refresh();
+    }
+    ctx.ui.toast(trimmed ? 'Saved step note' : 'Cleared step note', {
+      level: 'info',
+      durationMs: 2000,
+    });
   }
 
   private async handleManualLineageLink(params: {

@@ -7,7 +7,10 @@ export interface ChatNode {
   title: string;
   createdAt: number;
   updatedAt: number;
+  note?: string;
 }
+
+export type LineageNode = ChatNode;
 
 export interface LineageEdge {
   id: string;
@@ -30,13 +33,17 @@ export interface PendingLineageLink {
   briefPreview?: string;
   promptFingerprint?: string;
   historyId?: string;
+  note?: string;
 }
 
 export interface LineageStore {
   version: 1;
   nodes: Record<string, ChatNode>;
   edges: LineageEdge[];
+  chainNames?: Record<string, string>;
 }
+
+export type LineageGraph = LineageStore;
 
 export interface AddLineageLinkParams {
   fromId: string;
@@ -48,6 +55,7 @@ export interface AddLineageLinkParams {
   charCount?: number;
   briefPreview?: string;
   historyId?: string;
+  note?: string;
 }
 
 export interface AddLineageLinkResult {
@@ -96,6 +104,25 @@ export interface LineageChain {
   nodeIds: string[];
 }
 
+export interface OrderedChainStep {
+  stepNumber: number;
+  node: ChatNode;
+  edgeFromParent: LineageEdge | null;
+  depth: number;
+  isRoot: boolean;
+  isLatestInChain: boolean;
+  hasChildren: boolean;
+}
+
+export interface ChainSearchMatchInfo {
+  matched: boolean;
+  matchedBrief: boolean;
+  matchedNodeIds: Set<string>;
+  briefMatchedNodeIds: Set<string>;
+}
+
+export type PromptBriefLookup = Map<string, string> | Record<string, string>;
+
 const RESERVED_PROMPT_SLUGS = new Set([
   'new_chat',
   'new-chat',
@@ -120,6 +147,41 @@ const PLACEHOLDER_TITLES = new Set([
 
 const VALID_PROMPT_ID_RE = /^[A-Za-z0-9_-]{6,160}$/;
 
+function normalizeNote(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.replace(/\r?\n+/g, ' ').trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeChainNames(
+  raw: unknown,
+  validNodeIds?: Set<string>
+): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [rootId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!rootId || typeof value !== 'string') continue;
+    if (validNodeIds && !validNodeIds.has(rootId)) continue;
+    const trimmed = value.replace(/\r?\n+/g, ' ').trim();
+    if (!trimmed) continue;
+    out[rootId] = trimmed;
+    count++;
+  }
+  return count > 0 ? out : undefined;
+}
+
+function buildStore(
+  nodes: Record<string, ChatNode>,
+  edges: LineageEdge[],
+  chainNames?: Record<string, string>
+): LineageStore {
+  const cleanNames = normalizeChainNames(chainNames);
+  return cleanNames
+    ? { version: 1, nodes, edges, chainNames: cleanNames }
+    : { version: 1, nodes, edges };
+}
+
 export function createEmptyLineageStore(): LineageStore {
   return { version: 1, nodes: {}, edges: [] };
 }
@@ -135,6 +197,7 @@ export function normalizeLineageStore(raw: unknown): LineageStore {
       if (!id || !node || typeof node !== 'object') continue;
       const rec = node as Partial<ChatNode>;
       const now = Date.now();
+      const note = normalizeNote(rec.note);
       nodes[id] = {
         id: typeof rec.id === 'string' && rec.id ? rec.id : id,
         title: typeof rec.title === 'string' ? rec.title : 'Untitled prompt',
@@ -142,6 +205,7 @@ export function normalizeLineageStore(raw: unknown): LineageStore {
           typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) ? rec.createdAt : now,
         updatedAt:
           typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : now,
+        ...(note ? { note } : {}),
       };
     }
   }
@@ -173,7 +237,7 @@ export function normalizeLineageStore(raw: unknown): LineageStore {
     }
   }
 
-  return { version: 1, nodes, edges };
+  return buildStore(nodes, edges, src.chainNames);
 }
 
 export function extractPromptIdFromUrl(url: string): string | null {
@@ -253,6 +317,10 @@ export function stripTransferPrefix(title: string, prefix?: string): string {
   return out;
 }
 
+export function cleanDisplayTitle(title: string, transferPrefix?: string): string {
+  return stripTransferPrefix(title, transferPrefix);
+}
+
 export function computePromptFingerprint(text: string): string {
   return (text ?? '').replace(/\s+/g, '').slice(0, 80);
 }
@@ -297,11 +365,13 @@ function upsertNode(
   nodes: Record<string, ChatNode>,
   id: string,
   rawTitle: string | undefined,
-  now: number
+  now: number,
+  rawNote?: string
 ): void {
   const trimmed = (rawTitle ?? '').trim();
   const isReal = !isPlaceholderTitle(trimmed, id);
   const existing = nodes[id];
+  const nextNote = normalizeNote(rawNote);
 
   if (existing) {
     const existingIsReal = !isPlaceholderTitle(existing.title, id);
@@ -310,10 +380,12 @@ function upsertNode(
       : existingIsReal
         ? existing.title
         : existing.title || 'Untitled prompt';
+    const resolvedNote = nextNote ?? existing.note;
     nodes[id] = {
       ...existing,
       title: nextTitle,
       updatedAt: Math.max(existing.updatedAt, now),
+      ...(resolvedNote ? { note: resolvedNote } : {}),
     };
   } else {
     nodes[id] = {
@@ -321,6 +393,7 @@ function upsertNode(
       title: isReal ? trimmed : 'Untitled prompt',
       createdAt: now,
       updatedAt: now,
+      ...(nextNote ? { note: nextNote } : {}),
     };
   }
 }
@@ -343,7 +416,7 @@ export function addLineageLink(
   const now = params.createdAt ?? Date.now();
   const nextNodes: Record<string, ChatNode> = { ...store.nodes };
   upsertNode(nextNodes, fromId, params.fromTitle, now);
-  upsertNode(nextNodes, toId, params.toTitle, now);
+  upsertNode(nextNodes, toId, params.toTitle, now, params.note);
 
   const existingIdx = store.edges.findIndex((e) => e.fromId === fromId && e.toId === toId);
   if (existingIdx !== -1) {
@@ -358,7 +431,7 @@ export function addLineageLink(
     const nextEdges = store.edges.slice();
     nextEdges[existingIdx] = updatedEdge;
     return {
-      store: { version: 1, nodes: nextNodes, edges: nextEdges },
+      store: buildStore(nextNodes, nextEdges, store.chainNames),
       added: false,
     };
   }
@@ -375,12 +448,42 @@ export function addLineageLink(
   };
 
   return {
-    store: {
-      version: 1,
-      nodes: nextNodes,
-      edges: [...store.edges, edge],
-    },
+    store: buildStore(nextNodes, [...store.edges, edge], store.chainNames),
     added: true,
+  };
+}
+
+export function syncNodeTitle(
+  graph: LineageStore,
+  promptId: string,
+  liveTitle: string,
+  now: number = Date.now()
+): { store: LineageStore; changed: boolean } {
+  const existing = graph.nodes[promptId];
+  if (!existing) return { store: graph, changed: false };
+
+  const trimmed = (liveTitle ?? '').trim();
+  if (isPlaceholderTitle(trimmed, promptId)) {
+    return { store: graph, changed: false };
+  }
+  if (existing.title === trimmed) {
+    return { store: graph, changed: false };
+  }
+
+  return {
+    store: buildStore(
+      {
+        ...graph.nodes,
+        [promptId]: {
+          ...existing,
+          title: trimmed,
+          updatedAt: Math.max(existing.updatedAt, now),
+        },
+      },
+      graph.edges,
+      graph.chainNames
+    ),
+    changed: true,
   };
 }
 
@@ -390,32 +493,46 @@ export function updateNodeTitle(
   rawTitle: string,
   now: number = Date.now()
 ): { store: LineageStore; changed: boolean } {
-  const existing = store.nodes[chatId];
-  if (!existing) return { store, changed: false };
+  return syncNodeTitle(store, chatId, rawTitle, now);
+}
 
-  const trimmed = (rawTitle ?? '').trim();
-  if (isPlaceholderTitle(trimmed, chatId)) {
-    return { store, changed: false };
+export function setChainName(graph: LineageStore, rootId: string, name: string): LineageStore {
+  const id = (rootId ?? '').trim();
+  if (!id) return graph;
+  const trimmed = (name ?? '').replace(/\r?\n+/g, ' ').trim();
+  const nextNames: Record<string, string> = { ...(graph.chainNames ?? {}) };
+  if (!trimmed) {
+    if (!(id in nextNames)) return graph;
+    delete nextNames[id];
+  } else {
+    if (nextNames[id] === trimmed) return graph;
+    nextNames[id] = trimmed;
   }
-  if (existing.title === trimmed) {
-    return { store, changed: false };
-  }
+  return buildStore(graph.nodes, graph.edges, nextNames);
+}
 
-  return {
-    store: {
-      version: 1,
-      nodes: {
-        ...store.nodes,
-        [chatId]: {
-          ...existing,
-          title: trimmed,
-          updatedAt: Math.max(existing.updatedAt, now),
-        },
-      },
-      edges: store.edges,
-    },
-    changed: true,
+export function setNodeNote(graph: LineageStore, promptId: string, note: string): LineageStore {
+  const existing = graph.nodes[promptId];
+  if (!existing) return graph;
+  const trimmed = normalizeNote(note);
+  if (existing.note === trimmed) return graph;
+
+  const updatedNode: ChatNode = {
+    id: existing.id,
+    title: existing.title,
+    createdAt: existing.createdAt,
+    updatedAt: existing.updatedAt,
+    ...(trimmed ? { note: trimmed } : {}),
   };
+
+  return buildStore(
+    {
+      ...graph.nodes,
+      [promptId]: updatedNode,
+    },
+    graph.edges,
+    graph.chainNames
+  );
 }
 
 interface GraphIndex {
@@ -840,12 +957,186 @@ function pruneOrphanNodes(
 export function removeEdge(store: LineageStore, fromId: string, toId: string): LineageStore {
   const nextEdges = store.edges.filter((e) => !(e.fromId === fromId && e.toId === toId));
   const nextNodes = pruneOrphanNodes(store.nodes, nextEdges);
-  return { version: 1, nodes: nextNodes, edges: nextEdges };
+  const validIds = new Set(Object.keys(nextNodes));
+  return buildStore(nextNodes, nextEdges, normalizeChainNames(store.chainNames, validIds));
 }
 
 export function removeNode(store: LineageStore, chatId: string): LineageStore {
   const nextEdges = store.edges.filter((e) => e.fromId !== chatId && e.toId !== chatId);
   const nextNodes = pruneOrphanNodes(store.nodes, nextEdges);
   delete nextNodes[chatId];
-  return { version: 1, nodes: nextNodes, edges: nextEdges };
+  const validIds = new Set(Object.keys(nextNodes));
+  return buildStore(nextNodes, nextEdges, normalizeChainNames(store.chainNames, validIds));
+}
+
+export function getChainDisplayTitle(
+  chain: LineageChain,
+  graph: LineageStore,
+  transferPrefix?: string
+): string {
+  const customName = graph.chainNames?.[chain.rootNode.id]?.trim();
+  if (customName) {
+    return customName;
+  }
+
+  const latestNode = graph.nodes[chain.latestNodeId];
+  if (latestNode) {
+    const latestClean = cleanDisplayTitle(latestNode.title, transferPrefix);
+    if (latestClean && !isPlaceholderTitle(latestClean, latestNode.id)) {
+      return latestClean;
+    }
+  }
+
+  const rootClean = cleanDisplayTitle(chain.rootNode.title, transferPrefix);
+  if (rootClean && !isPlaceholderTitle(rootClean, chain.rootNode.id)) {
+    return rootClean;
+  }
+
+  const latestFallback = latestNode ? cleanDisplayTitle(latestNode.title, transferPrefix) : '';
+  return latestFallback || rootClean || chain.rootNode.title || chain.rootNode.id;
+}
+
+export function flattenChainSteps(chain: LineageChain): OrderedChainStep[] {
+  const steps: OrderedChainStep[] = [];
+  const seen = new Set<string>();
+
+  const walk = (treeNode: LineageTreeNode): void => {
+    if (seen.has(treeNode.node.id)) return;
+    seen.add(treeNode.node.id);
+    steps.push({
+      stepNumber: steps.length + 1,
+      node: treeNode.node,
+      edgeFromParent: treeNode.edgeFromParent,
+      depth: treeNode.depth,
+      isRoot: treeNode.isRoot,
+      isLatestInChain: treeNode.isLatestInChain,
+      hasChildren: treeNode.children.length > 0,
+    });
+    for (const child of treeNode.children) {
+      walk(child);
+    }
+  };
+
+  for (const root of chain.roots) {
+    walk(root);
+  }
+
+  return steps;
+}
+
+function readBriefFromLookup(
+  lookup: PromptBriefLookup | undefined,
+  key: string | undefined
+): string {
+  if (!lookup || !key) return '';
+  if (lookup instanceof Map) {
+    return lookup.get(key) ?? '';
+  }
+  const val = lookup[key];
+  return typeof val === 'string' ? val : '';
+}
+
+function templateSearchText(template?: string): string {
+  if (!template) return '';
+  const lower = template.toLowerCase();
+  if (lower === 'coding') return 'coding coding / repo repo';
+  if (lower === 'universal') return 'universal';
+  if (lower === 'custom') return 'custom';
+  if (lower === 'manual') return 'manual';
+  return lower;
+}
+
+export function analyzeChainSearchMatch(
+  chain: LineageChain,
+  graph: LineageStore,
+  query: string,
+  historyByPromptId?: PromptBriefLookup,
+  transferPrefix?: string
+): ChainSearchMatchInfo {
+  const q = (query ?? '').trim().toLowerCase();
+  const matchedNodeIds = new Set<string>();
+  const briefMatchedNodeIds = new Set<string>();
+
+  if (!q) {
+    return { matched: true, matchedBrief: false, matchedNodeIds, briefMatchedNodeIds };
+  }
+
+  let matched = false;
+  let matchedBrief = false;
+
+  const customName = graph.chainNames?.[chain.rootNode.id];
+  if (customName && customName.toLowerCase().includes(q)) {
+    matched = true;
+  }
+
+  const nodeIdSet = new Set(chain.nodeIds);
+  const incomingEdgeByToId = new Map<string, LineageEdge[]>();
+  for (const edge of graph.edges) {
+    if (!nodeIdSet.has(edge.fromId) && !nodeIdSet.has(edge.toId)) continue;
+    const list = incomingEdgeByToId.get(edge.toId);
+    if (list) list.push(edge);
+    else incomingEdgeByToId.set(edge.toId, [edge]);
+  }
+
+  for (const id of chain.nodeIds) {
+    const node = graph.nodes[id];
+    let nodeMatched = id.toLowerCase().includes(q);
+    if (node) {
+      const cleanTitle = cleanDisplayTitle(node.title, transferPrefix).toLowerCase();
+      if (
+        node.title.toLowerCase().includes(q) ||
+        cleanTitle.includes(q) ||
+        (node.note && node.note.toLowerCase().includes(q))
+      ) {
+        nodeMatched = true;
+      }
+    }
+
+    let nodeBriefMatched = false;
+    const directBrief = readBriefFromLookup(historyByPromptId, id);
+    if (directBrief && directBrief.toLowerCase().includes(q)) {
+      nodeBriefMatched = true;
+    }
+
+    for (const edge of incomingEdgeByToId.get(id) ?? []) {
+      if (templateSearchText(edge.template).includes(q)) {
+        nodeMatched = true;
+      }
+      if (edge.briefPreview && edge.briefPreview.toLowerCase().includes(q)) {
+        nodeBriefMatched = true;
+      }
+      if (edge.historyId) {
+        const byHist = readBriefFromLookup(historyByPromptId, edge.historyId);
+        if (byHist && byHist.toLowerCase().includes(q)) {
+          nodeBriefMatched = true;
+        }
+      }
+    }
+
+    if (nodeBriefMatched) {
+      matchedBrief = true;
+      briefMatchedNodeIds.add(id);
+      nodeMatched = true;
+    }
+    if (nodeMatched) {
+      matched = true;
+      matchedNodeIds.add(id);
+    }
+  }
+
+  return { matched, matchedBrief, matchedNodeIds, briefMatchedNodeIds };
+}
+
+export function filterChains(
+  chains: LineageChain[],
+  graph: LineageStore,
+  query: string,
+  historyByPromptId?: PromptBriefLookup,
+  transferPrefix?: string
+): LineageChain[] {
+  const q = (query ?? '').trim();
+  if (!q) return chains;
+  return chains.filter(
+    (chain) => analyzeChainSearchMatch(chain, graph, q, historyByPromptId, transferPrefix).matched
+  );
 }

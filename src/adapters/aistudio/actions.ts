@@ -950,6 +950,35 @@ export async function navigateToNewChat(opts: NavigateNewChatOptions = {}): Prom
   return Boolean(findPromptTextarea());
 }
 
+export function navigateToPrompt(chatId: string): boolean {
+  const id = (chatId ?? '').trim();
+  if (!id) return false;
+  const targetPath = `/prompts/${encodeURIComponent(id)}`;
+
+  const sidebarLink = findNativeSidebarLinkForChat(id);
+  if (sidebarLink) {
+    sidebarLink.click();
+    return true;
+  }
+
+  const nativeLinks = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href*="/prompts/"]'));
+  for (const link of nativeLinks) {
+    if (link.closest('#aispp-shadow-host, [data-aispp-root="1"]')) continue;
+    const href = link.getAttribute('href') || '';
+    if (href === targetPath || href.endsWith(targetPath)) {
+      link.click();
+      return true;
+    }
+  }
+
+  try {
+    location.assign(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function scrubPromptBoxOverlays(killClass: string): number {
   const box = findPromptBoxContainer();
   if (!box) return 0;
@@ -1802,6 +1831,7 @@ export const aistudioActions: AiStudioActions = {
   hydrateAndReadAllTurns,
   scrollToTurnIndex,
   navigateToNewChat,
+  navigateToPrompt,
   scrubPromptBoxOverlays,
   listAvailableModels,
   switchModel,

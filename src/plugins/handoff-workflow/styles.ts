@@ -661,8 +661,8 @@ dialog.aispp-handoff-dialog[open] {
 .aispp-lineage-popover {
   position: fixed;
   z-index: 2147483636;
-  width: min(336px, calc(100vw - 20px));
-  max-height: min(440px, calc(100dvh - 24px));
+  width: min(376px, calc(100vw - 20px));
+  max-height: min(460px, calc(100dvh - 24px));
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 11px 12px;
@@ -673,7 +673,17 @@ dialog.aispp-handoff-dialog[open] {
   box-shadow: 0 14px 38px rgba(0, 0, 0, 0.62);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
+}
+
+.aispp-lineage-pop-chain-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--aispp-accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: -3px;
 }
 
 .aispp-lineage-pop-head {
@@ -749,11 +759,195 @@ dialog.aispp-handoff-dialog[open] {
 
 .aispp-lineage-jump-btn:focus-visible,
 .aispp-lineage-pop-row:focus-visible,
+.aispp-lineage-tl-link:focus-visible,
+.aispp-lineage-tl-copy:focus-visible,
 .aispp-lineage-chain-item:focus-visible,
 .aispp-lineage-node-title:focus-visible,
 .aispp-lineage-open-link:focus-visible {
   outline: 2px solid var(--aispp-accent);
   outline-offset: 2px;
+}
+
+.aispp-lineage-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 280px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--aispp-border-soft);
+  padding-top: 8px;
+  padding-right: 2px;
+}
+
+.aispp-lineage-tl-item {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: 8px;
+  transition: background 0.13s ease;
+}
+
+.aispp-lineage-tl-item:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.aispp-lineage-tl-item.is-current {
+  background: rgba(56, 189, 248, 0.1);
+}
+
+.aispp-lineage-tl-rail {
+  position: relative;
+  width: 14px;
+  flex-shrink: 0;
+  display: flex;
+  justify-content: center;
+}
+
+.aispp-lineage-tl-rail::before {
+  content: '';
+  position: absolute;
+  top: -5px;
+  bottom: -5px;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: #353946;
+}
+
+.aispp-lineage-tl-item:first-child .aispp-lineage-tl-rail::before {
+  top: 11px;
+}
+
+.aispp-lineage-tl-item:last-child .aispp-lineage-tl-rail::before {
+  bottom: calc(100% - 11px);
+}
+
+.aispp-lineage-tl-item:only-child .aispp-lineage-tl-rail::before {
+  display: none;
+}
+
+.aispp-lineage-tl-dot {
+  position: relative;
+  z-index: 1;
+  width: 8px;
+  height: 8px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: #5f6678;
+  border: 2px solid #18191d;
+  flex-shrink: 0;
+}
+
+.aispp-lineage-tl-dot.is-current {
+  width: 10px;
+  height: 10px;
+  margin-top: 5px;
+  background: #7dd3fc;
+  box-shadow: 0 0 8px rgba(125, 211, 252, 0.85);
+}
+
+.aispp-lineage-tl-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.aispp-lineage-tl-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.aispp-lineage-tl-link {
+  flex: 1;
+  min-width: 0;
+  color: var(--aispp-text);
+  text-decoration: none;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aispp-lineage-tl-link:hover {
+  color: var(--aispp-accent);
+  text-decoration: underline;
+}
+
+.aispp-lineage-tl-item.is-current .aispp-lineage-tl-link {
+  color: #e0f2fe;
+  font-weight: 600;
+}
+
+.aispp-lineage-tl-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.aispp-lineage-tl-copy {
+  background: var(--aispp-surface-2);
+  color: var(--aispp-muted);
+  border: 1px solid var(--aispp-border);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-family: var(--aispp-font);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 0.13s ease, color 0.13s ease, border-color 0.13s ease;
+}
+
+.aispp-lineage-tl-copy:hover {
+  background: #353842;
+  color: var(--aispp-text);
+  border-color: var(--aispp-accent);
+}
+
+.aispp-lineage-tl-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.aispp-lineage-tl-note {
+  font-size: 11px;
+  color: var(--aispp-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.3;
+}
+
+.aispp-lineage-step-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(138, 180, 248, 0.14);
+  border: 1px solid rgba(138, 180, 248, 0.28);
+  color: var(--aispp-accent);
+  font-family: var(--aispp-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  flex-shrink: 0;
+}
+
+.aispp-lineage-step-badge.is-mini {
+  padding: 0 5px;
+  font-size: 10px;
 }
 
 .aispp-lineage-pop-section {
@@ -896,8 +1090,8 @@ dialog.aispp-lineage-dialog[open] {
 }
 
 .aispp-lineage-search {
-  width: 210px;
-  max-width: 48vw;
+  width: 260px;
+  max-width: 52vw;
 }
 
 .aispp-lineage-link-panel {
@@ -987,6 +1181,7 @@ dialog.aispp-lineage-dialog[open] {
 .aispp-lineage-chain-item {
   width: 100%;
   text-align: left;
+  text-decoration: none;
   background: var(--aispp-surface);
   border: 1px solid var(--aispp-border-soft);
   border-radius: 10px;
@@ -996,8 +1191,17 @@ dialog.aispp-lineage-dialog[open] {
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.aispp-lineage-chain-subtitle {
+  font-size: 11px;
+  color: var(--aispp-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.25;
 }
 
 .aispp-lineage-chain-item:hover {
@@ -1053,6 +1257,62 @@ dialog.aispp-lineage-dialog[open] {
 .aispp-lineage-meta-pill.is-branch {
   background: rgba(129, 140, 248, 0.18);
   color: #c7d2fe;
+}
+
+.aispp-lineage-meta-pill.is-brief-match {
+  background: rgba(253, 214, 99, 0.18);
+  color: var(--aispp-amber);
+}
+
+.aispp-lineage-meta-pill.is-custom-name {
+  background: rgba(138, 180, 248, 0.16);
+  color: var(--aispp-accent);
+}
+
+.aispp-lineage-canvas-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 0 12px 0;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--aispp-border-soft);
+  flex-wrap: wrap;
+}
+
+.aispp-lineage-canvas-head.is-editing {
+  flex-wrap: nowrap;
+}
+
+.aispp-lineage-canvas-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.aispp-lineage-canvas-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--aispp-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aispp-lineage-rename-input,
+.aispp-lineage-note-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.aispp-lineage-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .aispp-lineage-chain-time {
@@ -1146,6 +1406,73 @@ dialog.aispp-lineage-dialog[open] {
   flex-wrap: wrap;
 }
 
+.aispp-lineage-node-heading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.aispp-lineage-node-note {
+  font-size: 11.5px;
+  color: var(--aispp-muted);
+  background: rgba(255, 255, 255, 0.03);
+  border-left: 2px solid rgba(138, 180, 248, 0.45);
+  border-radius: 0 6px 6px 0;
+  padding: 4px 8px;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.aispp-lineage-note-editor {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.aispp-lineage-brief-preview {
+  margin-top: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--aispp-border);
+  background: #141519;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.aispp-lineage-brief-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-bottom: 1px solid var(--aispp-border-soft);
+  background: #1b1d23;
+}
+
+.aispp-lineage-brief-preview-meta {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--aispp-muted);
+  font-family: var(--aispp-mono);
+}
+
+.aispp-lineage-brief-body {
+  margin: 0;
+  padding: 9px 10px;
+  max-height: 260px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-family: var(--aispp-mono);
+  font-size: 11.5px;
+  line-height: 1.48;
+  color: var(--aispp-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .aispp-lineage-node-title {
   font-size: 13px;
   font-weight: 600;
@@ -1200,6 +1527,18 @@ dialog.aispp-lineage-dialog[open] {
   background: rgba(255, 255, 255, 0.06);
   color: var(--aispp-muted);
   border: 1px solid var(--aispp-border-soft);
+}
+
+.aispp-lineage-pill.is-brief-match {
+  background: rgba(253, 214, 99, 0.16);
+  color: var(--aispp-amber);
+  border: 1px solid rgba(253, 214, 99, 0.42);
+}
+
+.aispp-lineage-pill.is-micro {
+  font-size: 9.5px;
+  padding: 0 5px;
+  line-height: 1.5;
 }
 
 .aispp-lineage-node-bottom {

@@ -332,6 +332,7 @@ export interface AiStudioActions {
   hydrateAndReadAllTurns(opts?: HydrateTurnsOptions): Promise<TranscriptTurn[]>;
   scrollToTurnIndex(index: number, doc?: Document): boolean;
   navigateToNewChat(opts?: NavigateNewChatOptions): Promise<boolean>;
+  navigateToPrompt(chatId: string): boolean;
   scrubPromptBoxOverlays(killClass: string): number;
   listAvailableModels(opts?: { signal?: AbortSignal }): Promise<AvailableModelOption[]>;
   switchModel(targetModelId: string, opts?: { signal?: AbortSignal }): Promise<boolean>;
