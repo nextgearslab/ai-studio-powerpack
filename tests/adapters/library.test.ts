@@ -22,9 +22,15 @@ import type { MainBridgeClient } from '../../src/core/types';
 import { ShadowHostManager } from '../../src/core/ui/shadow-host';
 import { plugin as handoffPlugin } from '../../src/plugins/handoff-workflow';
 import {
+  CHAT_STATS_DATA_KEY,
+  type ChatStatsMap,
+} from '../../src/plugins/handoff-workflow/chat-stats';
+import {
   LINEAGE_DATA_KEY,
   addLineageLink,
   createEmptyLineageStore,
+  setChainName,
+  setNodeNote,
 } from '../../src/plugins/handoff-workflow/lineage';
 
 function createMemoryBackend(): StorageBackend {
@@ -298,14 +304,25 @@ describe('AI Studio /library adapter', () => {
     expect(trs[2].querySelector('.aispp-lib-archived-pill')?.textContent).toBe('Archived');
     expect(trs[2].querySelector('.aispp-lib-link-btn')?.textContent).toBe('Link');
 
-    // Clicking chain badge opens floating Shadow DOM popover listing full chain
+    // Clicking chain badge opens floating Shadow DOM popover listing full chronological chain
     trs[0].querySelector<HTMLButtonElement>('.aispp-lib-chain-btn')?.click();
     const hostRoot = document.getElementById('aispp-shadow-host')?.shadowRoot;
     const popover = hostRoot?.querySelector('.aispp-ho-popover');
     expect(popover).not.toBeNull();
     expect(popover?.textContent).toContain('Project Alpha v2');
-    expect(popover?.textContent).toContain('[TRANSFERRED] Project Alpha');
+    expect(popover?.textContent).toContain('OG: Project Alpha');
     expect(popover?.textContent).toContain('Open in Map');
+
+    const stepLinks = Array.from(
+      popover?.querySelectorAll<HTMLAnchorElement>('.aispp-lineage-tl-link') ?? []
+    );
+    expect(stepLinks).toHaveLength(2);
+    // Chronological order: #1 OG root first, #2 Latest second
+    expect(stepLinks[0].getAttribute('href')).toBe('/prompts/prompt_alpha_01');
+    expect(stepLinks[0].textContent).toBe('Project Alpha');
+    expect(stepLinks[0].getAttribute('title')).toBe('[TRANSFERRED] Project Alpha');
+    expect(stepLinks[1].getAttribute('href')).toBe('/prompts/prompt_alpha_02');
+    expect(stepLinks[1].textContent).toBe('Project Alpha v2');
 
     // Leaving /library tears down toolbar, popover, badges, and hidden attributes cleanly
     history.replaceState({}, '', '/prompts/new_chat');
@@ -322,6 +339,171 @@ describe('AI Studio /library adapter', () => {
     expect(document.querySelector(`[${LIBRARY_ROW_HIDDEN_ATTR}]`)).toBeNull();
     expect(document.querySelector(`[${LIBRARY_BADGES_ATTR}="1"]`)).toBeNull();
     expect(hostRoot?.querySelector('.aispp-ho-popover')).toBeNull();
+
+    await manager.disposeAll();
+    storage.dispose();
+  });
+
+  it('renders telemetry chips, timeline notes, brief copy feedback, and flat row pills when ungrouped or searching', async () => {
+    history.replaceState({}, '', '/library');
+    const { searchInput } = mountSampleLibraryDom([
+      { title: 'Alpha Phase 3', promptId: 'prompt_alpha_03', updated: '10m ago' },
+      { title: '[TRANSFERRED] Alpha Phase 2', promptId: 'prompt_alpha_02', updated: '2h ago' },
+      { title: '[TRANSFERRED] Alpha Root', promptId: 'prompt_alpha_01', updated: '1d ago' },
+    ]);
+
+    const now = Date.now();
+    const storage = new StorageManager(createMemoryBackend());
+    let lineage = createEmptyLineageStore();
+    lineage = addLineageLink(lineage, {
+      fromId: 'prompt_alpha_01',
+      toId: 'prompt_alpha_02',
+      fromTitle: 'Alpha Root',
+      toTitle: 'Alpha Phase 2',
+      createdAt: now - 4 * 3_600_000,
+      historyId: 'hf_alpha_01',
+    }).store;
+    lineage = addLineageLink(lineage, {
+      fromId: 'prompt_alpha_02',
+      toId: 'prompt_alpha_03',
+      fromTitle: 'Alpha Phase 2',
+      toTitle: 'Alpha Phase 3',
+      createdAt: now - 2 * 3_600_000,
+    }).store;
+    lineage = setChainName(lineage, 'prompt_alpha_01', 'Project Alpha Custom');
+    lineage = setNodeNote(lineage, 'prompt_alpha_02', 'Captured integration contract');
+
+    const chatStats: ChatStatsMap = {
+      prompt_alpha_01: {
+        promptId: 'prompt_alpha_01',
+        firstSeenAt: now - 5 * 3_600_000,
+        lastActiveAt: now - 3 * 3_600_000,
+        activeDurationMs: 20 * 60_000,
+        turns: 5,
+        peakContextTokens: 52_000,
+        totalTokens: 120_000,
+        totalInputTokens: 100_000,
+        totalOutputTokens: 15_000,
+        totalThinkingTokens: 5_000,
+        estimatedCostUsd: 0.4,
+        modelsUsed: ['gemini-2.5-pro'],
+        canceledTurns: 0,
+        safetyTurns: 0,
+      },
+      prompt_alpha_02: {
+        promptId: 'prompt_alpha_02',
+        firstSeenAt: now - 4 * 3_600_000,
+        lastActiveAt: now - 90 * 60_000,
+        activeDurationMs: 40 * 60_000,
+        turns: 7,
+        peakContextTokens: 128_000,
+        totalTokens: 280_000,
+        totalInputTokens: 240_000,
+        totalOutputTokens: 30_000,
+        totalThinkingTokens: 10_000,
+        estimatedCostUsd: 0.8,
+        modelsUsed: ['gemini-2.5-pro'],
+        canceledTurns: 0,
+        safetyTurns: 0,
+      },
+      prompt_alpha_03: {
+        promptId: 'prompt_alpha_03',
+        firstSeenAt: now - 2 * 3_600_000,
+        lastActiveAt: now - 10 * 60_000,
+        activeDurationMs: 15 * 60_000,
+        turns: 4,
+        peakContextTokens: 76_000,
+        totalTokens: 110_000,
+        totalInputTokens: 90_000,
+        totalOutputTokens: 15_000,
+        totalThinkingTokens: 5_000,
+        estimatedCostUsd: 0.3,
+        modelsUsed: ['gemini-2.5-pro'],
+        canceledTurns: 0,
+        safetyTurns: 0,
+      },
+    };
+
+    const clipboardWrite = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: clipboardWrite },
+    });
+
+    await storage.set(`aispp:data:handoff-workflow:${LINEAGE_DATA_KEY}`, lineage);
+    await storage.set(`aispp:data:handoff-workflow:${CHAT_STATS_DATA_KEY}`, chatStats);
+    await storage.set('aispp:data:handoff-workflow:history', [
+      {
+        id: 'hf_alpha_01',
+        createdAt: now - 4 * 3_600_000,
+        templateId: 'coding',
+        sourceTitle: 'Alpha Root',
+        text: 'Stored handoff brief for Alpha Phase 2',
+      },
+    ]);
+
+    const bus = new EventBus();
+    const ui = new ShadowHostManager(storage);
+    await ui.mount();
+
+    const manager = new PluginManager({
+      bus,
+      bridge: mockBridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+    });
+    manager.register(handoffPlugin);
+    await manager.boot();
+
+    const trs = Array.from(document.querySelectorAll<HTMLElement>('tbody tr'));
+    // Folded head row shows crisp chain pill + muted turns count + custom chain title
+    expect(trs[0].querySelector('.aispp-lib-chain-btn')?.textContent).toBe('⛓ 3 chats ▾');
+    expect(trs[0].querySelector('.aispp-lib-chain-meta')?.textContent).toBe('16 turns');
+    expect(trs[0].querySelector('.aispp-lib-chain-custom-name')?.textContent).toBe(
+      '· Project Alpha Custom'
+    );
+
+    // Open popover and verify header, summary chips, chronological steps, note, and brief copy
+    trs[0].querySelector<HTMLButtonElement>('.aispp-lib-chain-btn')?.click();
+    const hostRoot = document.getElementById('aispp-shadow-host')?.shadowRoot;
+    const popover = hostRoot?.querySelector('.aispp-ho-popover');
+    expect(popover).not.toBeNull();
+    expect(popover?.querySelector('.aispp-ho-pop-title')?.textContent).toBe('Project Alpha Custom');
+    expect(popover?.querySelector('.aispp-ho-pop-subtitle')?.textContent).toBe('OG: Alpha Root');
+    expect(popover?.querySelector('.aispp-lineage-step-chip')?.textContent).toBe('3 chats · 16 turns');
+
+    const summaryText = popover?.querySelector('.aispp-ho-pop-summary')?.textContent ?? '';
+    expect(summaryText).toContain('128.0K max size');
+    expect(summaryText).toContain('510.0K quota');
+    expect(summaryText).toContain('Active 1h 15m');
+    expect(summaryText).toContain('~$1.50');
+
+    const items = Array.from(popover?.querySelectorAll<HTMLElement>('.aispp-lineage-tl-item') ?? []);
+    expect(items).toHaveLength(3);
+    expect(items[0].textContent).toContain('#1');
+    expect(items[0].textContent).toContain('OG');
+    expect(items[0].textContent).toContain('Transferred');
+    expect(items[1].textContent).toContain('#2');
+    expect(items[1].textContent).toContain('📝 Captured integration contract');
+    expect(items[2].classList.contains('is-latest')).toBe(true);
+    expect(items[2].textContent).toContain('#3');
+    expect(items[2].textContent).toContain('Latest');
+
+    const copyBtn = items[1].querySelector<HTMLButtonElement>('.aispp-lineage-tl-copy');
+    expect(copyBtn?.textContent).toBe('Copy');
+    copyBtn?.click();
+    expect(clipboardWrite).toHaveBeenCalledWith('Stored handoff brief for Alpha Phase 2');
+    expect(copyBtn?.textContent).toBe('Copied');
+
+    // Search bypasses folding and shows flat position/role pills on all 3 rows
+    searchInput.value = 'Alpha';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(trs[0].querySelector('.aispp-lib-chain-btn')?.textContent).toBe('⛓ Latest · 3/3 ▾');
+    expect(trs[1].querySelector('.aispp-lib-chain-btn')?.textContent).toBe('⛓ #2 · 2/3 ▾');
+    expect(trs[2].querySelector('.aispp-lib-chain-btn')?.textContent).toBe('⛓ OG · 1/3 ▾');
 
     await manager.disposeAll();
     storage.dispose();

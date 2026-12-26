@@ -1,16 +1,19 @@
-import type { LibraryRowInfo } from '../../adapters/aistudio/types';
 import type { PluginContext } from '../../core/types';
 import { h } from '../../core/ui/dom';
 import { getViewportSize, listenViewportResize } from '../../core/ui/position';
 import { normalizePinnedChats, type PinnedChat } from '../real-links/pins';
+import type { ChatStatsMap } from './chat-stats';
 import {
+  buildHistoryChainPopoverModel,
   organizeHistoryRows,
+  type HistoryChainPopoverModel,
   type HistoryFilter,
   type HistoryFilterCounts,
-  type HistoryRowViewModel,
+  type HistoryRowInput,
 } from './history-logic';
-import { stripTransferPrefix, type LineageStore } from './lineage';
-import type { HandoffWorkflowSettings } from './state';
+import type { LineageStore } from './lineage';
+import { isPlainLeftClick } from './lineage-ui';
+import type { HandoffHistoryEntry, HandoffWorkflowSettings } from './state';
 
 const REAL_LINKS_PLUGIN_ID = 'real-links';
 const REAL_LINKS_PINS_KEY = 'pins';
@@ -157,18 +160,17 @@ const HISTORY_TOOLBAR_SHADOW_CSS = `
 
 export interface HistoryOrganizerCallbacks {
   getLineageStore: () => LineageStore;
+  getChatStats?: () => ChatStatsMap;
+  getHistorySync?: () => HandoffHistoryEntry[];
+  getHistory?: () => Promise<HandoffHistoryEntry[]>;
   getRenamePrefix: () => string;
   isEnabled: () => boolean;
   isGroupChainsEnabled: () => boolean;
   onToggleGroupChains: (next: boolean) => void;
   onOpenLineageMap: (chainRootId?: string) => void;
-}
-
-interface ChainPopoverEntry {
-  row: LibraryRowInfo;
-  isHead: boolean;
-  isTransferred: boolean;
-  isPinned: boolean;
+  onNavigate?: (chatId: string) => void;
+  onCopyBrief?: (text: string) => Promise<void> | void;
+  onEnsureStatsBackfilled?: () => Promise<boolean>;
 }
 
 export class HistoryPageOrganizer {
@@ -199,7 +201,11 @@ export class HistoryPageOrganizer {
   private popoverEl: HTMLDivElement | null = null;
   private popoverAnchorEl: HTMLElement | null = null;
   private popoverChainKey: string | null = null;
+  private popoverChainRootId: string | null = null;
   private unbindPopoverDismiss: Array<() => void> = [];
+  private copyFeedbackTimerIds: number[] = [];
+  private historyCache: HandoffHistoryEntry[] = [];
+  private lastRowInputs: HistoryRowInput[] = [];
 
   constructor(ctx: PluginContext<HandoffWorkflowSettings>, cb: HistoryOrganizerCallbacks) {
     this.ctx = ctx;
@@ -253,6 +259,21 @@ export class HistoryPageOrganizer {
     }
   }
 
+  handleTelemetryUpdated(): void {
+    if (this.active) {
+      this.scheduleOrganize(50);
+    }
+  }
+
+  handleHistoryUpdated(): void {
+    if (this.cb.getHistorySync) {
+      this.historyCache = this.cb.getHistorySync();
+    }
+    if (this.active && this.popoverEl && this.popoverChainRootId) {
+      this.refreshOpenPopover();
+    }
+  }
+
   dispose(): void {
     this.deactivate();
     this.unsubPins?.();
@@ -290,6 +311,13 @@ export class HistoryPageOrganizer {
     void this.loadPins().then(() => {
       if (this.active) this.organizeNow();
     });
+    if (this.cb.onEnsureStatsBackfilled) {
+      void this.cb.onEnsureStatsBackfilled().then((changed) => {
+        if (changed && this.active) {
+          this.scheduleOrganize(30);
+        }
+      });
+    }
     this.attachAndOrganize();
     this.scheduleMountRetries();
   }
@@ -544,30 +572,32 @@ export class HistoryPageOrganizer {
     const searchQuery = this.ctx.adapter.selectors.getLibrarySearchQuery(document);
     const groupChains = this.cb.isGroupChainsEnabled();
     const renamePrefix = this.cb.getRenamePrefix();
+    const chatStats = this.cb.getChatStats?.() ?? {};
+
+    const rowInputs: HistoryRowInput[] = rows.map((r) => ({
+      index: r.index,
+      title: r.title,
+      promptId: r.promptId,
+      updatedText: r.updatedText,
+    }));
 
     const result = organizeHistoryRows({
-      rows: rows.map((r) => ({
-        index: r.index,
-        title: r.title,
-        promptId: r.promptId,
-        updatedText: r.updatedText,
-      })),
+      rows: rowInputs,
       lineage: this.cb.getLineageStore(),
       pins: this.pins,
       filter: this.filter,
       groupChains,
       searchQuery,
       renamePrefix,
+      chatStats,
     });
 
-    this.updateToolbarUI(result.counts, result.searchBypassActive, groupChains);
+    this.lastRowInputs = rowInputs.map((input, idx) => ({
+      ...input,
+      promptId: result.viewModels[idx]?.resolvedPromptId ?? input.promptId,
+    }));
 
-    const rowByIndex = new Map<number, LibraryRowInfo>();
-    const vmByIndex = new Map<number, HistoryRowViewModel>();
-    for (let i = 0; i < rows.length; i++) {
-      rowByIndex.set(rows[i].index, rows[i]);
-      vmByIndex.set(result.viewModels[i].rowIndex, result.viewModels[i]);
-    }
+    this.updateToolbarUI(result.counts, result.searchBypassActive, groupChains);
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
@@ -575,23 +605,29 @@ export class HistoryPageOrganizer {
 
       this.ctx.adapter.actions.setLibraryRowHidden(row.rowEl, !vm.visible);
 
-      const hasFolded = vm.chainRole === 'head' && vm.foldedMembers.length > 0;
+      const pill = vm.chainPill;
       const isUnlinkedTransferred = vm.isTransferred && vm.chainId === null;
 
       this.ctx.adapter.actions.syncLibraryRowBadges(
         row,
         {
           isPinned: vm.isPinned,
-          chainCount: hasFolded ? 1 + vm.foldedMembers.length : 0,
+          chainCount: pill ? pill.stepCount : 0,
+          chainLabel: pill?.label,
+          chainTitle: pill?.tooltip,
+          chainTone: pill?.tone,
+          chainMetaText: pill?.turnsLabel ?? undefined,
+          chainCustomTitle: pill?.customChainTitle ?? undefined,
           showArchived: isUnlinkedTransferred,
           showLink: isUnlinkedTransferred,
         },
         {
-          onChainBadgeClick: hasFolded
-            ? (anchorEl) => {
-                this.toggleChainPopover(anchorEl, row, vm, rowByIndex, vmByIndex);
-              }
-            : undefined,
+          onChainBadgeClick:
+            pill && vm.chainRootId
+              ? (anchorEl) => {
+                  this.toggleChainPopover(anchorEl, vm.chainRootId!, row.index);
+                }
+              : undefined,
           onLinkClick: isUnlinkedTransferred
             ? () => {
                 this.closePopover();
@@ -600,6 +636,10 @@ export class HistoryPageOrganizer {
             : undefined,
         }
       );
+    }
+
+    if (this.popoverEl && this.popoverChainRootId) {
+      this.refreshOpenPopover();
     }
   }
 
@@ -646,108 +686,307 @@ export class HistoryPageOrganizer {
 
   private toggleChainPopover(
     anchorEl: HTMLElement,
-    headRow: LibraryRowInfo,
-    headVm: HistoryRowViewModel,
-    rowByIndex: Map<number, LibraryRowInfo>,
-    vmByIndex: Map<number, HistoryRowViewModel>
+    chainRootId: string,
+    rowIndex: number
   ): void {
-    const chainKey = `${headVm.chainRootId ?? headRow.index}:${headRow.index}`;
+    const chainKey = `${chainRootId}:${rowIndex}`;
     if (this.popoverEl && this.popoverChainKey === chainKey) {
       this.closePopover();
       return;
     }
 
-    const entries: ChainPopoverEntry[] = [
-      {
-        row: headRow,
-        isHead: true,
-        isTransferred: headVm.isTransferred,
-        isPinned: headVm.isPinned,
-      },
-    ];
-
-    for (const member of headVm.foldedMembers) {
-      const memberRow = rowByIndex.get(member.rowIndex);
-      if (!memberRow) continue;
-      const memberVm = vmByIndex.get(member.rowIndex);
-      entries.push({
-        row: memberRow,
-        isHead: false,
-        isTransferred: member.isTransferred,
-        isPinned: Boolean(memberVm?.isPinned),
-      });
+    if (this.cb.getHistorySync) {
+      this.historyCache = this.cb.getHistorySync();
     }
 
-    // Order newest -> oldest by row index
-    entries.sort((a, b) => a.row.index - b.row.index);
+    const model = this.buildPopoverModel(chainRootId);
+    if (!model) {
+      this.closePopover();
+      return;
+    }
 
     this.closePopover();
     this.popoverAnchorEl = anchorEl;
     this.popoverChainKey = chainKey;
+    this.popoverChainRootId = chainRootId;
 
-    const renamePrefix = this.cb.getRenamePrefix();
-    const cleanHeadTitle =
-      stripTransferPrefix(headRow.title, renamePrefix) || headRow.title || 'Chat Chain';
+    const popover = this.renderPopover(model);
+    this.popoverEl = popover;
+    this.ctx.ui.mountFloatingPanel(CHAIN_POPOVER_PANEL_ID, popover);
+    this.positionPopover();
+    this.bindPopoverDismiss();
 
-    const listEl = h(
-      'div',
-      { className: 'aispp-ho-pop-list' },
-      entries.map((entry) => {
-        const displayTitle = entry.row.title || entry.row.promptId || 'Untitled prompt';
-        return h(
+    if (this.cb.getHistory) {
+      const openedEl = popover;
+      void this.cb.getHistory().then((entries) => {
+        if (this.popoverEl !== openedEl) return;
+        const prevSig = this.historyCache.map((hItem) => hItem.id).join(',');
+        const nextSig = entries.map((hItem) => hItem.id).join(',');
+        this.historyCache = entries;
+        if (prevSig !== nextSig) {
+          this.refreshOpenPopover();
+        }
+      });
+    }
+
+    if (this.cb.onEnsureStatsBackfilled) {
+      const openedEl = popover;
+      void this.cb.onEnsureStatsBackfilled().then((changed) => {
+        if (changed && this.popoverEl === openedEl) {
+          this.refreshOpenPopover();
+        }
+      });
+    }
+  }
+
+  private buildPopoverModel(chainRootId: string): HistoryChainPopoverModel | null {
+    return buildHistoryChainPopoverModel({
+      chainRootId,
+      lineage: this.cb.getLineageStore(),
+      chatStats: this.cb.getChatStats?.() ?? {},
+      history: this.historyCache,
+      pins: this.pins,
+      rows: this.lastRowInputs,
+      renamePrefix: this.cb.getRenamePrefix(),
+    });
+  }
+
+  private refreshOpenPopover(): void {
+    if (!this.popoverEl || !this.popoverChainRootId || !this.popoverAnchorEl) return;
+    if (!this.popoverAnchorEl.isConnected) {
+      this.closePopover();
+      return;
+    }
+    const model = this.buildPopoverModel(this.popoverChainRootId);
+    if (!model) {
+      this.closePopover();
+      return;
+    }
+    this.clearCopyFeedbackTimers();
+    const nextEl = this.renderPopover(model);
+    this.popoverEl = nextEl;
+    this.ctx.ui.mountFloatingPanel(CHAIN_POPOVER_PANEL_ID, nextEl);
+    this.positionPopover();
+  }
+
+  private navigateToPrompt(promptId: string, href: string): void {
+    if (this.cb.onNavigate) {
+      this.cb.onNavigate(promptId);
+      return;
+    }
+    if (typeof this.ctx.adapter.actions.navigateToPrompt === 'function') {
+      this.ctx.adapter.actions.navigateToPrompt(promptId);
+      return;
+    }
+    try {
+      location.assign(href);
+    } catch {
+      // ignore in restricted environments
+    }
+  }
+
+  private renderPopover(model: HistoryChainPopoverModel): HTMLDivElement {
+    const isBranched = model.branchCount > 0;
+
+    const summaryStrip =
+      model.summaryChips.length > 0
+        ? h(
+            'div',
+            {
+              className: 'aispp-ho-pop-summary',
+              role: 'region',
+              'aria-label': 'Chain telemetry summary',
+            },
+            model.summaryChips.map((chip) =>
+              h(
+                'span',
+                {
+                  className: `aispp-lineage-stat-chip${chip.kind === 'cost' ? ' is-cost' : ''}`,
+                  title: chip.tooltip,
+                },
+                chip.label
+              )
+            )
+          )
+        : null;
+
+    const timelineItems = model.steps.map((step) => {
+      const rolePills: HTMLElement[] = [];
+      if (step.isRoot) {
+        rolePills.push(h('span', { className: 'aispp-lineage-pill is-og is-micro' }, 'OG'));
+      }
+      if (step.isLatest) {
+        rolePills.push(h('span', { className: 'aispp-lineage-pill is-latest is-micro' }, 'Latest'));
+      }
+      if (step.isTransferred) {
+        rolePills.push(
+          h('span', { className: 'aispp-lineage-pill is-transferred is-micro' }, 'Transferred')
+        );
+      }
+
+      let copyBtn: HTMLButtonElement | null = null;
+      if (step.briefText) {
+        const briefToCopy = step.briefText;
+        const copyTitle = step.briefSizeLabel
+          ? `Copy handoff brief (${step.briefSizeLabel})`
+          : 'Copy handoff brief';
+        let resetTimerId = -1;
+        const btn = h(
           'button',
           {
             type: 'button',
-            className: `aispp-ho-pop-item${entry.isHead ? ' is-head' : ''}`,
-            title: displayTitle,
-            onClick: () => {
-              this.closePopover();
-              this.ctx.adapter.actions.openLibraryRow(entry.row);
+            className: 'aispp-lineage-tl-copy',
+            title: copyTitle,
+            'aria-label': `Copy handoff brief for step #${step.stepNumber}`,
+            onClick: (e: MouseEvent) => {
+              e.preventDefault();
+              e.stopPropagation();
+              void this.cb.onCopyBrief?.(briefToCopy);
+              btn.textContent = 'Copied';
+              btn.classList.add('is-copied');
+              if (resetTimerId !== -1) {
+                this.ctx.timers.clearTimeout(resetTimerId);
+              }
+              resetTimerId = this.ctx.timers.setTimeout(() => {
+                resetTimerId = -1;
+                if (btn.isConnected) {
+                  btn.textContent = 'Copy';
+                  btn.classList.remove('is-copied');
+                }
+              }, 1500);
+              this.copyFeedbackTimerIds.push(resetTimerId);
             },
           },
+          'Copy'
+        );
+        copyBtn = btn;
+      }
+
+      const linkEl = h(
+        'a',
+        {
+          href: step.href,
+          rel: 'noopener',
+          className: 'aispp-lineage-tl-link',
+          title: step.rawTitle,
+          onClick: (e: MouseEvent) => {
+            if (!isPlainLeftClick(e)) {
+              return;
+            }
+            e.preventDefault();
+            this.closePopover();
+            this.navigateToPrompt(step.promptId, step.href);
+          },
+        },
+        step.displayTitle
+      );
+
+      const hasMeta = Boolean(step.statsSummary) || Boolean(step.relativeTime);
+      const indentPx = isBranched ? Math.min(3, Math.max(0, step.depth - 1)) * 10 : 0;
+
+      return h(
+        'div',
+        {
+          className: `aispp-lineage-tl-item${step.isLatest ? ' is-latest' : ''}`,
+          role: 'listitem',
+          dataset: { promptId: step.promptId },
+          style: indentPx > 0 ? { paddingLeft: `${indentPx}px` } : undefined,
+        },
+        h(
+          'div',
+          { className: 'aispp-lineage-tl-rail', 'aria-hidden': 'true' },
+          h('span', { className: `aispp-lineage-tl-dot${step.isLatest ? ' is-latest' : ''}` })
+        ),
+        h(
+          'div',
+          { className: 'aispp-lineage-tl-content' },
           h(
             'div',
-            { className: 'aispp-ho-pop-item-main' },
-            h(
-              'div',
-              { className: 'aispp-ho-pop-item-title' },
-              entry.isPinned ? '📌 ' : '',
-              displayTitle
-            ),
-            h(
-              'div',
-              { className: 'aispp-ho-pop-item-meta' },
-              entry.isHead
-                ? h('span', { className: 'aispp-ho-pop-tag is-latest' }, 'Latest')
-                : null,
-              entry.isTransferred
-                ? h('span', { className: 'aispp-ho-pop-tag is-transferred' }, '[TRANSFERRED]')
-                : null,
-              entry.row.updatedText
-                ? h('span', { className: 'aispp-ho-pop-updated' }, entry.row.updatedText)
-                : null
-            )
+            { className: 'aispp-lineage-tl-top' },
+            h('span', { className: 'aispp-lineage-step-badge is-mini' }, `#${step.stepNumber}`),
+            step.isPinned
+              ? h(
+                  'span',
+                  {
+                    className: 'aispp-ho-pop-pin',
+                    title: 'Pinned chat',
+                    'aria-label': 'Pinned chat',
+                  },
+                  '📌'
+                )
+              : null,
+            linkEl,
+            copyBtn
+              ? h('span', { className: 'aispp-lineage-tl-right' }, copyBtn)
+              : null
           ),
-          h('span', { className: 'aispp-ho-pop-open', 'aria-hidden': 'true' }, '↗')
-        );
-      })
-    );
+          rolePills.length > 0
+            ? h('div', { className: 'aispp-lineage-tl-pills' }, rolePills)
+            : null,
+          hasMeta
+            ? h(
+                'div',
+                { className: 'aispp-ho-pop-step-meta' },
+                step.statsSummary
+                  ? h(
+                      'span',
+                      { className: 'aispp-lineage-tl-stats', title: step.statsTooltip },
+                      step.statsSummary
+                    )
+                  : null,
+                step.statsSummary && step.relativeTime
+                  ? h('span', { className: 'aispp-ho-pop-meta-sep', 'aria-hidden': 'true' }, '·')
+                  : null,
+                step.relativeTime
+                  ? h(
+                      'span',
+                      { className: 'aispp-lineage-pop-row-meta', title: step.timeTooltip },
+                      step.relativeTime
+                    )
+                  : null
+              )
+            : null,
+          step.note
+            ? h(
+                'div',
+                { className: 'aispp-lineage-tl-note', title: step.note },
+                `📝 ${step.note}`
+              )
+            : null
+        )
+      );
+    });
 
-    const popover = h(
+    return h(
       'div',
       {
         className: 'aispp-ho-popover',
         role: 'dialog',
-        'aria-label': `Lineage chain for ${cleanHeadTitle}`,
+        'aria-label': `Lineage chain for ${model.headerTitle}`,
       },
       h(
         'div',
         { className: 'aispp-ho-pop-head' },
         h(
           'div',
-          { className: 'aispp-ho-pop-head-copy' },
-          h('span', { className: 'aispp-ho-pop-title' }, cleanHeadTitle),
-          h('span', { className: 'aispp-lineage-step-chip' }, `${entries.length} chats`)
+          { className: 'aispp-ho-pop-head-main' },
+          h(
+            'div',
+            { className: 'aispp-ho-pop-head-copy' },
+            h(
+              'span',
+              { className: 'aispp-ho-pop-title', title: model.headerTitle },
+              model.headerTitle
+            ),
+            h('span', { className: 'aispp-lineage-step-chip' }, model.countBadgeText)
+          ),
+          model.ogSubtitle
+            ? h(
+                'div',
+                { className: 'aispp-ho-pop-subtitle', title: model.ogSubtitle },
+                model.ogSubtitle
+              )
+            : null
         ),
         h(
           'button',
@@ -760,7 +999,16 @@ export class HistoryPageOrganizer {
           '✕'
         )
       ),
-      listEl,
+      summaryStrip,
+      h(
+        'div',
+        {
+          className: 'aispp-lineage-timeline aispp-ho-pop-timeline',
+          role: 'list',
+          'aria-label': 'Chain timeline',
+        },
+        timelineItems
+      ),
       h(
         'div',
         { className: 'aispp-ho-pop-foot' },
@@ -770,7 +1018,7 @@ export class HistoryPageOrganizer {
             type: 'button',
             className: 'aispp-btn aispp-btn-sm',
             onClick: () => {
-              const rootId = headVm.chainRootId ?? undefined;
+              const rootId = model.chainRootId;
               this.closePopover();
               this.cb.onOpenLineageMap(rootId);
             },
@@ -779,11 +1027,13 @@ export class HistoryPageOrganizer {
         )
       )
     );
+  }
 
-    this.popoverEl = popover;
-    this.ctx.ui.mountFloatingPanel(CHAIN_POPOVER_PANEL_ID, popover);
-    this.positionPopover();
-    this.bindPopoverDismiss();
+  private clearCopyFeedbackTimers(): void {
+    for (const id of this.copyFeedbackTimerIds) {
+      this.ctx.timers.clearTimeout(id);
+    }
+    this.copyFeedbackTimerIds = [];
   }
 
   private positionPopover(): void {
@@ -854,6 +1104,7 @@ export class HistoryPageOrganizer {
   }
 
   closePopover(): void {
+    this.clearCopyFeedbackTimers();
     for (const unbind of this.unbindPopoverDismiss) {
       unbind();
     }
@@ -864,6 +1115,7 @@ export class HistoryPageOrganizer {
     }
     this.popoverAnchorEl = null;
     this.popoverChainKey = null;
+    this.popoverChainRootId = null;
   }
 
   /** Exposed for tests to verify toolbar shadow DOM rendering cleanly. */

@@ -197,6 +197,11 @@ export interface LibraryRowInfo {
 export interface LibraryRowBadgeSpec {
   isPinned: boolean;
   chainCount: number;
+  chainLabel?: string;
+  chainTitle?: string;
+  chainTone?: 'grouped' | 'og' | 'latest' | 'step';
+  chainMetaText?: string;
+  chainCustomTitle?: string;
   showArchived: boolean;
   showLink: boolean;
 }

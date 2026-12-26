@@ -56,7 +56,7 @@ export function formatBriefSize(charCount?: number): string | null {
   return formatBriefTokensEstimate(charCount) || null;
 }
 
-function formatTooltipDateTime(ts?: number): string {
+export function formatTooltipDateTime(ts?: number): string {
   if (!ts || !Number.isFinite(ts) || ts <= 0) return '';
   try {
     return new Date(ts).toLocaleString(undefined, {
@@ -70,11 +70,11 @@ function formatTooltipDateTime(ts?: number): string {
   }
 }
 
-const CONTEXT_SIZE_TOOLTIP = 'Chat length (context window) shown at the top of AI Studio';
-const CHAIN_MAX_SIZE_TOOLTIP =
+export const CONTEXT_SIZE_TOOLTIP = 'Chat length (context window) shown at the top of AI Studio';
+export const CHAIN_MAX_SIZE_TOOLTIP =
   'Largest chat length (context window) across steps in this chain';
 
-function buildTokenBreakdownTitle(
+export function buildTokenBreakdownTitle(
   inTok: number,
   outTok: number,
   thinkTok: number
@@ -82,7 +82,7 @@ function buildTokenBreakdownTitle(
   return `Cumulative tokens used across all turns (each turn re-sends prior chat history). In: ${formatCompactTokens(inTok)} · Out: ${formatCompactTokens(outTok)} · Think: ${formatCompactTokens(thinkTok)}`;
 }
 
-function buildLifespanTitle(stats: ChatTelemetryStats): string {
+export function buildLifespanTitle(stats: ChatTelemetryStats): string {
   const parts: string[] = [];
   if (stats.firstSeenAt > 0) {
     parts.push(`First seen: ${formatTooltipDateTime(stats.firstSeenAt)}`);
@@ -92,6 +92,24 @@ function buildLifespanTitle(stats: ChatTelemetryStats): string {
   }
   if (stats.transferredAt && stats.transferredAt > 0) {
     parts.push(`Transferred: ${formatTooltipDateTime(stats.transferredAt)}`);
+  }
+  return parts.join(' · ');
+}
+
+export function buildChainSpanTitle(rollup: {
+  spanMs: number;
+  firstSeenAt: number | null;
+  lastActiveAt: number | null;
+}): string {
+  const parts: string[] = [];
+  if (rollup.spanMs > 0) {
+    parts.push(`Span: ${formatDuration(rollup.spanMs)}`);
+  }
+  if (rollup.firstSeenAt) {
+    parts.push(`First seen: ${formatTooltipDateTime(rollup.firstSeenAt)}`);
+  }
+  if (rollup.lastActiveAt) {
+    parts.push(`Last active: ${formatTooltipDateTime(rollup.lastActiveAt)}`);
   }
   return parts.join(' · ');
 }
@@ -118,7 +136,7 @@ function getDisplayTitle(rawTitle: string, chatId: string, renamePrefix?: string
   return clean || chatId;
 }
 
-function isPlainLeftClick(e: MouseEvent): boolean {
+export function isPlainLeftClick(e: MouseEvent): boolean {
   return e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;
 }
 
@@ -166,7 +184,7 @@ function createPromptLink(
   );
 }
 
-function findHistoryBrief(
+export function findHistoryBrief(
   history: readonly HandoffHistoryEntry[],
   edge: LineageEdge | null
 ): HandoffHistoryEntry | null {
@@ -1411,22 +1429,13 @@ export class LineageMapModal {
         );
       }
       if (rollup.totalActiveMs > 0) {
-        const spanParts: string[] = [];
-        if (rollup.spanMs > 0) {
-          spanParts.push(`Span: ${formatDuration(rollup.spanMs)}`);
-        }
-        if (rollup.firstSeenAt) {
-          spanParts.push(`First seen: ${formatTooltipDateTime(rollup.firstSeenAt)}`);
-        }
-        if (rollup.lastActiveAt) {
-          spanParts.push(`Last active: ${formatTooltipDateTime(rollup.lastActiveAt)}`);
-        }
+        const spanTitle = buildChainSpanTitle(rollup);
         summaryItems.push(
           h(
             'span',
             {
               className: 'aispp-lineage-stat-chip',
-              title: spanParts.join(' · ') || undefined,
+              title: spanTitle || undefined,
             },
             `Active ${formatDuration(rollup.totalActiveMs)}`
           )

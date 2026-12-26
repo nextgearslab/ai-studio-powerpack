@@ -84,6 +84,62 @@ const LIBRARY_PAGE_CSS = `
   border-color: rgba(138, 180, 248, 0.85);
 }
 
+.aispp-lib-chain-btn.is-og {
+  color: #ddd6fe;
+  border-color: rgba(167, 139, 250, 0.48);
+  background: rgba(167, 139, 250, 0.16);
+}
+
+.aispp-lib-chain-btn.is-og:hover {
+  background: rgba(167, 139, 250, 0.28);
+  border-color: rgba(167, 139, 250, 0.82);
+}
+
+.aispp-lib-chain-btn.is-latest {
+  color: #81c995;
+  border-color: rgba(129, 201, 149, 0.48);
+  background: rgba(129, 201, 149, 0.15);
+}
+
+.aispp-lib-chain-btn.is-latest:hover {
+  background: rgba(129, 201, 149, 0.26);
+  border-color: rgba(129, 201, 149, 0.82);
+}
+
+.aispp-lib-chain-btn.is-step {
+  color: #c4c7c5;
+  border-color: rgba(154, 160, 166, 0.44);
+  background: rgba(154, 160, 166, 0.13);
+}
+
+.aispp-lib-chain-btn.is-step:hover {
+  color: #e8eaed;
+  background: rgba(138, 180, 248, 0.2);
+  border-color: rgba(138, 180, 248, 0.6);
+}
+
+.aispp-lib-chain-meta {
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(154, 160, 166, 0.88);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.aispp-lib-chain-custom-name {
+  display: inline-block;
+  max-width: 132px;
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(154, 160, 166, 0.84);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+  user-select: none;
+}
+
 .aispp-lib-chain-btn:focus-visible,
 .aispp-lib-link-btn:focus-visible {
   outline: 2px solid #8ab4f8;
@@ -137,6 +193,36 @@ const LIBRARY_PAGE_CSS = `
   }
   .aispp-lib-chain-btn:hover {
     background: rgba(26, 115, 232, 0.2);
+  }
+  .aispp-lib-chain-btn.is-og {
+    color: #6d28d9;
+    border-color: rgba(109, 40, 217, 0.38);
+    background: rgba(109, 40, 217, 0.09);
+  }
+  .aispp-lib-chain-btn.is-og:hover {
+    background: rgba(109, 40, 217, 0.17);
+  }
+  .aispp-lib-chain-btn.is-latest {
+    color: #137333;
+    border-color: rgba(19, 115, 51, 0.38);
+    background: rgba(19, 115, 51, 0.09);
+  }
+  .aispp-lib-chain-btn.is-latest:hover {
+    background: rgba(19, 115, 51, 0.17);
+  }
+  .aispp-lib-chain-btn.is-step {
+    color: #444746;
+    border-color: rgba(95, 99, 104, 0.36);
+    background: rgba(95, 99, 104, 0.08);
+  }
+  .aispp-lib-chain-btn.is-step:hover {
+    background: rgba(26, 115, 232, 0.14);
+    border-color: rgba(26, 115, 232, 0.45);
+    color: #1a73e8;
+  }
+  .aispp-lib-chain-meta,
+  .aispp-lib-chain-custom-name {
+    color: #5f6368;
   }
   .aispp-lib-archived-pill {
     color: #5f6368;
@@ -528,7 +614,19 @@ export function syncLibraryRowBadges(
   const host = getBadgeMountHost(row);
   if (!host) return;
 
-  const hasAny = spec.isPinned || spec.chainCount >= 2 || spec.showArchived || spec.showLink;
+  const effectiveChainLabel =
+    spec.chainLabel?.trim() || (spec.chainCount >= 2 ? `${spec.chainCount} chats` : '');
+  const hasChainPill = effectiveChainLabel.length > 0;
+  const effectiveChainTone = spec.chainTone ?? 'grouped';
+  const effectiveChainTitle =
+    spec.chainTitle?.trim() ||
+    (spec.chainCount >= 2
+      ? `View all ${spec.chainCount} chats in this lineage chain`
+      : 'View lineage chain timeline');
+  const effectiveChainMeta = spec.chainMetaText?.trim() || '';
+  const effectiveCustomTitle = spec.chainCustomTitle?.trim() || '';
+
+  const hasAny = spec.isPinned || hasChainPill || spec.showArchived || spec.showLink;
   const existing = host.querySelector<HTMLElement>(`:scope > span[${LIBRARY_BADGES_ATTR}="1"]`);
 
   if (!hasAny) {
@@ -539,7 +637,17 @@ export function syncLibraryRowBadges(
     return;
   }
 
-  const sig = `${spec.isPinned ? 1 : 0}|${spec.chainCount}|${spec.showArchived ? 1 : 0}|${spec.showLink ? 1 : 0}`;
+  const sig = [
+    spec.isPinned ? 1 : 0,
+    spec.chainCount,
+    effectiveChainLabel,
+    effectiveChainTone,
+    effectiveChainTitle,
+    effectiveChainMeta,
+    effectiveCustomTitle,
+    spec.showArchived ? 1 : 0,
+    spec.showLink ? 1 : 0,
+  ].join('|');
   if (existing && existing.getAttribute('data-aispp-badge-sig') === sig) {
     badgeCallbacksMap.set(existing, callbacks);
     return;
@@ -572,13 +680,15 @@ export function syncLibraryRowBadges(
     );
   }
 
-  if (spec.chainCount >= 2) {
+  if (hasChainPill) {
+    const toneClass =
+      effectiveChainTone !== 'grouped' ? ` is-${effectiveChainTone}` : '';
     const chainBtn = h(
       'button',
       {
         type: 'button',
-        className: 'aispp-lib-chain-btn',
-        title: `View all ${spec.chainCount} chats in this lineage chain`,
+        className: `aispp-lib-chain-btn${toneClass}`,
+        title: effectiveChainTitle,
         'aria-haspopup': 'dialog',
         onClick: (e: MouseEvent) => {
           e.preventDefault();
@@ -586,9 +696,35 @@ export function syncLibraryRowBadges(
           badgeCallbacksMap.get(wrapper)?.onChainBadgeClick?.(chainBtn);
         },
       },
-      `⛓ ${spec.chainCount} chats ▾`
+      `⛓ ${effectiveChainLabel} ▾`
     );
     wrapper.appendChild(chainBtn);
+
+    if (effectiveChainMeta) {
+      wrapper.appendChild(
+        h(
+          'span',
+          {
+            className: 'aispp-lib-chain-meta',
+            title: `Total turns across this chain: ${effectiveChainMeta}`,
+          },
+          effectiveChainMeta
+        )
+      );
+    }
+
+    if (effectiveCustomTitle) {
+      wrapper.appendChild(
+        h(
+          'span',
+          {
+            className: 'aispp-lib-chain-custom-name',
+            title: `Chain: ${effectiveCustomTitle}`,
+          },
+          `· ${effectiveCustomTitle}`
+        )
+      );
+    }
   }
 
   if (spec.showArchived) {

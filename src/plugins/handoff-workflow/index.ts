@@ -490,6 +490,7 @@ class HandoffWorkflowController {
       this.activeVisitPromptId = ev.promptId;
       this.activeVisitHasTurnActivity = true;
       this.scheduleChatStatsSave();
+      this.historyOrganizer?.handleTelemetryUpdated();
       this.refreshLineageViewsIfOpen();
     });
 
@@ -539,6 +540,7 @@ class HandoffWorkflowController {
       if (this.lineageMapModal?.isOpen()) {
         void this.lineageMapModal.refresh();
       }
+      this.historyOrganizer?.handleHistoryUpdated();
     });
 
     // Keep lineage graph & badge synced across tabs
@@ -559,12 +561,16 @@ class HandoffWorkflowController {
         if (m) merged[pid] = m;
       }
       this.chatStats = pruneChatStatsMap(merged);
+      this.historyOrganizer?.handleTelemetryUpdated();
       this.refreshLineageViewsIfOpen();
     });
 
     // History Page Organizer (/library)
     this.historyOrganizer = new HistoryPageOrganizer(ctx, {
       getLineageStore: () => this.lineageStore,
+      getChatStats: () => this.chatStats,
+      getHistorySync: () => this.historyCache,
+      getHistory: () => loadHandoffHistory(ctx.storage),
       getRenamePrefix: () => this.settings.renamePrefix,
       isEnabled: () => Boolean(this.settings.organizeHistoryPage),
       isGroupChainsEnabled: () => Boolean(this.settings.historyGroupChains),
@@ -581,6 +587,12 @@ class HandoffWorkflowController {
       onOpenLineageMap: (rootId) => {
         void this.openLineageMap(rootId);
       },
+      onNavigate: (chatId) => this.navigateToPrompt(chatId),
+      onCopyBrief: copyBriefWithToast,
+      onEnsureStatsBackfilled: () =>
+        this.usageBackfilledOnce
+          ? Promise.resolve(false)
+          : this.maybeBackfillStatsFromUsageMeter(),
     });
     await this.historyOrganizer.init();
 

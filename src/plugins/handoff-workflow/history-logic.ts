@@ -1,12 +1,37 @@
 import { normalizePinnedChats, type PinnedChat } from '../real-links/pins';
 import {
+  computeChainTelemetryRollup,
+  formatBriefTokensEstimate,
+  formatCompactTokens,
+  formatDuration,
+  formatUsdCost,
+  mergeChatTelemetryStats,
+  type ChatStatsMap,
+  type ChatTelemetryStats,
+} from './chat-stats';
+import {
+  cleanDisplayTitle,
+  flattenChainSteps,
+  getChainDisplayTitle,
   getLineageChains,
   isPlaceholderTitle,
   normalizeLineageStore,
   stripTransferPrefix,
+  type LineageChain,
   type LineageStore,
+  type OrderedChainStep,
 } from './lineage';
-import { DEFAULT_RENAME_PREFIX } from './state';
+import {
+  CHAIN_MAX_SIZE_TOOLTIP,
+  CONTEXT_SIZE_TOOLTIP,
+  buildChainSpanTitle,
+  buildPromptHref,
+  buildTokenBreakdownTitle,
+  findHistoryBrief,
+  formatRelativeTime,
+  formatTooltipDateTime,
+} from './lineage-ui';
+import { DEFAULT_RENAME_PREFIX, type HandoffHistoryEntry } from './state';
 
 export type HistoryFilter = 'all' | 'active' | 'chains' | 'pinned' | 'transferred';
 
@@ -25,6 +50,17 @@ export interface HistoryFoldedMember {
   isTransferred: boolean;
 }
 
+export interface HistoryRowPillInfo {
+  mode: 'grouped' | 'flat';
+  label: string;
+  tone: 'grouped' | 'og' | 'latest' | 'step';
+  stepCount: number;
+  stepNumber: number | null;
+  turnsLabel: string | null;
+  customChainTitle: string | null;
+  tooltip: string;
+}
+
 export interface HistoryRowViewModel {
   rowIndex: number;
   visible: boolean;
@@ -36,6 +72,64 @@ export interface HistoryRowViewModel {
   foldedMembers: HistoryFoldedMember[];
   resolvedPromptId: string | null;
   chainRootId: string | null;
+  chainStepNumber: number | null;
+  chainTotalSteps: number;
+  isChainRoot: boolean;
+  isChainLatest: boolean;
+  chainPill: HistoryRowPillInfo | null;
+}
+
+export interface HistoryPopoverSummaryChip {
+  kind: 'max-size' | 'quota' | 'active' | 'cost';
+  label: string;
+  tooltip?: string;
+}
+
+export interface HistoryPopoverStepModel {
+  stepNumber: number;
+  promptId: string;
+  href: string;
+  rawTitle: string;
+  displayTitle: string;
+  depth: number;
+  isRoot: boolean;
+  isLatest: boolean;
+  isTransferred: boolean;
+  isPinned: boolean;
+  turns: number;
+  peakContextTokens: number;
+  statsSummary: string;
+  statsTooltip?: string;
+  timestampMs: number | null;
+  relativeTime: string;
+  timeTooltip?: string;
+  note: string | null;
+  briefText: string | null;
+  briefSizeLabel: string | null;
+}
+
+export interface HistoryChainPopoverModel {
+  chainRootId: string;
+  headerTitle: string;
+  isCustomTitle: boolean;
+  ogSubtitle: string | null;
+  countBadgeText: string;
+  totalChats: number;
+  totalTurns: number;
+  branchCount: number;
+  summaryChips: HistoryPopoverSummaryChip[];
+  steps: HistoryPopoverStepModel[];
+}
+
+export interface BuildHistoryPopoverOptions {
+  chainRootId: string;
+  lineage: LineageStore;
+  chatStats?: ChatStatsMap;
+  history?: readonly HandoffHistoryEntry[];
+  pins?: readonly PinnedChat[];
+  rows?: readonly HistoryRowInput[];
+  renamePrefix?: string;
+  now?: number;
 }
 
 export interface HistoryFilterCounts {
@@ -55,6 +149,7 @@ export interface OrganizeHistoryOptions {
   groupChains: boolean;
   searchQuery: string;
   renamePrefix?: string;
+  chatStats?: ChatStatsMap;
 }
 
 export interface OrganizeHistoryResult {
@@ -91,6 +186,275 @@ function getNormalizedBaseTitle(title: string, renamePrefix?: string): string {
   return normalizeHistoryTitle(stripTransferPrefix(title, renamePrefix));
 }
 
+export function formatGroupedChainPillLabel(count: number): string {
+  const safe = Math.max(1, Math.floor(count));
+  return `${safe} ${safe === 1 ? 'chat' : 'chats'}`;
+}
+
+export function formatFlatChainPillLabel(
+  stepNumber: number,
+  totalSteps: number,
+  isRoot: boolean,
+  isLatest: boolean
+): { label: string; tone: 'og' | 'latest' | 'step' } {
+  const safeTotal = Math.max(1, Math.floor(totalSteps));
+  const safeStep = Math.min(safeTotal, Math.max(1, Math.floor(stepNumber)));
+
+  if (safeTotal <= 1) {
+    return {
+      label: `1/${safeTotal}`,
+      tone: isLatest ? 'latest' : isRoot ? 'og' : 'step',
+    };
+  }
+  if (isRoot && isLatest) {
+    return { label: 'OG · Latest', tone: 'latest' };
+  }
+  if (isRoot) {
+    return { label: `OG · ${safeStep}/${safeTotal}`, tone: 'og' };
+  }
+  if (isLatest) {
+    return { label: `Latest · ${safeStep}/${safeTotal}`, tone: 'latest' };
+  }
+  return { label: `#${safeStep} · ${safeStep}/${safeTotal}`, tone: 'step' };
+}
+
+/**
+ * Formats a step title for display in the history chain popover:
+ * strips a redundant leading `[TRANSFERRED] ` (case-insensitive) or custom rename prefix
+ * ONLY when the `Transferred` pill is shown, while preserving the exact raw title for tooltips.
+ */
+export function formatHistoryStepTitle(
+  rawTitle: string,
+  showTransferredPill: boolean,
+  renamePrefix?: string,
+  fallbackId = 'Untitled prompt'
+): { displayTitle: string; rawTitle: string } {
+  const trimmedRaw = (rawTitle ?? '').trim();
+  const effectiveRaw = trimmedRaw || fallbackId;
+  if (!showTransferredPill) {
+    return { displayTitle: effectiveRaw, rawTitle: effectiveRaw };
+  }
+  const stripped = stripTransferPrefix(effectiveRaw, renamePrefix);
+  return {
+    displayTitle: stripped || effectiveRaw,
+    rawTitle: effectiveRaw,
+  };
+}
+
+/**
+ * Resolves the best display timestamp (epoch ms) for a chain step, preferring
+ * `chatStats.lastActiveAt` and falling back to lineage edge/node timestamps.
+ */
+export function resolveStepTimestampMs(
+  stats: ChatTelemetryStats | null | undefined,
+  edgeFromParent: { createdAt?: number } | null | undefined,
+  node: { updatedAt?: number; createdAt?: number }
+): number | null {
+  if (
+    stats &&
+    typeof stats.lastActiveAt === 'number' &&
+    Number.isFinite(stats.lastActiveAt) &&
+    stats.lastActiveAt > 0
+  ) {
+    return stats.lastActiveAt;
+  }
+  if (
+    edgeFromParent &&
+    typeof edgeFromParent.createdAt === 'number' &&
+    Number.isFinite(edgeFromParent.createdAt) &&
+    edgeFromParent.createdAt > 0
+  ) {
+    return edgeFromParent.createdAt;
+  }
+  if (typeof node.updatedAt === 'number' && Number.isFinite(node.updatedAt) && node.updatedAt > 0) {
+    return node.updatedAt;
+  }
+  if (typeof node.createdAt === 'number' && Number.isFinite(node.createdAt) && node.createdAt > 0) {
+    return node.createdAt;
+  }
+  return null;
+}
+
+export function buildHistoryChainPopoverModel(
+  options: BuildHistoryPopoverOptions
+): HistoryChainPopoverModel | null {
+  const lineage = normalizeLineageStore(options.lineage);
+  const chains = getLineageChains(lineage);
+  const chain: LineageChain | undefined =
+    chains.find((c) => c.rootNode.id === options.chainRootId) ??
+    chains.find((c) => c.nodeIds.includes(options.chainRootId));
+  if (!chain) return null;
+
+  const chatStats = options.chatStats ?? {};
+  const history = options.history ?? [];
+  const pins = normalizePinnedChats(options.pins ?? []);
+  const renamePrefix = options.renamePrefix;
+  const now = options.now ?? Date.now();
+
+  const pinnedIds = new Set<string>();
+  for (const pin of pins) {
+    if (pin.id) pinnedIds.add(pin.id);
+  }
+
+  const rowByPromptId = new Map<string, HistoryRowInput>();
+  for (const row of options.rows ?? []) {
+    if (row.promptId && !rowByPromptId.has(row.promptId)) {
+      rowByPromptId.set(row.promptId, row);
+    }
+  }
+
+  const orderedSteps = flattenChainSteps(chain);
+  const chainNodes = chain.nodeIds.map((id) => lineage.nodes[id] ?? { id });
+  const rollup = computeChainTelemetryRollup(chainNodes, chatStats);
+
+  const customName = lineage.chainNames?.[chain.rootNode.id]?.trim() || '';
+  let headerTitle = getChainDisplayTitle(chain, lineage, renamePrefix);
+  if (!customName && isPlaceholderTitle(headerTitle, chain.latestNodeId)) {
+    const latestRow = rowByPromptId.get(chain.latestNodeId);
+    const cleanedRowTitle = latestRow ? cleanDisplayTitle(latestRow.title, renamePrefix) : '';
+    if (cleanedRowTitle && !isPlaceholderTitle(cleanedRowTitle, chain.latestNodeId)) {
+      headerTitle = cleanedRowTitle;
+    }
+  }
+
+  const rootRow = rowByPromptId.get(chain.rootNode.id);
+  const rawRootTitle = !isPlaceholderTitle(chain.rootNode.title, chain.rootNode.id)
+    ? chain.rootNode.title
+    : (rootRow?.title ?? chain.rootNode.title);
+  const ogClean = cleanDisplayTitle(rawRootTitle, renamePrefix);
+  const ogSubtitle =
+    Boolean(ogClean) &&
+    !isPlaceholderTitle(ogClean, chain.rootNode.id) &&
+    ogClean.toLowerCase() !== headerTitle.toLowerCase()
+      ? `OG: ${ogClean}`
+      : null;
+
+  const totalChats = orderedSteps.length;
+  const chatPart = formatGroupedChainPillLabel(totalChats);
+  const countBadgeText =
+    rollup.totalTurns > 0
+      ? `${chatPart} · ${rollup.totalTurns} ${rollup.totalTurns === 1 ? 'turn' : 'turns'}`
+      : chatPart;
+
+  const summaryChips: HistoryPopoverSummaryChip[] = [];
+  if (rollup.peakContextTokens > 0) {
+    summaryChips.push({
+      kind: 'max-size',
+      label: `${formatCompactTokens(rollup.peakContextTokens)} max size`,
+      tooltip: CHAIN_MAX_SIZE_TOOLTIP,
+    });
+  }
+  if (rollup.totalTokens > 0) {
+    summaryChips.push({
+      kind: 'quota',
+      label: `${formatCompactTokens(rollup.totalTokens)} quota`,
+      tooltip: buildTokenBreakdownTitle(
+        rollup.totalInputTokens,
+        rollup.totalOutputTokens,
+        rollup.totalThinkingTokens
+      ),
+    });
+  }
+  if (rollup.totalActiveMs > 0) {
+    const spanTitle = buildChainSpanTitle(rollup);
+    summaryChips.push({
+      kind: 'active',
+      label: `Active ${formatDuration(rollup.totalActiveMs)}`,
+      tooltip: spanTitle || undefined,
+    });
+  }
+  const costStr = formatUsdCost(rollup.estimatedCostUsd);
+  if (costStr) {
+    summaryChips.push({
+      kind: 'cost',
+      label: costStr,
+      tooltip: 'Estimated API-equivalent cost across tracked turns in this chain',
+    });
+  }
+
+  const steps: HistoryPopoverStepModel[] = orderedSteps.map((step) => {
+    const row = rowByPromptId.get(step.node.id);
+    const candidateRowTitle = row?.title?.trim() ?? '';
+    const rawTitleSource =
+      candidateRowTitle && !isPlaceholderTitle(candidateRowTitle, step.node.id)
+        ? candidateRowTitle
+        : step.node.title?.trim() || step.node.id;
+
+    const isTransferred =
+      step.hasChildren || isTransferredTitle(rawTitleSource, renamePrefix);
+    const { displayTitle, rawTitle } = formatHistoryStepTitle(
+      rawTitleSource,
+      isTransferred,
+      renamePrefix,
+      step.node.id
+    );
+
+    const stepStats = mergeChatTelemetryStats(step.node.stats, chatStats[step.node.id]);
+    const turns = stepStats?.turns ?? 0;
+    const peakContextTokens = stepStats?.peakContextTokens ?? 0;
+
+    const statParts: string[] = [];
+    if (turns > 0) {
+      statParts.push(`${turns} ${turns === 1 ? 'turn' : 'turns'}`);
+    }
+    if (peakContextTokens > 0) {
+      statParts.push(`${formatCompactTokens(peakContextTokens)} size`);
+    }
+    const statsSummary = statParts.join(' · ');
+    const statsTooltip = peakContextTokens > 0 ? CONTEXT_SIZE_TOOLTIP : undefined;
+
+    const timestampMs = resolveStepTimestampMs(stepStats, step.edgeFromParent, step.node);
+    const relativeTime =
+      timestampMs !== null
+        ? formatRelativeTime(timestampMs, now)
+        : (row?.updatedText?.trim() ?? '');
+    const timeTooltip =
+      timestampMs !== null ? formatTooltipDateTime(timestampMs) || undefined : undefined;
+
+    const savedBrief = findHistoryBrief(history, step.edgeFromParent);
+    const briefText = savedBrief?.text || null;
+    const briefSizeLabel = briefText
+      ? formatBriefTokensEstimate(briefText.length) || null
+      : null;
+
+    return {
+      stepNumber: step.stepNumber,
+      promptId: step.node.id,
+      href: buildPromptHref(step.node.id),
+      rawTitle,
+      displayTitle,
+      depth: step.depth,
+      isRoot: step.isRoot,
+      isLatest: step.isLatestInChain,
+      isTransferred,
+      isPinned: pinnedIds.has(step.node.id),
+      turns,
+      peakContextTokens,
+      statsSummary,
+      statsTooltip,
+      timestampMs,
+      relativeTime,
+      timeTooltip,
+      note: step.node.note?.trim() || null,
+      briefText,
+      briefSizeLabel,
+    };
+  });
+
+  return {
+    chainRootId: chain.rootNode.id,
+    headerTitle,
+    isCustomTitle: Boolean(customName),
+    ogSubtitle,
+    countBadgeText,
+    totalChats,
+    totalTurns: rollup.totalTurns,
+    branchCount: chain.branchCount,
+    summaryChips,
+    steps,
+  };
+}
+
 interface MatchedRowState {
   input: HistoryRowInput;
   isTransferred: boolean;
@@ -114,8 +478,12 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
 
   // 1. Index lineage chains & node metadata in O(V + E)
   const chains = getLineageChains(lineage);
+  const chatStats = options.chatStats ?? {};
   const nodeToChainId = new Map<string, string>();
   const chainLatestNodeId = new Map<string, string>();
+  const chainTotalStepsById = new Map<string, number>();
+  const chainTotalTurnsById = new Map<string, number>();
+  const stepByNodeId = new Map<string, OrderedChainStep>();
   const hasOutgoing = new Set<string>();
 
   for (const edge of lineage.edges) {
@@ -137,6 +505,15 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
   for (const chain of chains) {
     const cid = chain.rootNode.id;
     chainLatestNodeId.set(cid, chain.latestNodeId);
+    const orderedSteps = flattenChainSteps(chain);
+    chainTotalStepsById.set(cid, orderedSteps.length);
+    for (const step of orderedSteps) {
+      stepByNodeId.set(step.node.id, step);
+    }
+    const chainNodes = chain.nodeIds.map((id) => lineage.nodes[id] ?? { id });
+    const rollup = computeChainTelemetryRollup(chainNodes, chatStats);
+    chainTotalTurnsById.set(cid, rollup.totalTurns);
+
     for (const nodeId of chain.nodeIds) {
       nodeToChainId.set(nodeId, cid);
       const node = lineage.nodes[nodeId];
@@ -356,6 +733,62 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
       }
     }
 
+    const foldedMembers = foldedMembersByPos.get(i) ?? [];
+    const matchedStep = st.matchedNodeId ? (stepByNodeId.get(st.matchedNodeId) ?? null) : null;
+    const chainTotalSteps = st.chainId !== null ? (chainTotalStepsById.get(st.chainId) ?? 0) : 0;
+    const chainStepNumber = matchedStep?.stepNumber ?? null;
+    const isChainRoot = Boolean(matchedStep?.isRoot);
+    const isChainLatest = Boolean(matchedStep?.isLatestInChain);
+
+    let chainPill: HistoryRowPillInfo | null = null;
+    if (st.chainId !== null && foldedIntoRowIndex === null && chainTotalSteps > 0) {
+      const hasFolded = chainRole === 'head' && foldedMembers.length > 0;
+      const rawCustomName = lineage.chainNames?.[st.chainId]?.trim() || '';
+      const cleanRowTitle = cleanDisplayTitle(st.input.title, renamePrefix) || st.input.title.trim();
+      const customChainTitle =
+        rawCustomName && rawCustomName.toLowerCase() !== cleanRowTitle.toLowerCase()
+          ? rawCustomName
+          : null;
+
+      if (hasFolded) {
+        const count = Math.max(1 + foldedMembers.length, chainTotalSteps);
+        const totalTurns = chainTotalTurnsById.get(st.chainId) ?? 0;
+        const turnsLabel =
+          totalTurns > 0 ? `${totalTurns} ${totalTurns === 1 ? 'turn' : 'turns'}` : null;
+        chainPill = {
+          mode: 'grouped',
+          label: formatGroupedChainPillLabel(count),
+          tone: 'grouped',
+          stepCount: count,
+          stepNumber: chainStepNumber,
+          turnsLabel,
+          customChainTitle,
+          tooltip: customChainTitle
+            ? `Chain: ${customChainTitle} · View all ${count} chats in this lineage chain`
+            : `View all ${count} chats in this lineage chain`,
+        };
+      } else {
+        const flat = formatFlatChainPillLabel(
+          chainStepNumber ?? 1,
+          chainTotalSteps,
+          isChainRoot,
+          isChainLatest
+        );
+        chainPill = {
+          mode: 'flat',
+          label: flat.label,
+          tone: flat.tone,
+          stepCount: chainTotalSteps,
+          stepNumber: chainStepNumber,
+          turnsLabel: null,
+          customChainTitle: null,
+          tooltip: customChainTitle
+            ? `Step ${chainStepNumber ?? 1} of ${chainTotalSteps} in "${customChainTitle}" · Click to view chain timeline`
+            : `Step ${chainStepNumber ?? 1} of ${chainTotalSteps} · Click to view chain timeline`,
+        };
+      }
+    }
+
     viewModels[i] = {
       rowIndex: st.input.index,
       visible,
@@ -364,9 +797,14 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
       chainId: st.chainId,
       chainRole,
       foldedIntoRowIndex,
-      foldedMembers: foldedMembersByPos.get(i) ?? [],
+      foldedMembers,
       resolvedPromptId: st.input.promptId ?? st.matchedNodeId,
       chainRootId: st.chainId,
+      chainStepNumber,
+      chainTotalSteps,
+      isChainRoot,
+      isChainLatest,
+      chainPill,
     };
   }
 
