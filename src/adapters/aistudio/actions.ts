@@ -46,6 +46,7 @@ import {
   inspectTurnError,
   isGenerating,
   isNewChatPath,
+  isStreamingContentMutation,
   normalizeModelId,
   readActiveModelLabel,
   readModelForMeter,
@@ -948,9 +949,10 @@ export function scrubPromptBoxOverlays(killClass: string): number {
   const boxRect = box.getBoundingClientRect();
   if (boxRect.width < 100 || boxRect.height < 40) return 0;
 
-  let hiddenCount = 0;
+  const toHide = new Set<Element>();
 
-  // 1. Hide any large <canvas> inside the prompt box (frost / diorama renderer)
+  // Phase 1: Read layout & styles without writing classes (eliminates interleaved forced reflows)
+  // 1. Collect any large <canvas> inside the prompt box (frost / diorama renderer)
   const canvases = box.querySelectorAll('canvas');
   for (const c of canvases) {
     if (c.classList.contains(killClass)) continue;
@@ -960,17 +962,22 @@ export function scrubPromptBoxOverlays(killClass: string): number {
       r.height >= boxRect.height * 0.45 ||
       c.width >= 200;
     if (coversBox) {
-      c.classList.add(killClass);
-      hiddenCount++;
+      toHide.add(c);
     }
   }
 
-  // 2. Hide any non-interactive absolute/fixed overlay covering the prompt box
+  // 2. Collect any non-interactive absolute/fixed overlay covering the prompt box
   const children = box.querySelectorAll('*');
   for (const el of children) {
-    if (el.classList.contains(killClass)) continue;
+    if (toHide.has(el) || el.classList.contains(killClass)) continue;
+    const tag = el.tagName;
     if (
-      el.matches('textarea, input, button, [contenteditable]') ||
+      tag === 'TEXTAREA' ||
+      tag === 'INPUT' ||
+      tag === 'BUTTON' ||
+      tag === 'STYLE' ||
+      tag === 'SCRIPT' ||
+      el.hasAttribute('contenteditable') ||
       el.querySelector('textarea, input, button, [contenteditable]')
     ) {
       continue;
@@ -985,21 +992,25 @@ export function scrubPromptBoxOverlays(killClass: string): number {
     if (!isFullOverlay) continue;
 
     const hasVisualFx =
-      el.tagName === 'CANVAS' ||
-      el.tagName === 'SVG' ||
-      el.tagName === 'VIDEO' ||
-      el.tagName === 'IMG' ||
+      tag === 'CANVAS' ||
+      tag === 'SVG' ||
+      tag === 'VIDEO' ||
+      tag === 'IMG' ||
       Boolean(el.querySelector('canvas, svg, video, img')) ||
       (style.backdropFilter && style.backdropFilter !== 'none') ||
       (style.backgroundImage && style.backgroundImage !== 'none');
 
     if (hasVisualFx) {
-      el.classList.add(killClass);
-      hiddenCount++;
+      toHide.add(el);
     }
   }
 
-  return hiddenCount;
+  // Phase 2: Batch all class writes after reads
+  for (const el of toHide) {
+    el.classList.add(killClass);
+  }
+
+  return toHide.size;
 }
 
 const MODEL_OPTION_SELECTOR = [
@@ -1681,6 +1692,11 @@ export function mountModelTurnActionButtons(
       let hasExternalChange = false;
       for (const rec of records) {
         if (rec.target instanceof Element && isOwnTurnMutationNode(rec.target, actionId)) {
+          continue;
+        }
+        // Fast-path ignore streamed markdown/prose/thought/code tokens — footer bars are
+        // mounted outside prose chunks and contain <button> elements.
+        if (isStreamingContentMutation(rec)) {
           continue;
         }
         const addedExternal = Array.from(rec.addedNodes).some(

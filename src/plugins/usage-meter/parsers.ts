@@ -99,6 +99,22 @@ function normalizeKnownModelString(val: unknown): string | null {
   return null;
 }
 
+const ANCHORED_ARRAY_MODEL_RE =
+  /^\s*\[\s*(?:\[\s*)?"((?:publishers\/google\/)?models\/[a-z0-9._-]+)"/i;
+const ANCHORED_OBJECT_MODEL_RE =
+  /^\s*\{\s*"model(?:Version)?"\s*:\s*"([^"]+)"/i;
+const LARGE_BASE64_QUOTED_RE = /"[A-Za-z0-9+/=_-]{4096,}"/g;
+const LARGE_BODY_THRESHOLD = 256_000;
+
+/**
+ * Strips multi-kilobyte base64 media payloads from giant JSON request bodies so
+ * MAIN->ISOLATED postMessage cloning and token/model parsing never stall on image uploads.
+ */
+export function stripLargeBase64Payloads(bodyText: string): string {
+  if (!bodyText || bodyText.length <= LARGE_BODY_THRESHOLD) return bodyText;
+  return bodyText.replace(LARGE_BASE64_QUOTED_RE, '""');
+}
+
 export function extractModelFromRequest(url: string, bodyText: string): string | null {
   const urlMatch = String(url).match(/\/models\/([a-z0-9._-]+)(?:[:/?]|$)/i);
   if (urlMatch) {
@@ -107,8 +123,22 @@ export function extractModelFromRequest(url: string, bodyText: string): string |
   }
 
   if (bodyText && typeof bodyText === 'string') {
+    // O(1) head check: handles standard Clients6 array & REST object payloads without JSON.parse
+    const head = bodyText.length > 512 ? bodyText.slice(0, 512) : bodyText;
+    const arrHead = head.match(ANCHORED_ARRAY_MODEL_RE);
+    if (arrHead) {
+      const normalized = matchModelResourceString(arrHead[1]);
+      if (normalized) return normalized;
+    }
+    const objHead = head.match(ANCHORED_OBJECT_MODEL_RE);
+    if (objHead) {
+      const normalized = normalizeKnownModelString(objHead[1]);
+      if (normalized) return normalized;
+    }
+
+    const safeBody = stripLargeBase64Payloads(bodyText);
     try {
-      const parsed: unknown = JSON.parse(bodyText);
+      const parsed: unknown = JSON.parse(safeBody);
       if (Array.isArray(parsed)) {
         const direct0 = matchModelResourceString(parsed[0]);
         if (direct0) return direct0;
@@ -137,7 +167,7 @@ export function extractModelFromRequest(url: string, bodyText: string): string |
         }
       }
     } catch {
-      const m = bodyText.match(
+      const m = safeBody.match(
         /"(?:publishers\/google\/)?models\/((?:gemini|gemma|learnlm|imagen|veo)-[a-z0-9._-]+)"/i
       );
       if (m) {
@@ -187,8 +217,9 @@ export function extractModelFromResponse(rawText: string): string | null {
 
 export function estimateRequestInputTokens(bodyText: string): number {
   if (!bodyText || typeof bodyText !== 'string') return 0;
+  const safeBody = stripLargeBase64Payloads(bodyText);
   try {
-    const parsed: unknown = JSON.parse(bodyText);
+    const parsed: unknown = JSON.parse(safeBody);
     let charSum = 0;
 
     if (Array.isArray(parsed)) {
@@ -236,7 +267,7 @@ export function estimateRequestInputTokens(bodyText: string): number {
       return Math.ceil(charSum / 4);
     }
   } catch {
-    return Math.ceil(bodyText.length / 6);
+    return Math.ceil(safeBody.length / 6);
   }
   return 0;
 }

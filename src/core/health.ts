@@ -1,5 +1,7 @@
 import { BUILD_COMMIT, BUILD_TIME } from './build-info';
 import {
+  HEALTH_HISTORY_DEDUPE_WINDOW_MS,
+  buildHealthFingerprint,
   formatHistoryReport,
   formatSingleIncidentReport,
   mergePersistedHealthHistories,
@@ -330,8 +332,10 @@ export class HealthMonitor implements HealthMonitorApi {
 
     // Avoid self-referential persistence loops if storage read/write of healthHistory itself failed
     if (!input.id.includes(STORAGE_KEYS.HEALTH_HISTORY)) {
+      const route = this.safeGetRoute();
       const shouldSnapshot =
-        input.category === 'dom' || input.category === 'plugin' || input.category === 'network';
+        (input.category === 'dom' || input.category === 'plugin' || input.category === 'network') &&
+        this.needsDomSnapshotForIncident(historyKind, input.id, sanitizedMessage, route, ts);
       const domSnapshot = shouldSnapshot ? this.safeCollectDomSnapshot() : undefined;
       this.appendHistoryEvent({
         kind: historyKind,
@@ -341,7 +345,7 @@ export class HealthMonitor implements HealthMonitorApi {
         severity: input.severity === 'error' ? 'fail' : 'warn',
         message: sanitizedMessage,
         details: [sanitizedDetails, sanitizedHint].filter(Boolean).join(' | ') || undefined,
-        route: this.safeGetRoute(),
+        route,
         version: this.safeGetVersion(),
         buildCommit: BUILD_COMMIT,
         buildTime: BUILD_TIME || undefined,
@@ -500,13 +504,21 @@ export class HealthMonitor implements HealthMonitorApi {
 
     // Persist failing/warning checks AFTER the anti-flake retry pass completes
     if (issueSnapshots.length > 0) {
-      const needsDomSnapshot = issueSnapshots.some(
-        (s) => s.category === 'dom' || s.category === 'plugin'
-      );
-      const capturedDomSnapshot = needsDomSnapshot ? this.safeCollectDomSnapshot() : undefined;
       const route = this.safeGetRoute();
       const version = this.safeGetVersion();
       const recordedAt = this.now();
+      const needsDomSnapshot = issueSnapshots.some(
+        (s) =>
+          (s.category === 'dom' || s.category === 'plugin') &&
+          this.needsDomSnapshotForIncident(
+            s.status === 'error' ? 'check-fail' : 'check-warn',
+            s.id,
+            s.details || `${s.name} reported ${s.status}`,
+            route,
+            recordedAt
+          )
+      );
+      const capturedDomSnapshot = needsDomSnapshot ? this.safeCollectDomSnapshot() : undefined;
 
       for (const snap of issueSnapshots) {
         const isFail = snap.status === 'error';
@@ -788,6 +800,24 @@ export class HealthMonitor implements HealthMonitorApi {
     } catch {
       return '/';
     }
+  }
+
+  private needsDomSnapshotForIncident(
+    kind: PersistedHealthEventKind,
+    sourceId: string,
+    message: string,
+    route: string,
+    now: number
+  ): boolean {
+    const fingerprint = buildHealthFingerprint(kind, sourceId, message);
+    const existing = this.history.find(
+      (entry) =>
+        entry.fingerprint === fingerprint &&
+        entry.route === route &&
+        Math.abs(now - entry.lastSeenAt) <= HEALTH_HISTORY_DEDUPE_WINDOW_MS
+    );
+    // Only run the full structural DOM scan for a NEW incident (or one missing a snapshot)
+    return !existing || !existing.domSnapshot;
   }
 
   private safeCollectDomSnapshot(): string | undefined {

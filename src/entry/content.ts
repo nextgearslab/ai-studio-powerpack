@@ -181,8 +181,6 @@ async function bootstrap(): Promise<void> {
     health,
     ui,
     getReportMeta: (includeDomSnapshot) => {
-      const summary = health.getSummary();
-      const shouldIncludeSnapshot = includeDomSnapshot || summary.activeIssueCount > 0;
       return {
         version: getExtensionVersion(),
         buildCommit: BUILD_COMMIT,
@@ -192,7 +190,7 @@ async function bootstrap(): Promise<void> {
           .getPlugins()
           .filter((p) => manager.isEnabled(p.id))
           .map((p) => p.id),
-        domSnapshot: shouldIncludeSnapshot ? collectSanitizedDomHints(document) : undefined,
+        domSnapshot: includeDomSnapshot ? collectSanitizedDomHints(document) : undefined,
       };
     },
   });

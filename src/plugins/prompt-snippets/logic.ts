@@ -75,31 +75,56 @@ export function normalizeTrigger(raw: string): string {
     .slice(0, 32);
 }
 
+function isWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11 || code === 160;
+}
+
+function isTriggerCharCode(code: number): boolean {
+  return (
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 48 && code <= 57) || // 0-9
+    code === 45 || // -
+    code === 95 // _
+  );
+}
+
 /**
  * Detects a slash command (`/<alnum-dash-underscore>`) immediately before `caretIndex`,
  * strictly when preceded by start-of-string or whitespace/newline and not immediately
  * followed by a non-whitespace character (so URLs, paths, and mid-word slashes never trigger).
+ *
+ * Uses a bounded backward character scan (O(token length), zero full-string slicing or regex
+ * on non-slash keystrokes) so typing in very large prompts stays instantaneous.
  */
 export function detectSlashCommand(value: string, caretIndex: number): SlashCommandMatch | null {
   if (typeof value !== 'string' || !Number.isInteger(caretIndex)) return null;
   if (caretIndex < 1 || caretIndex > value.length) return null;
 
   // Never trigger when cursor sits inside a longer token/path (e.g. "/src/core" with caret at 4)
-  if (caretIndex < value.length && !/\s/.test(value[caretIndex])) {
+  if (caretIndex < value.length && !isWhitespaceCode(value.charCodeAt(caretIndex))) {
     return null;
   }
 
-  const beforeCaret = value.slice(0, caretIndex);
-  const match = beforeCaret.match(/(?:^|\s)(\/([a-zA-Z0-9_-]*))$/);
-  if (!match) return null;
+  // Scan backwards over valid trigger characters [a-zA-Z0-9_-] until we hit '/' or a boundary
+  let idx = caretIndex - 1;
+  while (idx >= 0 && isTriggerCharCode(value.charCodeAt(idx))) {
+    idx--;
+  }
 
-  const fullToken = match[1];
-  const query = match[2] ?? '';
-  const start = caretIndex - fullToken.length;
+  // Fast-path reject: not preceded by '/' (99% of keystrokes exit here with 0 allocations)
+  if (idx < 0 || value.charCodeAt(idx) !== 47 /* '/' */) {
+    return null;
+  }
+
+  // Must be preceded by start-of-string or whitespace (rejects URLs, file paths, //comments)
+  if (idx > 0 && !isWhitespaceCode(value.charCodeAt(idx - 1))) {
+    return null;
+  }
 
   return {
-    query,
-    start,
+    query: value.slice(idx + 1, caretIndex),
+    start: idx,
     end: caretIndex,
   };
 }

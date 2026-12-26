@@ -16,7 +16,10 @@ import type {
   MainWorldHooksStatus,
   StaleBlockedEndpoint,
 } from '../core/types';
-import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
+import {
+  extractModelFromRequest,
+  stripLargeBase64Payloads,
+} from '../plugins/usage-meter/parsers';
 
 (() => {
   const win = window as Window & { __aisppMainBooted?: boolean };
@@ -230,15 +233,34 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     }
   }
 
+  const sharedTextDecoder =
+    typeof TextDecoder === 'function' ? new TextDecoder() : null;
+
   function decodeBodySync(body: unknown): string {
     if (!body) return '';
     if (typeof body === 'string') return body;
     try {
       if (body instanceof URLSearchParams) return body.toString();
-      if (body instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(body));
-      if (ArrayBuffer.isView(body)) return new TextDecoder().decode(body);
+      if (body instanceof ArrayBuffer && sharedTextDecoder) {
+        return sharedTextDecoder.decode(new Uint8Array(body));
+      }
+      if (ArrayBuffer.isView(body) && sharedTextDecoder) {
+        return sharedTextDecoder.decode(body);
+      }
     } catch {}
     return '';
+  }
+
+  /** Fast O(1) host pre-filter so static assets, fonts, media, and telemetry skip all hook work. */
+  function isRelevantGoogleApiUrl(url: string): boolean {
+    if (!url) return false;
+    return url.includes('clients6.google.com') || url.includes('googleapis.com');
+  }
+
+  function hasRequestBodyMethod(method: string | undefined): boolean {
+    if (!method) return true;
+    const upper = method.toUpperCase();
+    return upper !== 'GET' && upper !== 'HEAD' && upper !== 'OPTIONS';
   }
 
   function isGenerateUrl(url: string): boolean {
@@ -350,7 +372,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     else if (kind === 'count_tokens') hookStats.matchedCount++;
     else if (kind === 'update_prompt') hookStats.matchedUpdate++;
 
-    const reqBodyText = opts.reqBodyText || '';
+    const reqBodyText = stripLargeBase64Payloads(opts.reqBodyText || '');
     const fromReq = extractModelFromRequest(opts.url, reqBodyText);
     const currentChatId = getCurrentChatId();
     const sameRoute = !opts.chatId || opts.chatId === currentChatId;
@@ -432,6 +454,13 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
       init?: RequestInit
     ): Promise<Response> {
       const url = extractUrlString(input);
+
+      // Fast-path short-circuit: non-AI-Studio / static / media / telemetry URLs bypass all hook work
+      if (!isRelevantGoogleApiUrl(url)) {
+        if (flags.usageMeterNet) hookStats.fetchCalls++;
+        return origFetch.call(this, input, init);
+      }
+
       if (isStaleLockActiveForCurrentPath() && staleLockedChatId) {
         const blockedEndpoint = getStaleBlockedEndpoint(url);
         if (blockedEndpoint) {
@@ -450,23 +479,38 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
       }
 
       hookStats.fetchCalls++;
-      const reqBodyText = init && init.body ? decodeBodySync(init.body) : '';
+
+      const driveSave = isDriveSaveUrl(url);
+      const kind = driveSave ? null : classifyRpcKind(url);
+      const isQuotaHost = !driveSave && !kind && isQuotaCapableApiUrl(url);
+
+      // Short-circuit unrelated googleapis.com endpoints BEFORE reading/cloning request bodies
+      if (!driveSave && !kind && !isQuotaHost) {
+        return origFetch.call(this, input, init);
+      }
+
+      const method = init?.method ?? (input instanceof Request ? input.method : undefined);
+      const mayHaveBody = hasRequestBodyMethod(method);
+      const shouldEagerlyReadBody = (driveSave || Boolean(kind)) && mayHaveBody;
+      const reqBodyText =
+        shouldEagerlyReadBody && init && init.body
+          ? stripLargeBase64Payloads(decodeBodySync(init.body))
+          : '';
       let reqBodyPromise: Promise<string> | null = null;
-      if (!reqBodyText && input instanceof Request) {
+      if (shouldEagerlyReadBody && !reqBodyText && input instanceof Request) {
         try {
           reqBodyPromise = input
             .clone()
             .text()
+            .then((txt) => stripLargeBase64Payloads(txt))
             .catch(() => '');
         } catch {}
       }
 
-      if (isDriveSaveUrl(url) && reqBodyText) {
+      if (driveSave && reqBodyText) {
         bridge.send({ type: 'net:drive-save', payload: { url, reqBodyText } });
       }
 
-      const kind = classifyRpcKind(url);
-      const isQuotaHost = !kind && isQuotaCapableApiUrl(url);
       const isGen = kind === 'generate';
       const preDomTokens = isGen || isQuotaHost ? readTokenCountFromDom() : null;
       const preModel = isGen || isQuotaHost ? capturePreModel(url, reqBodyText) : null;
@@ -531,6 +575,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
               if (
                 flags.usageMeterNet &&
                 stream &&
+                isRelevantGoogleApiUrl(this.url) &&
                 !handledResponses.has(this) &&
                 classifyRpcKind(this.url)
               ) {
@@ -555,9 +600,14 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
         if (typeof origMethod !== 'function') continue;
 
         RespProto[methodName] = function (this: Response) {
+          if (!flags.usageMeterNet) {
+            return origMethod.call(this) as never;
+          }
           const url = this?.url ? String(this.url) : '';
           const shouldTap =
-            flags.usageMeterNet && !handledResponses.has(this) && Boolean(classifyRpcKind(url));
+            isRelevantGoogleApiUrl(url) &&
+            !handledResponses.has(this) &&
+            Boolean(classifyRpcKind(url));
           const status = shouldTap ? this.status : 0;
           const preDomTokens = shouldTap && isGenerateUrl(url) ? readTokenCountFromDom() : null;
           const preModel = shouldTap && isGenerateUrl(url) ? capturePreModel(url, '') : null;
@@ -577,8 +627,8 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
                 let resText = '';
                 if (methodName === 'text') resText = typeof val === 'string' ? val : '';
                 else if (methodName === 'json') resText = JSON.stringify(val);
-                else if (methodName === 'arrayBuffer' && val instanceof ArrayBuffer) {
-                  resText = new TextDecoder().decode(new Uint8Array(val));
+                else if (methodName === 'arrayBuffer' && val instanceof ArrayBuffer && sharedTextDecoder) {
+                  resText = sharedTextDecoder.decode(new Uint8Array(val));
                 }
                 emitRpcComplete({
                   url,
@@ -700,6 +750,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
   // Layer 3: XMLHttpRequest
   interface TrackedXhr extends XMLHttpRequest {
     __asumUrl?: string;
+    __asumMethod?: string;
     __asumLastText?: string;
     __asumDone?: boolean;
   }
@@ -710,8 +761,8 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
       if (rt === '' || rt === 'text') {
         return typeof xhr.responseText === 'string' ? xhr.responseText : '';
       }
-      if (rt === 'arraybuffer' && xhr.response instanceof ArrayBuffer) {
-        return new TextDecoder().decode(new Uint8Array(xhr.response));
+      if (rt === 'arraybuffer' && xhr.response instanceof ArrayBuffer && sharedTextDecoder) {
+        return sharedTextDecoder.decode(new Uint8Array(xhr.response));
       }
       if (rt === 'json' && xhr.response != null) {
         return JSON.stringify(xhr.response);
@@ -733,6 +784,7 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     password?: string | null
   ): void {
     this.__asumUrl = extractUrlString(url);
+    this.__asumMethod = typeof method === 'string' ? method.toUpperCase() : 'GET';
     this.__asumLastText = '';
     this.__asumDone = false;
     origXhrOpen.call(this, method, url, async ?? true, username ?? null, password ?? null);
@@ -743,6 +795,14 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     body?: Document | XMLHttpRequestBodyInit | null
   ): void {
     const url = this.__asumUrl || '';
+
+    // Fast-path short-circuit: non-AI-Studio / static / media / telemetry XHRs skip body decode & hooks
+    if (!isRelevantGoogleApiUrl(url)) {
+      if (flags.usageMeterNet) hookStats.xhrCalls++;
+      origXhrSend.call(this, body);
+      return;
+    }
+
     if (isStaleLockActiveForCurrentPath() && staleLockedChatId) {
       const blockedEndpoint = getStaleBlockedEndpoint(url);
       if (blockedEndpoint) {
@@ -766,14 +826,27 @@ import { extractModelFromRequest } from '../plugins/usage-meter/parsers';
     }
 
     hookStats.xhrCalls++;
-    const reqBodyText = decodeBodySync(body);
 
-    if (isDriveSaveUrl(url) && reqBodyText) {
+    const driveSave = isDriveSaveUrl(url);
+    const kind = driveSave ? null : classifyRpcKind(url);
+    const isQuotaHost = !driveSave && !kind && isQuotaCapableApiUrl(url);
+
+    // Short-circuit unrelated googleapis.com endpoints BEFORE decoding request body
+    if (!driveSave && !kind && !isQuotaHost) {
+      origXhrSend.call(this, body);
+      return;
+    }
+
+    const mayHaveBody = hasRequestBodyMethod(this.__asumMethod);
+    const reqBodyText =
+      (driveSave || Boolean(kind)) && mayHaveBody
+        ? stripLargeBase64Payloads(decodeBodySync(body))
+        : '';
+
+    if (driveSave && reqBodyText) {
       bridge.send({ type: 'net:drive-save', payload: { url, reqBodyText } });
     }
 
-    const kind = classifyRpcKind(url);
-    const isQuotaHost = !kind && isQuotaCapableApiUrl(url);
     const isGen = kind === 'generate';
 
     if (kind || isQuotaHost) {

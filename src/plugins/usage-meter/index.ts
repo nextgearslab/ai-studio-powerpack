@@ -219,6 +219,7 @@ class UsageMeterController {
   private refreshTimerId = -1;
   private domCheckTimerId = -1;
   private domLockoutTimerId = -1;
+  private lastPlanScanAt = 0;
 
   async init(ctx: PluginContext<UsageMeterPluginSettings>): Promise<void> {
     this.ctx = ctx;
@@ -476,8 +477,9 @@ class UsageMeterController {
       startDom();
     }
 
-    // Tick countdown & plan/model refresh every 30s
+    // Tick countdown & plan/model refresh every 30s (paused in hidden background tabs)
     ctx.timers.setInterval(() => {
+      if (document.hidden) return;
       this.syncPlanFromDom(false);
       this.syncTabModelFromDom();
       this.hud?.render();
@@ -485,6 +487,17 @@ class UsageMeterController {
         this.dashboard.render();
       }
     }, 30_000);
+
+    // Immediately refresh HUD/countdown when returning to a visible tab
+    ctx.timers.addEventListener(document, 'visibilitychange', () => {
+      if (document.hidden || !this.ctx) return;
+      this.syncPlanFromDom(false);
+      this.syncTabModelFromDom();
+      this.hud?.render();
+      if (this.dashboard?.isOpen() && this.dashboard.getActiveTab() === 'live') {
+        this.dashboard.render();
+      }
+    });
   }
 
   onSettingsChange(next: UsageMeterPluginSettings): void {
@@ -564,6 +577,7 @@ class UsageMeterController {
       delete this.lastLockoutNoticeByModel[k];
     }
     this.seenUpdatePromptTurns.clear();
+    this.lastPlanScanAt = 0;
     this.domFallbackState = {
       chatId: '',
       baselineTokens: null,
@@ -1179,6 +1193,12 @@ class UsageMeterController {
     const ctx = this.ctx;
     if (!ctx || !this.stateHydrated || this.hydrationFailed || this.storageCorrupted) return null;
     if (!ctx.storage.isAvailable()) return null;
+    const now = Date.now();
+    // Avoid re-walking nav/account DOM every 350ms when plan was already scanned recently
+    if (!force && this.appState.settings.detectedPlan && now - this.lastPlanScanAt < 10_000) {
+      return this.appState.settings.detectedPlan;
+    }
+    this.lastPlanScanAt = now;
     const detected = ctx.adapter.selectors.detectPlanFromDom();
     if (!detected) return null;
     const cur = this.appState.settings;
@@ -1897,7 +1917,7 @@ class UsageMeterController {
     const recent = this.lastActiveTurnIdByChat[chatId];
 
     if (recent && now - recent.ts < 45_000) {
-      this.seenUpdatePromptTurns.add(turnKey);
+      this.recordSeenUpdatePromptTurn(turnKey);
       this.trackCaptureHealth('update_prompt', resolvedModel);
       void this.mutateState((st) => {
         const t = st.turns.find((x) => x.id === recent.id);
@@ -1952,7 +1972,7 @@ class UsageMeterController {
     const existingTurn = this.appState.turns.find(
       (t) => t.chatId === chatId && Math.abs((t.ts || 0) - lastModelTsMs) < 20_000
     );
-    this.seenUpdatePromptTurns.add(turnKey);
+    this.recordSeenUpdatePromptTurn(turnKey);
     if (existingTurn) {
       if (existingTurn.source === 'dom_fallback') {
         this.trackCaptureHealth('update_prompt', resolvedModel);
@@ -2003,6 +2023,16 @@ class UsageMeterController {
       source: 'update_prompt',
       note: turnNote,
     });
+  }
+
+  private recordSeenUpdatePromptTurn(turnKey: string): void {
+    this.seenUpdatePromptTurns.add(turnKey);
+    // Prevent unbounded Set growth across long-lived AI Studio sessions
+    if (this.seenUpdatePromptTurns.size > 200) {
+      const keep = Array.from(this.seenUpdatePromptTurns).slice(-100);
+      this.seenUpdatePromptTurns.clear();
+      for (const k of keep) this.seenUpdatePromptTurns.add(k);
+    }
   }
 
   private checkDomLockoutFallback(): void {
@@ -2225,9 +2255,31 @@ class UsageMeterController {
     ctx.timers.observeMutations(
       document.documentElement,
       { childList: true, subtree: true, characterData: true },
-      () => {
+      (mutations) => {
+        let hasNonStreaming = false;
+        let hasLockoutSurface = false;
+
+        for (const m of mutations) {
+          if (ctx.ui.isOwnNode(m.target)) continue;
+          if (selectors.isStreamingContentMutation(m)) continue;
+          hasNonStreaming = true;
+          if (selectors.isLockoutRelatedMutation(m)) {
+            hasLockoutSurface = true;
+            break;
+          }
+        }
+
+        if (!hasNonStreaming) return;
+
         // Fast debounce for transient snackbar/toast & modal lockout detection
-        if (this.domLockoutTimerId === -1) {
+        const attempt = this.activeGenerationAttempt;
+        const hasPendingAttempt = Boolean(
+          attempt &&
+            !attempt.succeeded &&
+            !attempt.networkLockoutHandled &&
+            Date.now() - attempt.startedAt < 120_000
+        );
+        if ((hasLockoutSurface || hasPendingAttempt) && this.domLockoutTimerId === -1) {
           this.domLockoutTimerId = ctx.timers.setTimeout(() => {
             this.domLockoutTimerId = -1;
             const curModel = this.readDomModelOnly();
@@ -2256,7 +2308,9 @@ class UsageMeterController {
             this.scheduleUiRefresh();
           }
 
-          this.checkDomLockoutFallback();
+          if (hasLockoutSurface || hasPendingAttempt) {
+            this.checkDomLockoutFallback();
+          }
           checkDomTokenFallback();
         }, 350);
       }

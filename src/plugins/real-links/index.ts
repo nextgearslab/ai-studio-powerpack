@@ -66,6 +66,7 @@ class RealLinksController {
   private savedModel: string | null = null;
   private lastClickedSidebarItem: { label: string; ts: number } | null = null;
   private scanTimerId = -1;
+  private scanRafId = -1;
   private titleSyncTimerIds: number[] = [];
   private learnAbort: AbortController | null = null;
   private pinsDialog: PinsManagerDialog | null = null;
@@ -141,7 +142,15 @@ class RealLinksController {
       this.ctx.timers.observeMutations(
         document.body,
         { childList: true, subtree: true },
-        () => this.scheduleScan()
+        (mutations) => {
+          if (!this.ctx) return;
+          for (const m of mutations) {
+            if (this.ctx.adapter.selectors.isSidebarRelatedMutation(m)) {
+              this.scheduleScan();
+              return;
+            }
+          }
+        }
       );
       this.scanSidebar();
       this.schedulePinTitleSync();
@@ -165,6 +174,10 @@ class RealLinksController {
     if (this.ctx && this.scanTimerId !== -1) {
       this.ctx.timers.clearTimeout(this.scanTimerId);
       this.scanTimerId = -1;
+    }
+    if (this.scanRafId !== -1 && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.scanRafId);
+      this.scanRafId = -1;
     }
     this.clearPinTitleSyncTimers();
     this.learnAbort?.abort();
@@ -434,7 +447,12 @@ class RealLinksController {
     return this.learnedRoutes[label] || DEFAULT_ROUTES[label] || null;
   }
 
-  private patchNavItem(el: HTMLElement, label: string, href: string): void {
+  private patchNavItem(
+    el: HTMLElement,
+    label: string,
+    href: string,
+    needsRelativePosition?: boolean
+  ): void {
     const ctx = this.ctx;
     if (!ctx || !href || ctx.adapter.selectors.isAlreadyNativeLink(el)) return;
 
@@ -446,8 +464,11 @@ class RealLinksController {
       return;
     }
 
-    const computedPos = getComputedStyle(el).position;
-    if (computedPos === 'static') {
+    const shouldSetRelative =
+      needsRelativePosition !== undefined
+        ? needsRelativePosition
+        : getComputedStyle(el).position === 'static';
+    if (shouldSetRelative) {
       if (!this.modifiedHosts.has(el)) {
         this.modifiedHosts.set(el, el.style.position);
       }
@@ -504,6 +525,13 @@ class RealLinksController {
     if (!ctx) return;
     const { selectors } = ctx.adapter;
 
+    // Prune detached host references so SPA sidebar re-mounts never leak DOM nodes
+    for (const host of Array.from(this.modifiedHosts.keys())) {
+      if (!host.isConnected) {
+        this.modifiedHosts.delete(host);
+      }
+    }
+
     const sidebar = selectors.findLeftSidebar();
     if (!sidebar) {
       this.renderSidebarPins();
@@ -511,11 +539,26 @@ class RealLinksController {
     }
 
     const candidates = selectors.getSidebarItemCandidates(sidebar);
-    const seen = new Set<HTMLElement>();
 
-    // Batch DOM writes inside requestAnimationFrame
-    requestAnimationFrame(() => {
+    if (this.scanRafId !== -1 && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.scanRafId);
+    }
+
+    // Batch layout reads BEFORE DOM writes inside a single requestAnimationFrame (zero reflow thrash)
+    this.scanRafId = requestAnimationFrame(() => {
+      this.scanRafId = -1;
       if (!this.ctx) return;
+
+      const seen = new Set<HTMLElement>();
+      const toPatch: Array<{
+        el: HTMLElement;
+        label: string;
+        href: string;
+        needsRelative: boolean;
+      }> = [];
+      const toBindLearn: Array<{ el: HTMLElement; label: string }> = [];
+
+      // Phase 1: Layout & style reads only
       for (const el of candidates) {
         if (seen.has(el)) continue;
         if (el.classList.contains(OVERLAY_LINK_CLASS)) continue;
@@ -539,17 +582,30 @@ class RealLinksController {
         }
 
         if (href) {
-          this.patchNavItem(el, label, href);
-        } else if (!el.dataset.aisLearnBound && this.learnAbort) {
-          el.dataset.aisLearnBound = '1';
-          el.addEventListener(
-            'click',
-            () => {
-              this.lastClickedSidebarItem = { label, ts: Date.now() };
-            },
-            { capture: true, signal: this.learnAbort.signal }
+          const existingOverlay = el.querySelector<HTMLAnchorElement>(
+            `:scope > a.${OVERLAY_LINK_CLASS}`
           );
+          const needsRelative = !existingOverlay && getComputedStyle(el).position === 'static';
+          toPatch.push({ el, label, href, needsRelative });
+        } else if (!el.dataset.aisLearnBound && this.learnAbort) {
+          toBindLearn.push({ el, label });
         }
+      }
+
+      // Phase 2: DOM writes only
+      for (const item of toPatch) {
+        this.patchNavItem(item.el, item.label, item.href, item.needsRelative);
+      }
+      for (const item of toBindLearn) {
+        if (!this.learnAbort) break;
+        item.el.dataset.aisLearnBound = '1';
+        item.el.addEventListener(
+          'click',
+          () => {
+            this.lastClickedSidebarItem = { label: item.label, ts: Date.now() };
+          },
+          { capture: true, signal: this.learnAbort.signal }
+        );
       }
 
       this.renderSidebarPins();

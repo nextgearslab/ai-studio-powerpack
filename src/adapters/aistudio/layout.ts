@@ -143,17 +143,23 @@ function walkAndTagAncestors(
   doc: Document,
   win: Window | null,
   leftSidebar: HTMLElement | null,
-  runSettingsPanel: HTMLElement | null
+  runSettingsPanel: HTMLElement | null,
+  visited: Set<HTMLElement>,
+  pendingWrites: Map<HTMLElement, WideChatRole>
 ): void {
   let cur: HTMLElement | null = startEl;
   for (let depth = 0; depth < MAX_ANCESTOR_DEPTH && cur; depth++) {
+    // Once we reach an ancestor already walked for this pass, all higher ancestors were walked too
+    if (visited.has(cur)) return;
+    visited.add(cur);
+
     if (isOwnUiNode(cur)) return;
     if (isLayoutShellBoundary(cur, doc, leftSidebar, runSettingsPanel)) return;
 
     if (!SKIP_TAG_NAMES.has(cur.tagName)) {
       const existingRole = cur.getAttribute(WIDE_CHAT_ATTR);
-      if (!existingRole && hasConstrainedColumnMaxWidth(cur, win)) {
-        cur.setAttribute(WIDE_CHAT_ATTR, role);
+      if (!existingRole && !pendingWrites.has(cur) && hasConstrainedColumnMaxWidth(cur, win)) {
+        pendingWrites.set(cur, role);
       }
     }
 
@@ -198,8 +204,20 @@ export function tagWideChatContainers(root: Document = document): () => void {
     }
   });
 
+  const pendingWrites = new Map<HTMLElement, WideChatRole>();
+  const visitedTurnAncestors = new Set<HTMLElement>();
+
   for (const seed of turnSeeds) {
-    walkAndTagAncestors(seed, 'turn', root, win, leftSidebar, runSettingsPanel);
+    walkAndTagAncestors(
+      seed,
+      'turn',
+      root,
+      win,
+      leftSidebar,
+      runSettingsPanel,
+      visitedTurnAncestors,
+      pendingWrites
+    );
   }
 
   // 2. Discover and tag prompt composer wrappers
@@ -230,8 +248,23 @@ export function tagWideChatContainers(root: Document = document): () => void {
     }
   });
 
+  const visitedPromptAncestors = new Set<HTMLElement>();
   for (const seed of promptSeeds) {
-    walkAndTagAncestors(seed, 'prompt', root, win, leftSidebar, runSettingsPanel);
+    walkAndTagAncestors(
+      seed,
+      'prompt',
+      root,
+      win,
+      leftSidebar,
+      runSettingsPanel,
+      visitedPromptAncestors,
+      pendingWrites
+    );
+  }
+
+  // Apply all attribute writes in a single phase AFTER all getComputedStyle reads to avoid forced reflow
+  for (const [el, role] of pendingWrites.entries()) {
+    el.setAttribute(WIDE_CHAT_ATTR, role);
   }
 
   return () => clearWideChatContainers(root);

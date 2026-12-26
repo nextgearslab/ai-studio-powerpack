@@ -21,12 +21,17 @@ export {
   scrollToTurnIndex,
 } from './transcript';
 export {
+  countTurnActionButtons,
   getChatTurnCount,
   getHeaderTokenCount,
   getPromptIdFromLocation,
   getUnsentPromptText,
   hasCompletedModelTurnFooter,
+  isLockoutRelatedMutation,
   isMutatingChatControl,
+  isPromptBoxRelatedMutation,
+  isSidebarRelatedMutation,
+  isStreamingContentMutation,
 } from './selectors';
 export {
   extractMarkdownFromRpcPayload,

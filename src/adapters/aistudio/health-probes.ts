@@ -186,14 +186,25 @@ export function collectSanitizedDomHints(
     pathnameOverride ?? doc.defaultView?.location?.pathname
   );
 
-  // 1. Count mounted ms-* custom element tag names (excluding Powerpack's own host)
+  // 1. Count mounted ms-* custom element tag names via TreeWalker (skips Powerpack's own
+  //    subtree via FILTER_REJECT in O(1) without calling closest() or querySelectorAll('*'))
   const tagCounts = new Map<string, number>();
-  const allElements = doc.querySelectorAll('*');
-  for (const el of allElements) {
-    if (isOwnNode(el)) continue;
-    const tag = el.tagName.toLowerCase();
-    if (tag.startsWith('ms-')) {
+  const walkRoot = doc.body || doc.documentElement;
+  if (walkRoot && typeof doc.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
+    const walker = doc.createTreeWalker(walkRoot, NodeFilter.SHOW_ELEMENT, {
+      acceptNode(node: Node): number {
+        const el = node as Element;
+        if (el.id === 'aispp-shadow-host' || el.getAttribute('data-aispp-root') === '1') {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return el.tagName.startsWith('MS-') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      },
+    });
+    let current = walker.nextNode() as Element | null;
+    while (current) {
+      const tag = current.tagName.toLowerCase();
       tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
+      current = walker.nextNode() as Element | null;
     }
   }
 

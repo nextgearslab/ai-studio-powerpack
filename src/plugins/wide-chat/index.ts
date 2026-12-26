@@ -134,10 +134,12 @@ class WideChatController {
   private observer: MutationObserver | null = null;
   private scanTimerId = -1;
   private routeTimerId = -1;
+  private dirtyWhileHidden = false;
   private cleanupTags: (() => void) | null = null;
 
   async init(ctx: PluginContext<WideChatSettings>): Promise<void> {
     this.ctx = ctx;
+    this.dirtyWhileHidden = false;
     this.zenMode = false;
     this.settings = await ctx.storage.getSettings();
 
@@ -169,6 +171,13 @@ class WideChatController {
     ctx.bus.on('route:change', () => {
       this.scanNow();
       this.scheduleRouteFollowUp();
+    });
+
+    ctx.timers.addEventListener(document, 'visibilitychange', () => {
+      if (!document.hidden && this.dirtyWhileHidden) {
+        this.dirtyWhileHidden = false;
+        this.scheduleScan();
+      }
     });
 
     ctx.health.registerCheck({
@@ -234,6 +243,7 @@ class WideChatController {
       this.observer.disconnect();
       this.observer = null;
     }
+    this.dirtyWhileHidden = false;
     this.zenMode = false;
     this.ctx?.ui.setPillBadge(ZEN_BADGE_ID, null);
     this.ctx?.ui.unregisterQuickAction(ZEN_QUICK_ACTION_ID);
@@ -323,13 +333,21 @@ class WideChatController {
 
   private scheduleScan(): void {
     if (!this.ctx) return;
+    if (document.hidden) {
+      this.dirtyWhileHidden = true;
+      return;
+    }
     if (this.scanTimerId !== -1) {
       this.ctx.timers.clearTimeout(this.scanTimerId);
     }
     this.scanTimerId = this.ctx.timers.setTimeout(() => {
       this.scanTimerId = -1;
+      if (document.hidden) {
+        this.dirtyWhileHidden = true;
+        return;
+      }
       this.scanNow();
-    }, 150);
+    }, 180);
   }
 
   private scheduleRouteFollowUp(): void {
@@ -354,6 +372,16 @@ class WideChatController {
         for (const m of mutations) {
           if (m.type !== 'childList' || m.addedNodes.length === 0) continue;
           if (ctx.ui.isOwnNode(m.target)) continue;
+          // Ignore pure text/comment additions and streamed markdown tokens inside existing turns
+          let hasAddedEl = false;
+          for (const n of Array.from(m.addedNodes)) {
+            if (n.nodeType === Node.ELEMENT_NODE && !ctx.ui.isOwnNode(n)) {
+              hasAddedEl = true;
+              break;
+            }
+          }
+          if (!hasAddedEl) continue;
+          if (ctx.adapter.selectors.isStreamingContentMutation(m)) continue;
           this.scheduleScan();
           return;
         }

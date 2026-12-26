@@ -37,6 +37,8 @@ class DraftGuardController {
   private draftDebounceId = -1;
   private lastPathname = location.pathname;
   private activeAbort: AbortController | null = null;
+  private lastPersistedKey: string | null = null;
+  private lastPersistedText: string | null = null;
 
   async init(ctx: PluginContext<DraftGuardSettings>): Promise<void> {
     this.ctx = ctx;
@@ -144,6 +146,8 @@ class DraftGuardController {
       this.ctx.timers.clearTimeout(this.draftDebounceId);
       this.draftDebounceId = -1;
     }
+    this.lastPersistedKey = null;
+    this.lastPersistedText = null;
     this.ctx = null;
   }
 
@@ -161,6 +165,8 @@ class DraftGuardController {
     const ctx = ctxOverride ?? this.ctx;
     if (!ctx) return;
     await ctx.storage.setData(DATA_KEY, createEmptyStore());
+    this.lastPersistedKey = null;
+    this.lastPersistedText = null;
     ctx.ui.toast('All saved drafts cleared', { level: 'info', durationMs: 2200 });
   }
 
@@ -191,12 +197,19 @@ class DraftGuardController {
 
     const text = ctx.adapter.actions.readPromptText(el);
     const chatKey = this.getChatDraftKey();
+    // Skip redundant storage read-modify-write when draft content hasn't changed (e.g. tab hide/unload)
+    if (this.lastPersistedKey === chatKey && this.lastPersistedText === text) {
+      return;
+    }
     const maxSaved = Math.max(5, Number(this.settings.maxSavedDrafts) || 25);
 
     await ctx.storage.mutateData<DraftStore>(DATA_KEY, createEmptyStore(), (store) => {
       if (!store.byChat || typeof store.byChat !== 'object') store.byChat = {};
 
       if (text.trim().length > 0) {
+        if (store.byChat[chatKey]?.text === text && store.lastActive?.from === chatKey && store.lastActive?.text === text) {
+          return;
+        }
         const entry: DraftEntry = { text, ts: Date.now(), from: chatKey };
         store.byChat[chatKey] = entry;
         store.lastActive = entry;
@@ -210,6 +223,8 @@ class DraftGuardController {
         }
       }
     });
+    this.lastPersistedKey = chatKey;
+    this.lastPersistedText = text;
   }
 
   private pruneStore(store: DraftStore, maxSaved: number): void {
@@ -232,6 +247,8 @@ class DraftGuardController {
     }
 
     const chatKey = this.getChatDraftKey();
+    this.lastPersistedKey = null;
+    this.lastPersistedText = null;
     await ctx.storage.mutateData<DraftStore>(DATA_KEY, createEmptyStore(), (store) => {
       delete store.byChat[chatKey];
       delete store.byChat['new_chat'];

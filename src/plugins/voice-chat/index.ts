@@ -544,6 +544,10 @@ class VoiceChatController {
   private tick(): void {
     const ctx = this.ctx;
     if (!ctx) return;
+    // Pause 250ms DOM polling in idle background tabs (keep active if generating/speaking/listening)
+    if (document.hidden && this.state === 'IDLE' && !this.wasGenerating) {
+      return;
+    }
     const { selectors, actions } = ctx.adapter;
 
     this.captureRestingMicSnapshot();

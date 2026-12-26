@@ -337,6 +337,7 @@ export class TurnNavigatorDialog {
   private readonly listEl: HTMLDivElement;
 
   private allTurns: TranscriptTurn[] = [];
+  private searchHaystacks: string[] = [];
   private filteredTurns: TranscriptTurn[] = [];
   private activeIndex = 0;
   private exportExpanded = false;
@@ -596,6 +597,14 @@ export class TurnNavigatorDialog {
 
   refreshTurns(): void {
     this.allTurns = this.opts.readTurns();
+    // Precompute lowercase search haystacks once per refresh so search typing stays O(n) without reallocations
+    this.searchHaystacks = this.allTurns.map((turn) => {
+      const roleLabel = turn.role === 'user' ? 'you user' : 'model assistant';
+      const parts = [roleLabel, turn.text.toLowerCase()];
+      if (turn.thought) parts.push(turn.thought.toLowerCase());
+      if (turn.timestamp) parts.push(turn.timestamp.toLowerCase());
+      return parts.join('\n');
+    });
     const n = this.allTurns.length;
     this.countBadgeEl.textContent = `${n} ${n === 1 ? 'turn' : 'turns'}`;
     this.applyFilter();
@@ -634,17 +643,20 @@ export class TurnNavigatorDialog {
       this.filteredTurns = [...this.allTurns];
     } else {
       const strippedHash = query.startsWith('#') ? query.slice(1) : '';
-      this.filteredTurns = this.allTurns.filter((turn) => {
+      const matched: TranscriptTurn[] = [];
+      for (let i = 0; i < this.allTurns.length; i++) {
+        const turn = this.allTurns[i];
         const numStr = String(turn.index + 1);
-        if (strippedHash && numStr === strippedHash) return true;
-        if (numStr === query) return true;
-        const roleLabel = turn.role === 'user' ? 'you user' : 'model assistant';
-        if (roleLabel.includes(query)) return true;
-        if (turn.text.toLowerCase().includes(query)) return true;
-        if (turn.thought && turn.thought.toLowerCase().includes(query)) return true;
-        if (turn.timestamp && turn.timestamp.toLowerCase().includes(query)) return true;
-        return false;
-      });
+        if ((strippedHash && numStr === strippedHash) || numStr === query) {
+          matched.push(turn);
+          continue;
+        }
+        const haystack = this.searchHaystacks[i];
+        if (haystack && haystack.includes(query)) {
+          matched.push(turn);
+        }
+      }
+      this.filteredTurns = matched;
     }
     this.activeIndex = 0;
     this.renderList();
@@ -671,6 +683,7 @@ export class TurnNavigatorDialog {
       return;
     }
 
+    const frag = document.createDocumentFragment();
     this.filteredTurns.forEach((turn, listIdx) => {
       const isActive = listIdx === this.activeIndex;
       const roleText = turn.role === 'user' ? 'You' : 'Model';
@@ -743,8 +756,9 @@ export class TurnNavigatorDialog {
         previewNode
       );
 
-      this.listEl.appendChild(card);
+      frag.appendChild(card);
     });
+    this.listEl.appendChild(frag);
   }
 
   private setActiveIndex(nextIdx: number, scrollIntoView: boolean): void {

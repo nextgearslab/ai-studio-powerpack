@@ -222,6 +222,11 @@ export interface AiStudioSelectors {
   findUserTurns(): Element[];
   findModelTurnActionBar(turnEl: Element | null): HTMLElement | null;
   hasCompletedModelTurnFooter(turnEl: Element | null): boolean;
+  countTurnActionButtons(turnEl: Element, actionId: string): number;
+  isStreamingContentMutation(record: MutationRecord): boolean;
+  isSidebarRelatedMutation(record: MutationRecord): boolean;
+  isPromptBoxRelatedMutation(record: MutationRecord): boolean;
+  isLockoutRelatedMutation(record: MutationRecord): boolean;
   extractCleanResponse(turnEl: Element | null, opts?: CleanResponseOptions): string;
   extractReadableTurnText(turnEl: Element | null, opts?: ReadableTurnTextOptions): ReadableTurnTextResult;
   extractResponseMarkdown(turnEl: Element | null): string;

@@ -138,10 +138,28 @@ export function getCurrentChatTitle(): string {
 }
 
 export function findRunSettingsPanel(): HTMLElement | null {
+  // Fast path: direct AI Studio custom element match avoids full-document div/span scans
+  const directPanel = document.querySelector<HTMLElement>(
+    'ms-run-settings, ms-right-side-panel, ms-sliding-right-panel'
+  );
+  if (directPanel && !isOwnUiNode(directPanel)) {
+    const directText = directPanel.textContent || '';
+    if (
+      directPanel.tagName === 'MS-RUN-SETTINGS' ||
+      directText.includes('Run settings') ||
+      directText.includes('Thinking level') ||
+      directText.includes('Tools')
+    ) {
+      return directPanel;
+    }
+  }
+
   const candidates = document.querySelectorAll<HTMLElement>('h1, h2, h3, h4, span, div');
   for (const el of candidates) {
     if (isOwnUiNode(el)) continue;
-    if (el.children.length === 0 && (el.textContent || '').trim() === 'Run settings') {
+    if (el.children.length > 0) continue;
+    if (el.closest('ms-chat-turn, ms-autoscroll-container')) continue;
+    if ((el.textContent || '').trim() === 'Run settings') {
       let cur = el.parentElement;
       for (let i = 0; i < 8 && cur; i++) {
         const text = cur.textContent || '';
@@ -268,12 +286,16 @@ export function readCurrentRunSettings(): RunSettingsSnapshot {
 
 export function isPromptTextarea(el: EventTarget | null): el is HTMLElement {
   if (!(el instanceof HTMLElement)) return false;
-  if (isOwnUiNode(el)) return false;
   if (el.tagName !== 'TEXTAREA' && !el.isContentEditable) return false;
+  if (isOwnUiNode(el)) return false;
 
-  if (el.closest('[role="dialog"], .cdk-overlay-container, mat-dialog-container')) return false;
-  const panel = findRunSettingsPanel();
-  if (panel && panel.contains(el)) return false;
+  if (
+    el.closest(
+      '[role="dialog"], .cdk-overlay-container, mat-dialog-container, ms-run-settings, ms-right-side-panel, ms-sliding-right-panel, ms-system-instructions'
+    )
+  ) {
+    return false;
+  }
 
   const placeholder = (el.getAttribute('placeholder') || '').toLowerCase();
   const aria = (el.getAttribute('aria-label') || '').toLowerCase();
@@ -282,13 +304,21 @@ export function isPromptTextarea(el: EventTarget | null): el is HTMLElement {
     return false;
   }
 
+  // Fast path: AI Studio's canonical prompt box wrapper — avoids full-DOM Run Settings scan & reflow on every keystroke
+  if (el.closest('ms-prompt-box, ms-chunk-input, ms-prompt-input-wrapper')) {
+    return true;
+  }
+
+  const panel = findRunSettingsPanel();
+  if (panel && panel.contains(el)) return false;
+
   if (
     placeholder.includes('prompt') ||
     placeholder.includes('type something') ||
     placeholder.includes('start typing') ||
     aria.includes('prompt') ||
     aria.includes('type something') ||
-    el.closest('ms-prompt-box, ms-chunk-input, footer')
+    el.closest('footer')
   ) {
     return true;
   }
@@ -495,7 +525,9 @@ export function findLeftSidebar(): HTMLElement | null {
   const all = document.querySelectorAll<HTMLElement>('span, div, a, button');
   for (const el of all) {
     if (isOwnUiNode(el)) continue;
-    if (el.children.length === 0 && (el.textContent || '').trim() === 'Playground') {
+    if (el.children.length > 0) continue;
+    if (el.closest('ms-chat-turn, ms-autoscroll-container')) continue;
+    if ((el.textContent || '').trim() === 'Playground') {
       let cur = el.parentElement;
       for (let i = 0; i < 10 && cur; i++) {
         const rect = cur.getBoundingClientRect();
@@ -1345,35 +1377,57 @@ export function getTurnSignature(turnEl: Element, text: string): string {
   return `${idx}:${text.slice(0, 60)}:${text.length}`;
 }
 
+function findPlanTierInContainer(root: Element): 'FREE' | 'PRO' | 'ULTRA' | null {
+  const doc = root.ownerDocument || document;
+  if (typeof doc.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node: Node | null = walker.nextNode();
+    while (node) {
+      const parent = node.parentElement;
+      if (parent && parent.children.length === 0 && !isOwnUiNode(parent)) {
+        const txt = (node.nodeValue || '').trim().toUpperCase();
+        if (txt === 'FREE' || txt === 'PRO' || txt === 'ULTRA') {
+          return txt;
+        }
+      }
+      node = walker.nextNode();
+    }
+    return null;
+  }
+  const txt = (root.textContent || '').trim().toUpperCase();
+  if (txt === 'FREE' || txt === 'PRO' || txt === 'ULTRA') return txt;
+  return null;
+}
+
 export function detectPlanFromDom(): 'FREE' | 'PRO' | 'ULTRA' | null {
   const accountBtns = document.querySelectorAll(
     'button.account-switcher-button, button[aria-label*="Google Account"], [class*="account-switcher"]'
   );
   for (const btn of accountBtns) {
     if (isOwnUiNode(btn)) continue;
-    for (const node of btn.querySelectorAll('*')) {
-      if (node.children.length > 0) continue;
-      const txt = (node.textContent || '').trim().toUpperCase();
-      if (txt === 'FREE' || txt === 'PRO' || txt === 'ULTRA') return txt;
-    }
+    const found = findPlanTierInContainer(btn);
+    if (found) return found;
     const parent = btn.parentElement;
     if (parent && !isOwnUiNode(parent)) {
-      for (const node of parent.querySelectorAll('*')) {
-        if (node.children.length > 0) continue;
-        const txt = (node.textContent || '').trim().toUpperCase();
-        if (txt === 'FREE' || txt === 'PRO' || txt === 'ULTRA') return txt;
-      }
+      const parentFound = findPlanTierInContainer(parent);
+      if (parentFound) return parentFound;
     }
   }
 
-  const navNodes = document.querySelectorAll(
-    'nav *, aside *, ms-navbar *, [class*="plan-badge"], [class*="tier-badge"], [class*="subscription"]'
+  const badgeNodes = document.querySelectorAll(
+    '[class*="plan-badge"], [class*="tier-badge"], [class*="subscription"]'
   );
-  for (const node of navNodes) {
+  for (const node of badgeNodes) {
     if (isOwnUiNode(node)) continue;
-    if (node.children.length > 0) continue;
-    const txt = (node.textContent || '').trim().toUpperCase();
-    if (txt === 'FREE' || txt === 'PRO' || txt === 'ULTRA') return txt;
+    const found = findPlanTierInContainer(node);
+    if (found) return found;
+  }
+
+  const navContainers = document.querySelectorAll('nav, aside, ms-navbar');
+  for (const nav of navContainers) {
+    if (isOwnUiNode(nav)) continue;
+    const found = findPlanTierInContainer(nav);
+    if (found) return found;
   }
 
   return null;
@@ -1893,9 +1947,13 @@ export function findLockoutAlertSignals(): LockoutAlertSignal[] {
   );
   const candidates = new Set<Element>(Array.from(document.querySelectorAll(combinedSelector)));
 
-  // Also include inline error elements inside model chat turns
-  for (const turn of findModelTurns()) {
+  // Only inspect the most recent model turns for inline error elements so 90-turn chats
+  // never walk historical turns or code-block syntax tokens on every mutation.
+  const modelTurns = findModelTurns();
+  const recentTurns = modelTurns.length > 3 ? modelTurns.slice(-3) : modelTurns;
+  for (const turn of recentTurns) {
     for (const errEl of turn.querySelectorAll(TURN_ERROR_SELECTOR)) {
+      if (errEl.closest('ms-code-block, pre, code')) continue;
       candidates.add(errEl);
     }
   }
@@ -1904,12 +1962,14 @@ export function findLockoutAlertSignals(): LockoutAlertSignal[] {
 
   for (const node of candidates) {
     if (isOwnUiNode(node) || isHiddenAlertNode(node)) continue;
-    const rawTxt = (node.textContent || '').replace(/\s+/g, ' ').trim();
-    if (!rawTxt || rawTxt.length > 1200) continue;
+    if (node.closest('ms-code-block, pre')) continue;
 
     // Never confuse ordinary chat response prose with a toast/modal/banner
     const inChatTurn = Boolean(node.closest('ms-chat-turn, [data-turn-role="Model"]'));
     if (inChatTurn && !node.matches(TURN_ERROR_SELECTOR)) continue;
+
+    const rawTxt = (node.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!rawTxt || rawTxt.length > 1200) continue;
     if (inChatTurn && rawTxt.length > 400) continue;
 
     const kind = classifyLimitText(rawTxt);
@@ -2281,6 +2341,227 @@ export function formatPrefixedChatTitle(
   };
 }
 
+const STREAMING_PROSE_CONTAINER_SELECTOR =
+  'ms-cmark-node, ms-text-chunk, ms-thought-chunk, ms-code-block, pre, code';
+
+const STREAMING_CHUNK_TAGS = new Set([
+  'MS-CMARK-NODE',
+  'MS-TEXT-CHUNK',
+  'MS-THOUGHT-CHUNK',
+  'MS-CODE-BLOCK',
+  'P',
+  'SPAN',
+  'STRONG',
+  'EM',
+  'B',
+  'I',
+  'CODE',
+  'PRE',
+  'BR',
+  'UL',
+  'OL',
+  'LI',
+  'BLOCKQUOTE',
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'TABLE',
+  'THEAD',
+  'TBODY',
+  'TR',
+  'TD',
+  'TH',
+  'HR',
+  'A',
+]);
+
+const STRUCTURAL_OR_ALERT_DESCENDANT_SELECTOR =
+  'ms-chat-turn, ms-turn-footer, [data-turn-role], button, [role="alert"], [role="dialog"], [role="alertdialog"], .error-message, .model-error, [class*="rate-limit"], [class*="banner"]';
+
+function isStructuralOrAlertNode(node: Node): boolean {
+  if (node.nodeType !== Node.ELEMENT_NODE) return false;
+  const el = node as Element;
+  const tag = el.tagName;
+  if (
+    tag === 'MS-CHAT-TURN' ||
+    tag === 'MS-TURN-FOOTER' ||
+    tag === 'BUTTON' ||
+    tag === 'MAT-DIALOG-CONTAINER' ||
+    tag === 'SIMPLE-SNACK-BAR'
+  ) {
+    return true;
+  }
+  if (el.hasAttribute('data-turn-role')) return true;
+  const role = el.getAttribute('role');
+  if (role === 'alert' || role === 'dialog' || role === 'alertdialog') return true;
+  const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+  if (
+    cls &&
+    (cls.includes('error') ||
+      cls.includes('rate-limit') ||
+      cls.includes('footer') ||
+      cls.includes('banner') ||
+      cls.includes('snack-bar') ||
+      cls.includes('toast'))
+  ) {
+    return true;
+  }
+  if (el.childElementCount > 0 && el.querySelector(STRUCTURAL_OR_ALERT_DESCENDANT_SELECTOR)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Fast-path classifier for MutationObserver records produced by streamed markdown/prose tokens
+ * inside an existing chat turn. Structural, button, footer, turn-mount, and alert/error
+ * mutations always return `false`.
+ */
+export function isStreamingContentMutation(record: MutationRecord): boolean {
+  const targetEl =
+    record.target instanceof Element ? record.target : record.target.parentElement;
+  if (!targetEl) return false;
+
+  const insideProseLeaf = Boolean(targetEl.closest(STREAMING_PROSE_CONTAINER_SELECTOR));
+  const insideTurnContent =
+    insideProseLeaf || Boolean(targetEl.closest('ms-chat-turn, .turn-content, ms-prompt-chunk'));
+  if (!insideTurnContent) return false;
+
+  if (record.type === 'characterData') {
+    if (targetEl.closest('[role="alert"], .error, .error-message, .model-error, [class*="rate-limit"]')) {
+      return false;
+    }
+    return true;
+  }
+
+  if (record.type === 'attributes') {
+    if (!insideProseLeaf) return false;
+    if (isStructuralOrAlertNode(targetEl)) return false;
+    return true;
+  }
+
+  if (record.type === 'childList') {
+    if (insideProseLeaf) {
+      for (const n of Array.from(record.addedNodes)) {
+        if (isStructuralOrAlertNode(n)) return false;
+      }
+      for (const n of Array.from(record.removedNodes)) {
+        if (isStructuralOrAlertNode(n)) return false;
+      }
+      return true;
+    }
+
+    // Direct childList inside ms-chat-turn / .turn-content: only treat as pure streaming
+    // when every added/removed element is a known prose/markdown chunk tag with no structural controls.
+    for (const n of Array.from(record.addedNodes)) {
+      if (n.nodeType !== Node.ELEMENT_NODE) continue;
+      if (!STREAMING_CHUNK_TAGS.has((n as Element).tagName) || isStructuralOrAlertNode(n)) {
+        return false;
+      }
+    }
+    for (const n of Array.from(record.removedNodes)) {
+      if (n.nodeType !== Node.ELEMENT_NODE) continue;
+      if (!STREAMING_CHUNK_TAGS.has((n as Element).tagName) || isStructuralOrAlertNode(n)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Returns true when a DOM mutation could affect the left navigation sidebar.
+ * Fast-rejects chat turn streaming, prompt box, run settings, and prompt header mutations.
+ */
+export function isSidebarRelatedMutation(record: MutationRecord): boolean {
+  if (isStreamingContentMutation(record)) return false;
+  const targetEl =
+    record.target instanceof Element ? record.target : record.target.parentElement;
+  if (!targetEl || isOwnUiNode(targetEl)) return false;
+  if (
+    targetEl.closest(
+      'ms-chat-turn, ms-autoscroll-container, ms-prompt-box, ms-prompt-input-wrapper, ms-run-settings, ms-prompt-header'
+    )
+  ) {
+    return false;
+  }
+  if (record.type === 'childList') {
+    const hasElChange =
+      Array.from(record.addedNodes).some((n) => n.nodeType === Node.ELEMENT_NODE) ||
+      Array.from(record.removedNodes).some((n) => n.nodeType === Node.ELEMENT_NODE);
+    if (!hasElChange) return false;
+  }
+  return true;
+}
+
+/**
+ * Returns true when a DOM mutation could mount or alter an idle overlay inside the prompt box.
+ * Fast-rejects chat turns, sidebars, run settings, header, and pure text mutations.
+ */
+export function isPromptBoxRelatedMutation(record: MutationRecord): boolean {
+  if (isStreamingContentMutation(record)) return false;
+  const targetEl =
+    record.target instanceof Element ? record.target : record.target.parentElement;
+  if (!targetEl || isOwnUiNode(targetEl)) return false;
+  if (
+    targetEl.closest(
+      'ms-chat-turn, ms-autoscroll-container, ms-run-settings, ms-navbar, nav, aside, ms-prompt-header'
+    )
+  ) {
+    return false;
+  }
+  if (record.type === 'childList') {
+    const hasAddedEl = Array.from(record.addedNodes).some(
+      (n) => n.nodeType === Node.ELEMENT_NODE && !isOwnUiNode(n)
+    );
+    if (!hasAddedEl) return false;
+  }
+  return true;
+}
+
+const LOCKOUT_MUTATION_SELECTOR = [
+  '.cdk-overlay-container',
+  '.cdk-overlay-pane',
+  TOAST_ALERT_SELECTOR,
+  MODAL_ALERT_SELECTOR,
+  BANNER_ALERT_SELECTOR,
+  TURN_ERROR_SELECTOR,
+].join(', ');
+
+/**
+ * Returns true when a DOM mutation occurs inside or introduces an overlay, toast, dialog,
+ * banner, or inline error container that could carry a quota/rate-limit lockout alert.
+ */
+export function isLockoutRelatedMutation(record: MutationRecord): boolean {
+  const targetEl =
+    record.target instanceof Element ? record.target : record.target.parentElement;
+  if (!targetEl || isOwnUiNode(targetEl)) return false;
+  if (targetEl.closest(LOCKOUT_MUTATION_SELECTOR)) return true;
+  if (record.type === 'childList') {
+    for (const n of Array.from(record.addedNodes)) {
+      if (n.nodeType !== Node.ELEMENT_NODE) continue;
+      const el = n as Element;
+      if (isOwnUiNode(el)) continue;
+      if (el.matches(LOCKOUT_MUTATION_SELECTOR)) return true;
+      if (el.childElementCount > 0 && el.querySelector(LOCKOUT_MUTATION_SELECTOR)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Counts injected Powerpack turn-action buttons inside the canonical outer chat turn element.
+ */
+export function countTurnActionButtons(turnEl: Element, actionId: string): number {
+  const root = turnEl.closest('ms-chat-turn') || turnEl;
+  return root.querySelectorAll(`button[data-aispp-turn-action="${actionId}"]`).length;
+}
+
 export const aistudioSelectors: AiStudioSelectors = {
   TOOL_LABELS,
   isNewChatPath,
@@ -2324,6 +2605,11 @@ export const aistudioSelectors: AiStudioSelectors = {
   findUserTurns,
   findModelTurnActionBar,
   hasCompletedModelTurnFooter,
+  countTurnActionButtons,
+  isStreamingContentMutation,
+  isSidebarRelatedMutation,
+  isPromptBoxRelatedMutation,
+  isLockoutRelatedMutation,
   extractCleanResponse,
   extractReadableTurnText,
   extractResponseMarkdown,

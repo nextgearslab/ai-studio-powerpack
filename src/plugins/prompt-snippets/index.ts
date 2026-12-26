@@ -113,7 +113,12 @@ class PromptSnippetsController {
           e.key === 'ArrowDown' ||
           e.key === 'ArrowUp' ||
           e.key === 'Enter' ||
-          e.key === 'Tab'
+          e.key === 'Tab' ||
+          e.key === 'Shift' ||
+          e.key === 'Control' ||
+          e.key === 'Alt' ||
+          e.key === 'Meta' ||
+          e.key === 'CapsLock'
         ) {
           return;
         }
@@ -370,14 +375,16 @@ class PromptSnippetsController {
 
     const caret = textarea.selectionStart;
     if (caret === null || textarea.selectionEnd !== caret) {
-      this.hidePopover();
+      if (this.popover.isOpen()) this.hidePopover();
       return;
     }
 
     const match = detectSlashCommand(textarea.value, caret);
     if (!match) {
       this.dismissedKey = null;
-      this.hidePopover();
+      if (this.popover.isOpen() || this.activeMatch !== null) {
+        this.hidePopover();
+      }
       return;
     }
 

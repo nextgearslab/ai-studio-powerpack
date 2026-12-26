@@ -180,4 +180,47 @@ describe('StorageManager extension context invalidation', () => {
     expect(setSpy).not.toHaveBeenCalled();
     expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('skips redundant backend.set writes in set() and mutate() when stored value is unchanged', async () => {
+    const store = new Map<string, unknown>();
+    const setSpy = vi.fn(async (items: Record<string, unknown>) => {
+      for (const [k, v] of Object.entries(items)) store.set(k, structuredClone(v));
+    });
+    const backend: StorageBackend = {
+      get: vi.fn(async (keys) => {
+        const out: Record<string, unknown> = {};
+        const list = Array.isArray(keys) ? keys : keys ? [keys] : [];
+        for (const k of list) {
+          if (store.has(k)) out[k] = structuredClone(store.get(k));
+        }
+        return out;
+      }),
+      set: setSpy,
+      remove: vi.fn(async () => {}),
+      addChangeListener: () => () => {},
+    };
+
+    const storage = new StorageManager(backend);
+
+    // First set writes once; second identical set is skipped
+    await storage.set('aispp:registry', [{ id: 'wide-chat', order: 45 }]);
+    await storage.set('aispp:registry', [{ id: 'wide-chat', order: 45 }]);
+    expect(setSpy).toHaveBeenCalledTimes(1);
+
+    // Changing a nested property writes once
+    await storage.set('aispp:registry', [{ id: 'wide-chat', order: 46 }]);
+    expect(setSpy).toHaveBeenCalledTimes(2);
+
+    // No-op mutate on an existing key skips backend.set completely
+    await storage.mutate('aispp:registry', [], (cur) => cur);
+    expect(setSpy).toHaveBeenCalledTimes(2);
+
+    // Real mutation writes once
+    await storage.mutate<Array<{ id: string; order: number }>>('aispp:registry', [], (cur) => {
+      cur.push({ id: 'draft-guard', order: 20 });
+    });
+    expect(setSpy).toHaveBeenCalledTimes(3);
+
+    storage.dispose();
+  });
 });

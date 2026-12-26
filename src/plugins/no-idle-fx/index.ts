@@ -150,20 +150,30 @@ class NoIdleFxController {
     if (!ctx || !document.body || this.observer) return;
 
     const scheduleScrub = () => {
-      if (!this.ctx || !this.settings.domShield) return;
+      if (!this.ctx || !this.settings.domShield || document.hidden) return;
       if (this.scrubTimerId !== -1) {
         this.ctx.timers.clearTimeout(this.scrubTimerId);
       }
       this.scrubTimerId = this.ctx.timers.setTimeout(() => {
         this.scrubTimerId = -1;
+        if (document.hidden) return;
         this.ctx?.adapter.actions.scrubPromptBoxOverlays(KILL_CLASS);
-      }, 200);
+      }, 220);
     };
 
     this.observer = ctx.timers.observeMutations(
       document.body,
       { childList: true, subtree: true },
-      scheduleScrub
+      (mutations) => {
+        if (!this.ctx || !this.settings.domShield || document.hidden) return;
+        for (const m of mutations) {
+          if (this.ctx.ui.isOwnNode(m.target)) continue;
+          if (this.ctx.adapter.selectors.isPromptBoxRelatedMutation(m)) {
+            scheduleScrub();
+            return;
+          }
+        }
+      }
     );
 
     ctx.adapter.actions.scrubPromptBoxOverlays(KILL_CLASS);

@@ -263,8 +263,33 @@ export class StaleTabGuardController {
     ctx.timers.observeMutations(
       target,
       { childList: true, subtree: true },
-      () => {
+      (mutations) => {
         if (!this.currentChatId) return;
+        let hasRelevant = false;
+        for (const m of mutations) {
+          if (ctx.ui.isOwnNode(m.target)) continue;
+          if (ctx.adapter.selectors.isStreamingContentMutation(m)) continue;
+          let hasElChange = false;
+          for (const n of Array.from(m.addedNodes)) {
+            if (n.nodeType === Node.ELEMENT_NODE && !ctx.ui.isOwnNode(n)) {
+              hasElChange = true;
+              break;
+            }
+          }
+          if (!hasElChange) {
+            for (const n of Array.from(m.removedNodes)) {
+              if (n.nodeType === Node.ELEMENT_NODE && !ctx.ui.isOwnNode(n)) {
+                hasElChange = true;
+                break;
+              }
+            }
+          }
+          if (hasElChange) {
+            hasRelevant = true;
+            break;
+          }
+        }
+        if (!hasRelevant) return;
         if (this.domCheckTimerId !== -1) return;
         this.domCheckTimerId = ctx.timers.setTimeout(() => {
           this.domCheckTimerId = -1;

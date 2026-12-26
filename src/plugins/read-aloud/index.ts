@@ -179,12 +179,9 @@ class ReadAloudController {
           let missing = 0;
           let duplicates = 0;
           for (const turn of completed) {
-            const root = turn.closest('ms-chat-turn') || turn;
-            const btns = root.querySelectorAll(
-              `button[data-aispp-turn-action="${TURN_ACTION_ID}"]`
-            );
-            if (btns.length === 0) missing++;
-            else if (btns.length > 1) duplicates++;
+            const btnCount = ctx.adapter.selectors.countTurnActionButtons(turn, TURN_ACTION_ID);
+            if (btnCount === 0) missing++;
+            else if (btnCount > 1) duplicates++;
           }
           return { total: completed.length, missing, duplicates };
         };
@@ -462,6 +459,7 @@ class ReadAloudController {
           this.syncProgressTicker(false);
           return;
         }
+        if (document.hidden) return;
         this.uiCtrl.updateProgress(st);
       }, 250);
     } else if (this.progressTickId !== null) {

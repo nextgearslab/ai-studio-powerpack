@@ -153,11 +153,13 @@ class ReplyNotifyController {
           document.body,
           { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'aria-label', 'disabled'] },
           (mutations) => {
+            if (!this.ctx) return;
             for (const m of mutations) {
-              if (!this.ctx?.ui.isOwnNode(m.target)) {
-                this.scheduleMutationCheck();
-                return;
-              }
+              if (this.ctx.ui.isOwnNode(m.target)) continue;
+              // Fast-path ignore streamed markdown/prose/thought/code mutations
+              if (this.ctx.adapter.selectors.isStreamingContentMutation(m)) continue;
+              this.scheduleMutationCheck();
+              return;
             }
           }
         );

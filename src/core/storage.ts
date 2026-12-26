@@ -180,6 +180,10 @@ export class StorageManager {
   async set<T>(key: string, value: T): Promise<void> {
     await this.enqueue(key, async () => {
       if (!this.isAvailable()) return;
+      // Skip redundant chrome.storage.local.set writes when cached value is already identical
+      if (!/_backup_/i.test(key) && this.cache.has(key) && deepEqual(this.cache.get(key), value)) {
+        return;
+      }
       try {
         await this.backend.set({ [key]: value });
         this.cache.set(key, structuredCloneSafe(value));
@@ -315,6 +319,10 @@ export class StorageManager {
         : structuredCloneSafe(fallback);
       const returned = mutator(current);
       const next = returned !== undefined ? returned : current;
+      // Skip redundant storage write + cross-tab onChanged broadcast when mutator made no changes
+      if (read.found && deepEqual(read.value, next)) {
+        return next;
+      }
       try {
         await this.backend.set({ [key]: next });
         this.cache.set(key, structuredCloneSafe(next));
@@ -431,6 +439,30 @@ export class StorageManager {
     this.locks.set(key, tracked);
     return next;
   }
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
+    if (!deepEqual(objA[key], objB[key])) return false;
+  }
+  return true;
 }
 
 function structuredCloneSafe<T>(val: T): T {
