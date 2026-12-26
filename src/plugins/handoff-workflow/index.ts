@@ -28,6 +28,7 @@ import {
   type PendingLineageLink,
 } from './lineage';
 import { LineageMapModal, LineageQuickJumpPopover } from './lineage-ui';
+import { HistoryPageOrganizer } from './history-organizer';
 import {
   DEFAULT_HANDOFF_SETTINGS,
   DEFAULT_RENAME_PREFIX,
@@ -212,6 +213,7 @@ class HandoffWorkflowController {
   private lineageStore: LineageStore = createEmptyLineageStore();
   private lineagePopover: LineageQuickJumpPopover | null = null;
   private lineageMapModal: LineageMapModal | null = null;
+  private historyOrganizer: HistoryPageOrganizer | null = null;
   private sawNewChatForPendingLink = false;
   private titleSyncTimerId = -1;
   private isCommittingPendingLink = false;
@@ -383,6 +385,7 @@ class HandoffWorkflowController {
     // Step 5 trigger & lineage tracking on SPA route changes
     ctx.bus.on('route:change', (ev) => {
       this.lineagePopover?.close();
+      this.historyOrganizer?.handleRouteChange(ev.pathname);
       if (ctx.adapter.selectors.isNewChatPath(ev.pathname)) {
         void this.markNewChatIfPendingLink();
         void this.tryConsumePendingHandoff();
@@ -410,6 +413,7 @@ class HandoffWorkflowController {
       this.lineageStore = normalizeLineageStore(next);
       this.refreshLineagePillBadge();
       this.syncLineageEntryButton();
+      this.historyOrganizer?.handleLineageUpdated();
       if (this.lineagePopover?.isOpen()) {
         this.lineagePopover.refresh();
       }
@@ -417,6 +421,28 @@ class HandoffWorkflowController {
         void this.lineageMapModal.refresh();
       }
     });
+
+    // History Page Organizer (/library)
+    this.historyOrganizer = new HistoryPageOrganizer(ctx, {
+      getLineageStore: () => this.lineageStore,
+      getRenamePrefix: () => this.settings.renamePrefix,
+      isEnabled: () => Boolean(this.settings.organizeHistoryPage),
+      isGroupChainsEnabled: () => Boolean(this.settings.historyGroupChains),
+      onToggleGroupChains: (nextVal) => {
+        this.settings = { ...this.settings, historyGroupChains: nextVal };
+        this.historyOrganizer?.handleSettingsUpdated();
+        void ctx.storage.setSettings({ historyGroupChains: nextVal }).then((saved) => {
+          if (this.ctx === ctx) {
+            this.settings = saved;
+            this.historyOrganizer?.handleSettingsUpdated();
+          }
+        });
+      },
+      onOpenLineageMap: (rootId) => {
+        void this.openLineageMap(rootId);
+      },
+    });
+    await this.historyOrganizer.init();
 
     // Initial load checks (new_chat handoff consumption & lineage sync)
     if (ctx.adapter.selectors.isNewChatPath()) {
@@ -434,6 +460,7 @@ class HandoffWorkflowController {
     const nextOverrideCustom = (next.templateOverrides?.custom ?? '').trim();
 
     this.settings = next;
+    this.historyOrganizer?.handleSettingsUpdated();
 
     // Keep templateOverrides.custom aligned when edited via the Settings Drawer
     if (prev && nextCustom !== prevCustom && nextCustom !== nextOverrideCustom && this.ctx) {
@@ -480,6 +507,8 @@ class HandoffWorkflowController {
     this.consumeAbort = null;
     this.stopProgressTimer();
 
+    this.historyOrganizer?.dispose();
+    this.historyOrganizer = null;
     this.lineagePopover?.close();
     this.lineagePopover = null;
     this.lineageMapModal?.dispose();
@@ -2995,6 +3024,7 @@ class HandoffWorkflowController {
     this.lineageStore = normalizeLineageStore(updated);
     this.refreshLineagePillBadge();
     this.syncLineageEntryButton();
+    this.historyOrganizer?.handleLineageUpdated();
     ctx.ui.toast(
       linkResult.added ? '⛓ Linked chats in Lineage Map' : 'Updated existing chat link',
       { level: 'info', durationMs: 2600 }
@@ -3013,6 +3043,7 @@ class HandoffWorkflowController {
     this.lineageStore = normalizeLineageStore(updated);
     this.refreshLineagePillBadge();
     this.syncLineageEntryButton();
+    this.historyOrganizer?.handleLineageUpdated();
     ctx.ui.toast('Unlinked chat from chain', { level: 'info', durationMs: 2200 });
   }
 
@@ -3027,6 +3058,7 @@ class HandoffWorkflowController {
     this.lineageStore = normalizeLineageStore(updated);
     this.refreshLineagePillBadge();
     this.syncLineageEntryButton();
+    this.historyOrganizer?.handleLineageUpdated();
     ctx.ui.toast('Removed chat from Lineage Map', { level: 'info', durationMs: 2200 });
   }
 }
@@ -3072,6 +3104,18 @@ export const plugin: PowerpackPlugin<HandoffWorkflowSettings> = {
       label: 'Current chat title prefix',
       description: 'Prefix added when renaming on handoff (e.g. "[TRANSFERRED] ", "[MOVED] ", "✅ ").',
       placeholder: DEFAULT_RENAME_PREFIX,
+    },
+    {
+      type: 'boolean',
+      key: 'organizeHistoryPage',
+      label: 'Organize History page (/library)',
+      description: 'Add filter chips, lineage chain consolidation, and pin badges to the AI Studio History table.',
+    },
+    {
+      type: 'boolean',
+      key: 'historyGroupChains',
+      label: 'Group lineage chains in History',
+      description: 'Fold older and transferred chats in a chain under their active head row.',
     },
     {
       type: 'number',

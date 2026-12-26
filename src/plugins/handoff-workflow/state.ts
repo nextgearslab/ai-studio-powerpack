@@ -15,6 +15,8 @@ export interface HandoffWorkflowSettings extends Record<string, unknown> {
   customTemplate: string;
   templateOverrides: TemplateOverrides;
   timeoutSeconds: number;
+  organizeHistoryPage: boolean;
+  historyGroupChains: boolean;
 }
 
 export const DEFAULT_HANDOFF_SETTINGS: HandoffWorkflowSettings = {
@@ -25,6 +27,8 @@ export const DEFAULT_HANDOFF_SETTINGS: HandoffWorkflowSettings = {
   customTemplate: '',
   templateOverrides: {},
   timeoutSeconds: 180,
+  organizeHistoryPage: true,
+  historyGroupChains: true,
 };
 
 export function resolveEffectiveRenamePrefix(raw: unknown): {

@@ -11,6 +11,14 @@ import {
   tagWideChatContainers,
 } from './layout';
 import {
+  clearLibraryRowEnhancements,
+  mountLibraryToolbar,
+  openLibraryRow,
+  setLibraryRowHidden,
+  syncLibraryRowBadges,
+  unmountLibraryToolbar,
+} from './library';
+import {
   hydrateAndReadAllTurns,
   readRenderedTurns,
   scrollToTurnIndex,
@@ -1805,4 +1813,10 @@ export const aistudioActions: AiStudioActions = {
   clearWideChatContainers,
   applyZenModeTargets,
   clearZenModeTargets,
+  mountLibraryToolbar,
+  unmountLibraryToolbar,
+  openLibraryRow,
+  setLibraryRowHidden,
+  syncLibraryRowBadges,
+  clearLibraryRowEnhancements,
 };

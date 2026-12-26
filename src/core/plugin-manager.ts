@@ -433,6 +433,10 @@ export class PluginManager {
         const unsub = scopedRaw.onSettingsChange(listener);
         return disposables.track(unsub);
       },
+      onExternalDataChange: (otherPluginId, key, listener) => {
+        const unsub = scopedRaw.onExternalDataChange(otherPluginId, key, listener);
+        return disposables.track(unsub);
+      },
     };
 
     const registeredPillBadges = new Set<string>();

@@ -1254,4 +1254,156 @@ dialog.aispp-lineage-dialog[open] {
     width: 16px;
   }
 }
+
+/* =========================================================================
+   History Page Organizer: Expandable Chain Popover (Shadow DOM)
+   ========================================================================= */
+.aispp-ho-popover {
+  position: fixed;
+  z-index: 2147483636;
+  width: min(370px, calc(100vw - 20px));
+  max-height: min(440px, calc(100dvh - 24px));
+  border-radius: 13px;
+  background: rgba(24, 25, 29, 0.98);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--aispp-border);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.64);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.aispp-ho-pop-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--aispp-border-soft);
+  background: #1e1f23;
+}
+
+.aispp-ho-pop-head-copy {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.aispp-ho-pop-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--aispp-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aispp-ho-pop-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.aispp-ho-pop-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--aispp-surface);
+  border: 1px solid var(--aispp-border-soft);
+  color: var(--aispp-text);
+  font-family: var(--aispp-font);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.13s ease, border-color 0.13s ease;
+}
+
+.aispp-ho-pop-item:hover {
+  background: var(--aispp-surface-2);
+  border-color: rgba(138, 180, 248, 0.45);
+}
+
+.aispp-ho-pop-item.is-head {
+  border-color: rgba(138, 180, 248, 0.38);
+  background: rgba(138, 180, 248, 0.08);
+}
+
+.aispp-ho-pop-item:focus-visible {
+  outline: 2px solid var(--aispp-accent);
+  outline-offset: 2px;
+}
+
+.aispp-ho-pop-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.aispp-ho-pop-item-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--aispp-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aispp-ho-pop-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.aispp-ho-pop-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.aispp-ho-pop-tag.is-latest {
+  background: rgba(129, 201, 149, 0.16);
+  color: var(--aispp-green);
+}
+
+.aispp-ho-pop-tag.is-transferred {
+  background: rgba(154, 160, 166, 0.14);
+  color: var(--aispp-muted);
+}
+
+.aispp-ho-pop-updated {
+  font-size: 10.5px;
+  color: var(--aispp-muted);
+  font-family: var(--aispp-mono);
+}
+
+.aispp-ho-pop-open {
+  font-size: 12px;
+  color: var(--aispp-muted);
+  flex-shrink: 0;
+}
+
+.aispp-ho-pop-foot {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 8px 10px;
+  border-top: 1px solid var(--aispp-border-soft);
+  background: #1b1c20;
+}
 `;

@@ -450,7 +450,11 @@ export class ShadowHostManager implements ShadowUiHost {
       this.extraSheets.set(id, sheet);
       this.syncStyleSheets();
     } else if (this.shadow) {
-      const existing = this.shadow.querySelector(`style[data-aispp-sheet="${CSS.escape(id)}"]`);
+      const escapedId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(id)
+          : id.replace(/["\\]/g, '\\$&');
+      const existing = this.shadow.querySelector(`style[data-aispp-sheet="${escapedId}"]`);
       if (existing) existing.remove();
       const style = document.createElement('style');
       style.dataset.aisppSheet = id;
@@ -463,7 +467,11 @@ export class ShadowHostManager implements ShadowUiHost {
     if (this.extraSheets.delete(id)) {
       this.syncStyleSheets();
     } else if (this.shadow) {
-      const existing = this.shadow.querySelector(`style[data-aispp-sheet="${CSS.escape(id)}"]`);
+      const escapedId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(id)
+          : id.replace(/["\\]/g, '\\$&');
+      const existing = this.shadow.querySelector(`style[data-aispp-sheet="${escapedId}"]`);
       existing?.remove();
     }
   }

@@ -11,7 +11,7 @@ import {
   findUserTurns,
   getChatTurnCount,
   getCleanSidebarLabel,
-  getHeaderTokenCount,
+  getHeaderTokenCounterStatus,
   getPromptIdFromLocation,
   getRightPanelVisibilityInfo,
   getSidebarItemCandidates,
@@ -533,13 +533,18 @@ export function registerAiStudioHealthProbes(
       applies: isActiveChatWithTurns,
       run: () => {
         const hasTitle = hasReadableTitleElement(doc);
-        const tokenCount = getHeaderTokenCount(doc);
-        const hasTokens = tokenCount !== null;
+        const tokenStatus = getHeaderTokenCounterStatus(doc);
 
-        if (hasTitle && hasTokens) {
+        if (hasTitle && tokenStatus.found && !tokenStatus.loading) {
           return {
             status: 'ok',
-            details: 'Chat title element and token counter are readable',
+            details: 'Chat title element and header token counter are readable',
+          };
+        }
+        if (hasTitle && tokenStatus.found && tokenStatus.loading) {
+          return {
+            status: 'ok',
+            details: 'Chat title matched; header token counter is currently recalculating',
           };
         }
         if (hasTitle && isRunSettingsPanelCollapsed(doc)) {
@@ -548,7 +553,7 @@ export function registerAiStudioHealthProbes(
             details: 'Chat title matched (token counter panel collapsed)',
           };
         }
-        if (hasTitle || hasTokens) {
+        if (hasTitle || tokenStatus.found) {
           return {
             status: 'warn',
             details: hasTitle

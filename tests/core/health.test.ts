@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   aistudioAdapter,
   collectSanitizedDomHints,
+  getHeaderTokenCount,
+  getHeaderTokenCounterStatus,
   getSanitizedRoutePattern,
   registerAiStudioHealthProbes,
 } from '../../src/adapters/aistudio';
@@ -723,6 +725,127 @@ describe('AI Studio sanitized DOM hints & route-aware probes', () => {
     } finally {
       Object.defineProperty(window, 'innerWidth', { value: origInnerWidth, configurable: true });
     }
+
+    dispose();
+  });
+
+  it('dom:chat-title-and-tokens passes for numeric header tokens and recalculating [skeleton] tokens without breaking getHeaderTokenCount()', async () => {
+    const opts = {
+      doc: document,
+      getPathname: () => '/prompts/prompt_alpha_01',
+      getHref: () => 'https://aistudio.google.com/prompts/prompt_alpha_01',
+    };
+
+    const health = new HealthMonitor({ retryDelayMs: 0 });
+    const dispose = registerAiStudioHealthProbes(health, opts);
+
+    const mountHeaderAndTurn = (headerContent: HTMLElement) => {
+      document.body.innerHTML = '';
+      const turn = document.createElement('ms-chat-turn');
+      const model = document.createElement('div');
+      model.setAttribute('data-turn-role', 'Model');
+      model.textContent = 'Model reply';
+      turn.appendChild(model);
+      document.body.append(headerContent, turn);
+    };
+
+    // 1. Numeric token count in ms-header -> ok + numeric count returned
+    const headerNumeric = document.createElement('ms-header');
+    const titleInput1 = document.createElement('input');
+    titleInput1.value = 'Project Alpha';
+    const titleWrap1 = document.createElement('ms-prompt-header');
+    titleWrap1.appendChild(titleInput1);
+    const tokenEl1 = document.createElement('span');
+    tokenEl1.textContent = '41,230 tokens';
+    headerNumeric.append(titleWrap1, tokenEl1);
+    mountHeaderAndTurn(headerNumeric);
+
+    expect(getHeaderTokenCount(document)).toBe(41230);
+    expect(getHeaderTokenCounterStatus(document)).toEqual({
+      found: true,
+      loading: false,
+      count: 41230,
+    });
+    const numericCheck = (await health.runAllChecks()).checks.find(
+      (c) => c.id === 'dom:chat-title-and-tokens'
+    );
+    expect(numericCheck?.status).toBe('ok');
+    expect(numericCheck?.details).toBe('Chat title element and header token counter are readable');
+
+    // 2. Recalculating skeleton shimmer next to literal "tokens" (no digits) -> ok, while getHeaderTokenCount() stays null!
+    const headerRecalc = document.createElement('ms-header');
+    const titleWrap2 = document.createElement('ms-prompt-header');
+    const h1 = document.createElement('h1');
+    h1.textContent = 'Project Alpha';
+    titleWrap2.appendChild(h1);
+    const tokenContainer = document.createElement('div');
+    tokenContainer.className = 'header-token-counter';
+    const shimmer = document.createElement('div');
+    shimmer.className = 'loading-skeleton-shimmer';
+    const label = document.createElement('span');
+    label.textContent = 'tokens';
+    tokenContainer.append(shimmer, label);
+    headerRecalc.append(titleWrap2, tokenContainer);
+    mountHeaderAndTurn(headerRecalc);
+
+    expect(getHeaderTokenCount(document)).toBeNull();
+    expect(getHeaderTokenCounterStatus(document)).toEqual({
+      found: true,
+      loading: true,
+      count: null,
+    });
+    const recalcCheck = (await health.runAllChecks()).checks.find(
+      (c) => c.id === 'dom:chat-title-and-tokens'
+    );
+    expect(recalcCheck?.status).toBe('ok');
+    expect(recalcCheck?.details).toBe(
+      'Chat title matched; header token counter is currently recalculating'
+    );
+
+    // 3. Dedicated ms-token-count host with skeleton child (no text yet) -> loading: true -> ok
+    const headerHostSkeleton = document.createElement('ms-header');
+    const titleWrap3 = document.createElement('ms-prompt-header');
+    const titleInput3 = document.createElement('input');
+    titleInput3.value = 'Project Beta';
+    titleWrap3.appendChild(titleInput3);
+    const tokenHost = document.createElement('ms-token-count');
+    const bar = document.createElement('span');
+    bar.className = 'token-shimmer';
+    tokenHost.appendChild(bar);
+    headerHostSkeleton.append(titleWrap3, tokenHost);
+    mountHeaderAndTurn(headerHostSkeleton);
+
+    expect(getHeaderTokenCount(document)).toBeNull();
+    expect(getHeaderTokenCounterStatus(document)).toEqual({
+      found: true,
+      loading: true,
+      count: null,
+    });
+    const hostSkeletonCheck = (await health.runAllChecks()).checks.find(
+      (c) => c.id === 'dom:chat-title-and-tokens'
+    );
+    expect(hostSkeletonCheck?.status).toBe('ok');
+
+    // 4. Header with neither numeric nor recalculating token counter (even if chat title is literally "tokens") -> warn
+    const headerMissing = document.createElement('ms-header');
+    const titleWrap4 = document.createElement('ms-prompt-header');
+    const tokensTitleH1 = document.createElement('h1');
+    tokensTitleH1.textContent = 'tokens';
+    titleWrap4.appendChild(tokensTitleH1);
+    headerMissing.appendChild(titleWrap4);
+    mountHeaderAndTurn(headerMissing);
+
+    expect(getHeaderTokenCount(document)).toBeNull();
+    expect(getHeaderTokenCounterStatus(document)).toEqual({
+      found: false,
+      loading: false,
+      count: null,
+    });
+    const missingCheck = (await health.runAllChecks()).checks.find(
+      (c) => c.id === 'dom:chat-title-and-tokens'
+    );
+    expect(missingCheck?.status).toBe('warn');
+    expect(missingCheck?.details).toContain('token counter was not found');
 
     dispose();
   });

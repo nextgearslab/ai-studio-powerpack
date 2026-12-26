@@ -406,6 +406,12 @@ export interface ScopedPluginStorage<TSettings extends Record<string, unknown>> 
   onSettingsChange(listener: (next: TSettings, prev: TSettings) => void): () => void;
   /** Read another plugin's public data key (read-only cross-plugin lookup). */
   readExternalData<T>(otherPluginId: string, key: string, fallback: T): Promise<T>;
+  /** Subscribe to changes on another plugin's public data key (read-only). */
+  onExternalDataChange<T>(
+    otherPluginId: string,
+    key: string,
+    listener: (next: T | undefined, prev: T | undefined) => void
+  ): () => void;
   /** Returns false once the extension context has been invalidated (e.g. after extension reload). */
   isAvailable(): boolean;
 }

@@ -402,6 +402,13 @@ export class StorageManager {
       readExternalData: async <T>(otherPluginId: string, key: string, fallback: T) => {
         return await this.get<T>(STORAGE_KEYS.dataKey(otherPluginId, key), fallback);
       },
+      onExternalDataChange: <T>(
+        otherPluginId: string,
+        key: string,
+        listener: (next: T | undefined, prev: T | undefined) => void
+      ) => {
+        return this.onKeyChange<T>(STORAGE_KEYS.dataKey(otherPluginId, key), listener);
+      },
       isAvailable: () => this.isAvailable(),
     };
   }

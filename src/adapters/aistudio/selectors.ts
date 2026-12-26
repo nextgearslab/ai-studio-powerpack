@@ -8,9 +8,17 @@ import {
   stripResponseJunk,
   unwrapSingleFencedBlock,
 } from './extraction';
+import {
+  getLibraryElements,
+  getLibraryRows,
+  getLibrarySearchQuery,
+  isLibraryLightTheme,
+  isLibraryRoute,
+} from './library';
 import type {
   AiStudioSelectors,
   CleanResponseOptions,
+  HeaderTokenCounterStatus,
   LockoutAlertSignal,
   LockoutSignalKind,
   LockoutSignalSurface,
@@ -1868,10 +1876,63 @@ export function isRunSettingsPanelCollapsed(doc: Document = document): boolean {
   return false;
 }
 
+const TOKEN_COUNTER_HOST_SELECTOR =
+  'ms-token-status, ms-token-count .v3-token-count-value, ms-token-count, .v3-token-count-value, .token-count-container, .token-count';
+
+const HEADER_TOKEN_CONTAINER_SELECTOR =
+  'ms-prompt-header, ms-header, ms-toolbar, header, .prompt-header, [class*="prompt-header"]';
+
+const TOKEN_LOADING_INDICATOR_SELECTOR = [
+  '[class*="skeleton" i]',
+  '[class*="shimmer" i]',
+  '[class*="loading" i]',
+  '[class*="spinner" i]',
+  '[class*="placeholder" i]',
+  'mat-spinner',
+  'mat-progress-spinner',
+  'mat-progress-bar',
+  '[role="progressbar"]',
+  '[aria-busy="true"]',
+].join(', ');
+
+const TOKEN_RECALC_LABEL_RE =
+  /^(?:(?:counting|calculating|loading)\s+)?(?:[-–—•·…]*\s*)?tokens?$/i;
+
+function hasLoadingIndicatorNearby(el: Element): boolean {
+  if (el.getAttribute('aria-busy') === 'true') return true;
+  const cls = typeof el.className === 'string' ? el.className : '';
+  if (/(?:skeleton|shimmer|loading|spinner|placeholder)/i.test(cls)) return true;
+  if (el.querySelector(TOKEN_LOADING_INDICATOR_SELECTOR)) return true;
+  const parent = el.parentElement;
+  if (parent && !isOwnUiNode(parent)) {
+    if (parent.getAttribute('aria-busy') === 'true') return true;
+    const parentCls = typeof parent.className === 'string' ? parent.className : '';
+    if (/(?:skeleton|shimmer|loading|spinner)/i.test(parentCls)) return true;
+    if (parent.querySelector(TOKEN_LOADING_INDICATOR_SELECTOR)) return true;
+  }
+  return false;
+}
+
+function isTokenCounterRecalculatingNode(el: Element, root: Document): boolean {
+  if (isOwnUiNode(el) || isHiddenAlertNode(el) || isElementVisiblyHidden(el, root)) {
+    return false;
+  }
+  if (el.closest('input, textarea, h1, h2, [data-test-id="prompt-title"]')) {
+    return false;
+  }
+  const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+  if (/\d/.test(txt)) return false;
+  if (TOKEN_RECALC_LABEL_RE.test(txt)) {
+    return true;
+  }
+  if (txt.length > 0 && txt.length <= 40 && /\btokens?\b/i.test(txt) && hasLoadingIndicatorNearby(el)) {
+    return true;
+  }
+  return false;
+}
+
 export function getHeaderTokenCount(root: Document = document): number | null {
-  const candidates = root.querySelectorAll(
-    'ms-token-status, ms-token-count .v3-token-count-value, ms-token-count, .v3-token-count-value, .token-count-container, .token-count'
-  );
+  const candidates = root.querySelectorAll(TOKEN_COUNTER_HOST_SELECTOR);
   for (const node of candidates) {
     if (isOwnUiNode(node) || isHiddenAlertNode(node) || isElementVisiblyHidden(node, root)) {
       continue;
@@ -1882,9 +1943,7 @@ export function getHeaderTokenCount(root: Document = document): number | null {
     if (parsed !== null) return parsed;
   }
 
-  const headerNodes = root.querySelectorAll(
-    'ms-prompt-header, ms-header, header, .prompt-header, [class*="prompt-header"]'
-  );
+  const headerNodes = root.querySelectorAll(HEADER_TOKEN_CONTAINER_SELECTOR);
   for (const header of headerNodes) {
     if (isOwnUiNode(header) || isHiddenAlertNode(header) || isElementVisiblyHidden(header, root)) {
       continue;
@@ -1894,6 +1953,47 @@ export function getHeaderTokenCount(root: Document = document): number | null {
     if (parsed !== null) return parsed;
   }
   return null;
+}
+
+/**
+ * Inspects AI Studio's token counter in both settled numeric and recalculating/skeleton states.
+ * Keeps `getHeaderTokenCount()` returning `null` while recalculating so quota/usage trackers
+ * never log bogus `0` counts, while health probes avoid false-positive warnings.
+ */
+export function getHeaderTokenCounterStatus(doc: Document = document): HeaderTokenCounterStatus {
+  const count = getHeaderTokenCount(doc);
+  if (count !== null) {
+    return { found: true, loading: false, count };
+  }
+
+  // 1. Dedicated token-count host elements in skeleton/loading state
+  const tokenHosts = doc.querySelectorAll(TOKEN_COUNTER_HOST_SELECTOR);
+  for (const host of tokenHosts) {
+    if (isOwnUiNode(host) || isHiddenAlertNode(host) || isElementVisiblyHidden(host, doc)) {
+      continue;
+    }
+    if (isTokenCounterRecalculatingNode(host, doc) || hasLoadingIndicatorNearby(host)) {
+      return { found: true, loading: true, count: null };
+    }
+  }
+
+  // 2. Top header / toolbar containers rendering a skeleton shimmer alongside "tokens"
+  const headerNodes = doc.querySelectorAll(HEADER_TOKEN_CONTAINER_SELECTOR);
+  for (const header of headerNodes) {
+    if (isOwnUiNode(header) || isHiddenAlertNode(header) || isElementVisiblyHidden(header, doc)) {
+      continue;
+    }
+    const innerCandidates = header.querySelectorAll(
+      'ms-token-count, ms-token-status, [class*="token" i], span, div, p'
+    );
+    for (const el of innerCandidates) {
+      if (isTokenCounterRecalculatingNode(el, doc)) {
+        return { found: true, loading: true, count: null };
+      }
+    }
+  }
+
+  return { found: false, loading: false, count: null };
 }
 
 export function readTokenCountFromDom(): number | null {
@@ -2602,6 +2702,12 @@ export const aistudioSelectors: AiStudioSelectors = {
   readChatTitleFromDom,
   getChatTurnCount,
   getHeaderTokenCount,
+  getHeaderTokenCounterStatus,
+  isLibraryRoute,
+  getLibraryElements,
+  getLibraryRows,
+  getLibrarySearchQuery,
+  isLibraryLightTheme,
   getUnsentPromptText,
   isMutatingChatControl,
   findRunSettingsPanel,

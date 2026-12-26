@@ -172,6 +172,40 @@ export interface SetSystemInstructionsOptions {
   signal?: AbortSignal;
 }
 
+export interface HeaderTokenCounterStatus {
+  found: boolean;
+  loading: boolean;
+  count: number | null;
+}
+
+export interface LibraryElements {
+  libraryEl: HTMLElement | null;
+  tableEl: HTMLElement | null;
+  searchBarEl: HTMLElement | null;
+  searchInputEl: HTMLInputElement | null;
+}
+
+export interface LibraryRowInfo {
+  index: number;
+  rowEl: HTMLElement;
+  titleEl: HTMLElement | null;
+  title: string;
+  promptId: string | null;
+  updatedText: string;
+}
+
+export interface LibraryRowBadgeSpec {
+  isPinned: boolean;
+  chainCount: number;
+  showArchived: boolean;
+  showLink: boolean;
+}
+
+export interface LibraryRowBadgeCallbacks {
+  onChainBadgeClick?: (anchorEl: HTMLElement) => void;
+  onLinkClick?: (anchorEl: HTMLElement) => void;
+}
+
 export interface HydrateTurnsOptions {
   onProgress?: (loaded: number, total: number) => void;
   signal?: AbortSignal;
@@ -190,6 +224,12 @@ export interface AiStudioSelectors {
   readChatTitleFromDom(): string | null;
   getChatTurnCount(root?: Document): number;
   getHeaderTokenCount(root?: Document): number | null;
+  getHeaderTokenCounterStatus(doc?: Document): HeaderTokenCounterStatus;
+  isLibraryRoute(pathname?: string): boolean;
+  getLibraryElements(doc?: Document): LibraryElements;
+  getLibraryRows(doc?: Document): LibraryRowInfo[];
+  getLibrarySearchQuery(doc?: Document): string;
+  isLibraryLightTheme(doc?: Document): boolean;
   getUnsentPromptText(root?: Document): string;
   isMutatingChatControl(target: EventTarget | null): boolean;
   findRunSettingsPanel(): HTMLElement | null;
@@ -307,6 +347,16 @@ export interface AiStudioActions {
   clearWideChatContainers(root?: Document): void;
   applyZenModeTargets(doc?: Document): number;
   clearZenModeTargets(doc?: Document): void;
+  mountLibraryToolbar(doc: Document, hostEl: HTMLElement): boolean;
+  unmountLibraryToolbar(doc?: Document): void;
+  openLibraryRow(row: LibraryRowInfo, navigateFn?: (url: string) => void): boolean;
+  setLibraryRowHidden(rowEl: HTMLElement, hidden: boolean): void;
+  syncLibraryRowBadges(
+    row: LibraryRowInfo,
+    spec: LibraryRowBadgeSpec,
+    callbacks?: LibraryRowBadgeCallbacks
+  ): void;
+  clearLibraryRowEnhancements(doc?: Document): void;
 }
 
 export interface AiStudioAdapter {

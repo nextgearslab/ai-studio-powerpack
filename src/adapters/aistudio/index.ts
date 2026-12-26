@@ -24,6 +24,7 @@ export {
   countTurnActionButtons,
   getChatTurnCount,
   getHeaderTokenCount,
+  getHeaderTokenCounterStatus,
   getPromptIdFromLocation,
   getUnsentPromptText,
   hasCompletedModelTurnFooter,
@@ -34,6 +35,24 @@ export {
   isStreamingContentMutation,
   readChatTitleFromDom,
 } from './selectors';
+export {
+  LIBRARY_BADGES_ATTR,
+  LIBRARY_ROW_HIDDEN_ATTR,
+  LIBRARY_STYLE_ATTR,
+  LIBRARY_TOOLBAR_ATTR,
+  clearLibraryRowEnhancements,
+  ensureLibraryPageStyles,
+  getLibraryElements,
+  getLibraryRows,
+  getLibrarySearchQuery,
+  isLibraryLightTheme,
+  isLibraryRoute,
+  mountLibraryToolbar,
+  openLibraryRow,
+  setLibraryRowHidden,
+  syncLibraryRowBadges,
+  unmountLibraryToolbar,
+} from './library';
 export {
   extractMarkdownFromRpcPayload,
   extractReadableTurnText,
