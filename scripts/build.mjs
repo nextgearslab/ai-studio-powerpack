@@ -1,3 +1,4 @@
+import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { build } from 'vite';
@@ -5,6 +6,23 @@ import { build } from 'vite';
 const isWatch = process.argv.includes('--watch');
 const rootDir = process.cwd();
 const distDir = path.join(rootDir, 'dist');
+
+function getBuildMeta() {
+  let commit = 'unknown';
+  try {
+    const out = execSync('git rev-parse --short HEAD', {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (out) commit = out;
+  } catch {
+    commit = 'unknown';
+  }
+  return {
+    commit,
+    builtAt: new Date().toISOString(),
+  };
+}
 
 function copyDirRecursive(src, dest) {
   if (!fs.existsSync(src)) return;
@@ -55,7 +73,7 @@ const entries = [
   },
 ];
 
-function createViteConfig(target) {
+function createViteConfig(target, buildMeta) {
   return {
     configFile: false,
     root: rootDir,
@@ -63,6 +81,8 @@ function createViteConfig(target) {
     publicDir: false,
     define: {
       'process.env.NODE_ENV': JSON.stringify(isWatch ? 'development' : 'production'),
+      __AISPP_BUILD_COMMIT__: JSON.stringify(buildMeta.commit),
+      __AISPP_BUILD_TIME__: JSON.stringify(buildMeta.builtAt),
     },
     build: {
       outDir: target.outDir,
@@ -88,14 +108,17 @@ function createViteConfig(target) {
 }
 
 async function run() {
+  const buildMeta = getBuildMeta();
   fs.rmSync(distDir, { recursive: true, force: true });
   copyStaticAssets();
 
   if (isWatch) {
-    console.log('[AI Studio Powerpack] Starting Vite watch build -> dist/ ...');
+    console.log(
+      `[AI Studio Powerpack] Starting Vite watch build (${buildMeta.commit}) -> dist/ ...`
+    );
     const watchers = [];
     for (const target of entries) {
-      const watcher = await build(createViteConfig(target));
+      const watcher = await build(createViteConfig(target, buildMeta));
       watchers.push(watcher);
     }
 
@@ -129,10 +152,12 @@ async function run() {
   } else {
     const start = Date.now();
     for (const target of entries) {
-      await build(createViteConfig(target));
+      await build(createViteConfig(target, buildMeta));
     }
     copyStaticAssets();
-    console.log(`[AI Studio Powerpack] Built dist/ cleanly in ${Date.now() - start}ms.`);
+    console.log(
+      `[AI Studio Powerpack] Built dist/ (${buildMeta.commit}) cleanly in ${Date.now() - start}ms.`
+    );
   }
 }
 

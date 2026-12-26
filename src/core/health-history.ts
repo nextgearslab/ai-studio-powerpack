@@ -1,3 +1,4 @@
+import { BUILD_COMMIT, BUILD_TIME, formatCompactBuildTag } from './build-info';
 import type { PersistedHealthEvent, PersistedHealthEventKind } from './types';
 
 export const MAX_HEALTH_HISTORY_ENTRIES = 75;
@@ -136,6 +137,8 @@ export interface RecordHealthHistoryInput {
   details?: string;
   route: string;
   version: string;
+  buildCommit?: string;
+  buildTime?: string;
   now: number;
   domSnapshot?: string;
 }
@@ -192,6 +195,14 @@ export function normalizePersistedHealthHistory(raw: unknown): PersistedHealthEv
       details: item.details ? scrubHealthText(item.details, { maxLength: 600 }) || undefined : undefined,
       route,
       version: typeof item.version === 'string' && item.version.trim() ? item.version.trim() : 'unknown',
+      buildCommit:
+        typeof item.buildCommit === 'string' && item.buildCommit.trim()
+          ? item.buildCommit.trim()
+          : undefined,
+      buildTime:
+        typeof item.buildTime === 'string' && item.buildTime.trim()
+          ? item.buildTime.trim()
+          : undefined,
       firstSeenAt,
       lastSeenAt,
       count,
@@ -219,6 +230,14 @@ export function recordHealthHistoryEvent(
     : undefined;
   const route = scrubHealthRoute(input.route);
   const version = input.version?.trim() || 'unknown';
+  const buildCommit =
+    typeof input.buildCommit === 'string' && input.buildCommit.trim()
+      ? input.buildCommit.trim()
+      : BUILD_COMMIT;
+  const buildTime =
+    typeof input.buildTime === 'string' && input.buildTime.trim()
+      ? input.buildTime.trim()
+      : BUILD_TIME || undefined;
   const domSnapshot = scrubHealthDomSnapshot(input.domSnapshot);
   const fingerprint = buildHealthFingerprint(input.kind, sourceId, message);
 
@@ -242,6 +261,8 @@ export function recordHealthHistoryEvent(
       message,
       details: details ?? existing.details,
       version,
+      buildCommit,
+      buildTime: buildTime ?? existing.buildTime,
       firstSeenAt: Math.min(existing.firstSeenAt, now),
       lastSeenAt: Math.max(existing.lastSeenAt, now),
       count: existing.count + 1,
@@ -263,6 +284,8 @@ export function recordHealthHistoryEvent(
       details,
       route,
       version,
+      buildCommit,
+      buildTime,
       firstSeenAt: now,
       lastSeenAt: now,
       count: 1,
@@ -299,6 +322,8 @@ export function mergePersistedHealthHistories(
       details: ev.details,
       route: ev.route,
       version: ev.version,
+      buildCommit: ev.buildCommit,
+      buildTime: ev.buildTime,
       now: ev.lastSeenAt,
       domSnapshot: ev.domSnapshot,
     });
@@ -315,6 +340,12 @@ function eventSeverityBadge(event: PersistedHealthEvent): string {
 
 function eventSeverityIcon(event: PersistedHealthEvent): string {
   return event.severity === 'fail' ? '❌' : '⚠️';
+}
+
+function formatBuildLine(commit?: string, builtAt?: string): string {
+  const c = typeof commit === 'string' && commit.trim() ? commit.trim() : BUILD_COMMIT;
+  const t = typeof builtAt === 'string' && builtAt.trim() ? builtAt.trim() : '';
+  return t ? `- **Build:** \`${c}\` (${t})` : `- **Build:** \`${c}\``;
 }
 
 /**
@@ -337,6 +368,7 @@ export function formatSingleIncidentReport(event: PersistedHealthEvent): string 
   lines.push(
     `- **Route:** \`${event.route}\``,
     `- **Version:** ${event.version}`,
+    formatBuildLine(event.buildCommit, event.buildTime),
     `- **Occurrences:** ${event.count}`,
     `- **First Seen:** ${new Date(event.firstSeenAt).toISOString()}`,
     `- **Last Seen:** ${new Date(event.lastSeenAt).toISOString()}`,
@@ -374,12 +406,15 @@ export function formatSingleIncidentReport(event: PersistedHealthEvent): string 
 export function formatHistoryReport(
   events: readonly PersistedHealthEvent[],
   version: string,
-  now: Date = new Date()
+  now: Date = new Date(),
+  buildCommit: string = BUILD_COMMIT,
+  buildTime: string = BUILD_TIME
 ): string {
   const lines: string[] = [
     '# AI Studio Powerpack Persisted Issue History',
     '',
     `- **Version:** ${version || 'unknown'}`,
+    formatBuildLine(buildCommit, buildTime),
     `- **Exported:** ${now.toISOString()}`,
     `- **Recorded Incidents:** ${events.length} (max ${MAX_HEALTH_HISTORY_ENTRIES})`,
     '',
@@ -394,6 +429,7 @@ export function formatHistoryReport(
       const catTag = ev.category ? `[${ev.category}] ` : '';
       const lastIso = new Date(ev.lastSeenAt).toISOString();
       const firstIso = new Date(ev.firstSeenAt).toISOString();
+      const evBuildTag = formatCompactBuildTag(ev.buildCommit ?? '');
       lines.push(
         `- ${eventSeverityIcon(ev)} **${catTag}${ev.label}** (\`${ev.sourceId}\` · \`${eventSeverityBadge(ev)}\`)${countTag}`
       );
@@ -402,7 +438,7 @@ export function formatHistoryReport(
         lines.push(`  - Details: ${ev.details}`);
       }
       lines.push(
-        `  - Meta: Route \`${ev.route}\` · v${ev.version} · Last ${lastIso}${ev.count > 1 ? ` · First ${firstIso}` : ''}`
+        `  - Meta: Route \`${ev.route}\` · v${ev.version}${evBuildTag ? ` · build ${evBuildTag}` : ''} · Last ${lastIso}${ev.count > 1 ? ` · First ${firstIso}` : ''}`
       );
       if (ev.domSnapshot) {
         lines.push(`  - DOM Snapshot: captured (${ev.domSnapshot.length} chars)`);

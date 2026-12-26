@@ -1,3 +1,4 @@
+import { BUILD_COMMIT, BUILD_TIME, formatCompactBuildTag, formatVersionWithBuild } from '../build-info';
 import type {
   DiagnosticReportMeta,
   HealthAnomaly,
@@ -114,6 +115,7 @@ export class HealthDiagnosticsModal {
 
   private dialogEl: HTMLDialogElement | null = null;
   private statusBadgeEl: HTMLSpanElement | null = null;
+  private buildMetaEl: HTMLSpanElement | null = null;
   private runBtn: HTMLButtonElement | null = null;
   private copyBtn: HTMLButtonElement | null = null;
   private liveTabBtn: HTMLButtonElement | null = null;
@@ -184,6 +186,7 @@ export class HealthDiagnosticsModal {
     this.ui.unmountDialog(HEALTH_DIALOG_ID);
     this.dialogEl = null;
     this.statusBadgeEl = null;
+    this.buildMetaEl = null;
     this.runBtn = null;
     this.copyBtn = null;
     this.liveTabBtn = null;
@@ -201,6 +204,9 @@ export class HealthDiagnosticsModal {
       { className: 'aispp-health-status-pill is-ok' },
       'All Systems Healthy'
     );
+
+    this.buildMetaEl = h('span', { className: 'aispp-health-build-meta' }, '');
+    this.syncBuildMeta();
 
     this.runBtn = h(
       'button',
@@ -250,6 +256,7 @@ export class HealthDiagnosticsModal {
           h('span', { 'aria-hidden': 'true' }, '🩺'),
           h('span', {}, 'Diagnostics')
         ),
+        this.buildMetaEl,
         this.statusBadgeEl
       ),
       h('div', { className: 'aispp-health-head-actions' }, this.runBtn, this.copyBtn, closeBtn)
@@ -332,6 +339,24 @@ export class HealthDiagnosticsModal {
     this.ui.mountDialog(HEALTH_DIALOG_ID, dialog);
   }
 
+  private syncBuildMeta(): void {
+    if (!this.buildMetaEl) return;
+    let version = 'unknown';
+    let commit = BUILD_COMMIT;
+    let builtAt = BUILD_TIME;
+    try {
+      const meta = this.getReportMeta(false);
+      if (meta.version) version = meta.version;
+      if (meta.buildCommit) commit = meta.buildCommit;
+      if (meta.buildTime) builtAt = meta.buildTime;
+    } catch {
+      // Fallback to module-level build info
+    }
+    const tag = formatCompactBuildTag(commit);
+    this.buildMetaEl.textContent = tag ? `v${version} · build ${tag}` : `v${version}`;
+    this.buildMetaEl.title = formatVersionWithBuild(version, commit, builtAt);
+  }
+
   private switchTab(tab: HealthModalTab): void {
     if (this.activeTab === tab) return;
     this.activeTab = tab;
@@ -396,6 +421,7 @@ export class HealthDiagnosticsModal {
   private render(summary: HealthSummary): void {
     if (!this.bodyEl || !this.statusBadgeEl || !this.runBtn) return;
 
+    this.syncBuildMeta();
     const history = this.health.getHistory();
 
     // Update overall header badge (always reflects live status only)
@@ -636,6 +662,10 @@ export class HealthDiagnosticsModal {
     }
     metaParts.push(`Route: ${event.route}`);
     metaParts.push(`v${event.version}`);
+    const buildTag = formatCompactBuildTag(event.buildCommit ?? '');
+    if (buildTag) {
+      metaParts.push(`build ${buildTag}`);
+    }
 
     const snapshotDetails = event.domSnapshot
       ? h(

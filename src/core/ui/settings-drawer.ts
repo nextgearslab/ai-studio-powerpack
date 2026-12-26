@@ -1,3 +1,4 @@
+import { formatCompactBuildTag, formatVersionWithBuild } from '../build-info';
 import type { PluginManager } from '../plugin-manager';
 import type { PowerpackPlugin, SettingFieldSchema } from '../types';
 import { BackupPortModal } from './backup-modal';
@@ -186,13 +187,28 @@ export class SettingsDrawer {
       'Reset Pos'
     );
 
+    let extVersion = '';
+    try {
+      extVersion = globalThis.chrome?.runtime?.getManifest?.()?.version?.trim() || '';
+    } catch {
+      extVersion = '';
+    }
+    const buildTag = formatCompactBuildTag();
+    const footerMetaParts: string[] = [];
+    if (extVersion) footerMetaParts.push(`v${extVersion}`);
+    if (buildTag) footerMetaParts.push(buildTag);
+    footerMetaParts.push('Local-only MV3');
+    const footerTitle = extVersion
+      ? `${formatVersionWithBuild(extVersion)} • Local-only MV3 • Zero external calls`
+      : 'Local-only MV3 • Zero external calls';
+
     const footer = h(
       'div',
       { className: 'aispp-drawer-foot' },
       h(
         'span',
-        { className: 'aispp-drawer-foot-meta', title: 'Local-only MV3 • Zero external calls' },
-        'Local-only MV3'
+        { className: 'aispp-drawer-foot-meta', title: footerTitle },
+        footerMetaParts.join(' · ')
       ),
       h('div', { className: 'aispp-drawer-foot-actions' }, healthBtn, backupBtn, resetPosBtn)
     );

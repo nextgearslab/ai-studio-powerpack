@@ -1590,18 +1590,29 @@ function isElementVisiblyHidden(el: Element, root: Document): boolean {
   while (cur && cur !== root.body && cur !== root.documentElement) {
     if (
       cur.hasAttribute('hidden') ||
+      cur.hasAttribute('inert') ||
       cur.getAttribute('aria-hidden') === 'true' ||
       cur.getAttribute('data-aispp-zen-hide') === 'true'
     ) {
       return true;
     }
     if (cur instanceof HTMLElement) {
-      if (cur.style.display === 'none' || cur.style.visibility === 'hidden') {
+      if (
+        cur.style.display === 'none' ||
+        cur.style.visibility === 'hidden' ||
+        cur.style.opacity === '0'
+      ) {
         return true;
       }
       const computed = root.defaultView?.getComputedStyle?.(cur);
-      if (computed && (computed.display === 'none' || computed.visibility === 'hidden')) {
-        return true;
+      if (computed) {
+        if (computed.display === 'none' || computed.visibility === 'hidden') {
+          return true;
+        }
+        const opacityRaw = computed.opacity;
+        if (opacityRaw !== '' && Number.isFinite(parseFloat(opacityRaw)) && parseFloat(opacityRaw) === 0) {
+          return true;
+        }
       }
     }
     cur = cur.parentElement;
@@ -1609,11 +1620,36 @@ function isElementVisiblyHidden(el: Element, root: Document): boolean {
   return false;
 }
 
-function isRightPanelNodeCollapsed(el: Element, doc: Document): boolean {
+function hasMeasuredRect(el: Element): boolean {
+  const rect = el.getBoundingClientRect();
+  return (
+    rect.width > 0 ||
+    rect.height > 0 ||
+    rect.left !== 0 ||
+    rect.top !== 0 ||
+    rect.right !== 0 ||
+    rect.bottom !== 0
+  );
+}
+
+function isRectOnScreen(rect: DOMRect, viewportWidth: number): boolean {
+  if (rect.width <= 40 || rect.height <= 40) return false;
+  if (viewportWidth > 0) {
+    if (rect.left >= viewportWidth - 20) return false;
+    if (rect.right <= 20) return false;
+  }
+  return true;
+}
+
+function isRightPanelNodeCollapsed(
+  el: Element,
+  doc: Document,
+  hasLayoutEngine: boolean
+): boolean {
   if (isElementVisiblyHidden(el, doc)) return true;
 
+  const viewportWidth = doc.defaultView?.innerWidth ?? (typeof window !== 'undefined' ? window.innerWidth : 0);
   let cur: Element | null = el;
-  const bodyWidth = doc.body?.getBoundingClientRect?.().width ?? 0;
 
   while (cur && cur !== doc.body && cur !== doc.documentElement) {
     if (cur.getAttribute('aria-expanded') === 'false') return true;
@@ -1632,9 +1668,11 @@ function isRightPanelNodeCollapsed(el: Element, doc: Document): boolean {
       cur === el ||
       cur.matches('ms-sliding-right-panel, ms-right-side-panel, ms-run-settings')
     ) {
-      const rect = cur.getBoundingClientRect();
-      if ((rect.height > 0 || bodyWidth > 0) && rect.width < 48) {
-        return true;
+      if (hasLayoutEngine || hasMeasuredRect(cur)) {
+        const rect = cur.getBoundingClientRect();
+        if (!isRectOnScreen(rect, viewportWidth)) {
+          return true;
+        }
       }
     }
 
@@ -1644,50 +1682,78 @@ function isRightPanelNodeCollapsed(el: Element, doc: Document): boolean {
   return false;
 }
 
+const RIGHT_PANEL_SELECTOR = 'ms-sliding-right-panel, ms-right-side-panel, ms-run-settings';
+
+/**
+ * Reports structural visibility metadata for AI Studio's right-hand Run Settings panel(s),
+ * strictly separating mounted-but-collapsed/off-screen DOM nodes from visibly open panels.
+ */
+export function getRightPanelVisibilityInfo(
+  doc: Document = document
+): { open: boolean; panels: number } {
+  const rightPanelContainers = Array.from(doc.querySelectorAll(RIGHT_PANEL_SELECTOR)).filter(
+    (el) => !isOwnUiNode(el)
+  );
+  if (rightPanelContainers.length === 0) {
+    return { open: false, panels: 0 };
+  }
+
+  const bodyRect = doc.body?.getBoundingClientRect?.();
+  const hasLayoutEngine = Boolean(bodyRect && (bodyRect.width > 0 || bodyRect.height > 0));
+
+  const runSettingsEls = rightPanelContainers.filter(
+    (el) => el.tagName.toLowerCase() === 'ms-run-settings'
+  );
+  for (const el of runSettingsEls) {
+    if (!isRightPanelNodeCollapsed(el, doc, hasLayoutEngine)) {
+      return { open: true, panels: rightPanelContainers.length };
+    }
+  }
+
+  // Check sliding/right-side panel shells and any ms-run-settings-slide-toggle inside them
+  const shellEls = rightPanelContainers.filter(
+    (el) => el.tagName.toLowerCase() !== 'ms-run-settings'
+  );
+  for (const shell of shellEls) {
+    if (isRightPanelNodeCollapsed(shell, doc, hasLayoutEngine)) continue;
+
+    // If real geometry is available (real browser or mocked rects), geometry + visibility already proved it is on-screen
+    if (hasLayoutEngine || hasMeasuredRect(shell)) {
+      return { open: true, panels: rightPanelContainers.length };
+    }
+
+    // Check visible run-settings slide toggle children if present inside the shell
+    const slideToggles = Array.from(shell.querySelectorAll('ms-run-settings-slide-toggle')).filter(
+      (t) => !isOwnUiNode(t)
+    );
+    if (slideToggles.some((t) => !isRightPanelNodeCollapsed(t, doc, hasLayoutEngine))) {
+      return { open: true, panels: rightPanelContainers.length };
+    }
+
+    // Fallback for unmocked jsdom environments (all 0x0 rects): rely on explicit open state or populated settings text
+    const cls = (typeof shell.className === 'string' ? shell.className : '').toLowerCase();
+    const ariaExpanded = shell.getAttribute('aria-expanded');
+    const txt = (shell.textContent || '').trim();
+    const looksPopulatedOrOpen =
+      ariaExpanded === 'true' ||
+      /\b(open|opened|expanded|mat-drawer-opened)\b/.test(cls) ||
+      /run settings|thinking level|temperature|model settings/i.test(txt);
+    if (looksPopulatedOrOpen) {
+      return { open: true, panels: rightPanelContainers.length };
+    }
+  }
+
+  return { open: false, panels: rightPanelContainers.length };
+}
+
 /**
  * Detects whether AI Studio's right-hand Run Settings panel is currently collapsed
  * or hidden (including via Powerpack Zen Mode), so health probes avoid false-positive
  * warnings when panel-hosted token counters are intentionally not rendered visibly.
  */
 export function isRunSettingsPanelCollapsed(doc: Document = document): boolean {
-  const rightPanelContainers = Array.from(
-    doc.querySelectorAll('ms-run-settings, ms-right-side-panel, ms-sliding-right-panel')
-  ).filter((el) => !isOwnUiNode(el));
-
-  const runSettingsEls = rightPanelContainers.filter(
-    (el) => el.tagName.toLowerCase() === 'ms-run-settings'
-  );
-
-  // If any mounted ms-run-settings element is open & visible, the panel is NOT collapsed
-  for (const el of runSettingsEls) {
-    if (!isRightPanelNodeCollapsed(el, doc)) {
-      return false;
-    }
-  }
-
-  // Check sliding/right-side panel shells
-  const shellEls = rightPanelContainers.filter(
-    (el) => el.tagName.toLowerCase() !== 'ms-run-settings'
-  );
-  let sawOpenShell = false;
-  for (const shell of shellEls) {
-    if (isRightPanelNodeCollapsed(shell, doc)) continue;
-    const cls = (typeof shell.className === 'string' ? shell.className : '').toLowerCase();
-    const ariaExpanded = shell.getAttribute('aria-expanded');
-    const txt = (shell.textContent || '').trim();
-    const rect = shell.getBoundingClientRect();
-    const looksPopulatedOrOpen =
-      ariaExpanded === 'true' ||
-      /\b(open|opened|expanded|mat-drawer-opened)\b/.test(cls) ||
-      /run settings|thinking level|temperature|model settings/i.test(txt) ||
-      rect.width >= 120;
-    if (looksPopulatedOrOpen) {
-      sawOpenShell = true;
-      break;
-    }
-  }
-
-  if (sawOpenShell) {
+  const { open, panels } = getRightPanelVisibilityInfo(doc);
+  if (open) {
     return false;
   }
 
@@ -1696,8 +1762,8 @@ export function isRunSettingsPanelCollapsed(doc: Document = document): boolean {
     return true;
   }
 
-  // If right-panel containers exist in DOM and none are open/visible, the panel is collapsed
-  if (rightPanelContainers.length > 0) {
+  // If right-panel containers exist in DOM and none are visibly open on screen, the panel is collapsed
+  if (panels > 0) {
     return true;
   }
 

@@ -365,6 +365,7 @@ describe('AI Studio sanitized DOM hints & route-aware probes', () => {
 
     // Structural metadata IS captured
     expect(snapshot).toContain('route: /prompts/<redacted>');
+    expect(snapshot).toContain('right-panel: open=false panels=0');
     expect(snapshot).toContain('ms-chat-turn (1)');
     expect(snapshot).toContain('ms-prompt-box (1)');
     expect(snapshot).toContain('ms-prompt-header (1)');
@@ -612,6 +613,116 @@ describe('AI Studio sanitized DOM hints & route-aware probes', () => {
       (c) => c.id === 'dom:chat-title-and-tokens'
     );
     expect(missingTitleWarn?.status).toBe('warn');
+
+    // Case 6: Real browser layout — ms-sliding-right-panel mounted with width 0 (collapsed) -> ok!
+    const origInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { value: 1400, configurable: true });
+    try {
+      makeBaseChatDom();
+      const zeroWidthPanel = document.createElement('ms-sliding-right-panel');
+      zeroWidthPanel.textContent = 'Run settings Thinking level';
+      const slideToggle = document.createElement('ms-run-settings-slide-toggle');
+      zeroWidthPanel.appendChild(slideToggle);
+      vi.spyOn(zeroWidthPanel, 'getBoundingClientRect').mockReturnValue({
+        x: 1400,
+        y: 0,
+        top: 0,
+        left: 1400,
+        right: 1400,
+        bottom: 800,
+        width: 0,
+        height: 800,
+        toJSON: () => ({}),
+      });
+      document.body.appendChild(zeroWidthPanel);
+
+      const zeroWidthOk = (await health.runAllChecks()).checks.find(
+        (c) => c.id === 'dom:chat-title-and-tokens'
+      );
+      expect(zeroWidthOk?.status).toBe('ok');
+      expect(zeroWidthOk?.details).toContain('panel collapsed');
+      expect(collectSanitizedDomHints(document, '/prompts/1AbCdEfGhIjKlMnOpQr')).toContain(
+        'right-panel: open=false panels=1'
+      );
+
+      // Case 7: Real browser layout — ms-sliding-right-panel shifted off-screen (left >= innerWidth) -> ok!
+      makeBaseChatDom();
+      const offscreenPanel = document.createElement('ms-sliding-right-panel');
+      offscreenPanel.textContent = 'Run settings Thinking level';
+      vi.spyOn(offscreenPanel, 'getBoundingClientRect').mockReturnValue({
+        x: 1420,
+        y: 0,
+        top: 0,
+        left: 1420,
+        right: 1740,
+        bottom: 800,
+        width: 320,
+        height: 800,
+        toJSON: () => ({}),
+      });
+      document.body.appendChild(offscreenPanel);
+
+      const offscreenOk = (await health.runAllChecks()).checks.find(
+        (c) => c.id === 'dom:chat-title-and-tokens'
+      );
+      expect(offscreenOk?.status).toBe('ok');
+      expect(offscreenOk?.details).toContain('panel collapsed');
+      expect(collectSanitizedDomHints(document, '/prompts/1AbCdEfGhIjKlMnOpQr')).toContain(
+        'right-panel: open=false panels=1'
+      );
+
+      // Case 8: Real browser layout — ms-sliding-right-panel visibly open on screen (width 320, left 1000, innerWidth 1400) with missing token counter -> warn!
+      makeBaseChatDom();
+      const visibleOpenPanel = document.createElement('ms-sliding-right-panel');
+      visibleOpenPanel.textContent = 'Run settings Thinking level';
+      vi.spyOn(visibleOpenPanel, 'getBoundingClientRect').mockReturnValue({
+        x: 1000,
+        y: 0,
+        top: 0,
+        left: 1000,
+        right: 1320,
+        bottom: 800,
+        width: 320,
+        height: 800,
+        toJSON: () => ({}),
+      });
+      document.body.appendChild(visibleOpenPanel);
+
+      const visibleOpenWarn = (await health.runAllChecks()).checks.find(
+        (c) => c.id === 'dom:chat-title-and-tokens'
+      );
+      expect(visibleOpenWarn?.status).toBe('warn');
+      expect(visibleOpenWarn?.details).toContain('token counter was not found');
+      expect(collectSanitizedDomHints(document, '/prompts/1AbCdEfGhIjKlMnOpQr')).toContain(
+        'right-panel: open=true panels=1'
+      );
+
+      // Case 9: Real browser layout — visible panel with opacity: 0 or inert -> ok (collapsed)!
+      makeBaseChatDom();
+      const hiddenOpacityPanel = document.createElement('ms-sliding-right-panel');
+      hiddenOpacityPanel.style.opacity = '0';
+      hiddenOpacityPanel.textContent = 'Run settings';
+      vi.spyOn(hiddenOpacityPanel, 'getBoundingClientRect').mockReturnValue({
+        x: 1000,
+        y: 0,
+        top: 0,
+        left: 1000,
+        right: 1320,
+        bottom: 800,
+        width: 320,
+        height: 800,
+        toJSON: () => ({}),
+      });
+      document.body.appendChild(hiddenOpacityPanel);
+
+      const opacityOk = (await health.runAllChecks()).checks.find(
+        (c) => c.id === 'dom:chat-title-and-tokens'
+      );
+      expect(opacityOk?.status).toBe('ok');
+      expect(opacityOk?.details).toContain('panel collapsed');
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { value: origInnerWidth, configurable: true });
+    }
 
     dispose();
   });

@@ -1,3 +1,4 @@
+import { BUILD_COMMIT, BUILD_TIME } from './build-info';
 import {
   formatHistoryReport,
   formatSingleIncidentReport,
@@ -342,6 +343,8 @@ export class HealthMonitor implements HealthMonitorApi {
         details: [sanitizedDetails, sanitizedHint].filter(Boolean).join(' | ') || undefined,
         route: this.safeGetRoute(),
         version: this.safeGetVersion(),
+        buildCommit: BUILD_COMMIT,
+        buildTime: BUILD_TIME || undefined,
         now: ts,
         domSnapshot,
       });
@@ -518,6 +521,8 @@ export class HealthMonitor implements HealthMonitorApi {
             details: snap.hint,
             route,
             version,
+            buildCommit: BUILD_COMMIT,
+            buildTime: BUILD_TIME || undefined,
             now: recordedAt,
             domSnapshot:
               snap.category === 'dom' || snap.category === 'plugin'
@@ -566,7 +571,13 @@ export class HealthMonitor implements HealthMonitorApi {
   }
 
   buildHistoryReport(): string {
-    return formatHistoryReport(this.history, this.safeGetVersion(), new Date(this.now()));
+    return formatHistoryReport(
+      this.history,
+      this.safeGetVersion(),
+      new Date(this.now()),
+      BUILD_COMMIT,
+      BUILD_TIME
+    );
   }
 
   getSummary(): HealthSummary {
@@ -627,10 +638,17 @@ export class HealthMonitor implements HealthMonitorApi {
     const routePattern = sanitizeDiagnosticText(meta.routePattern || '/');
     const plugins = [...meta.enabledPlugins].sort();
 
+    const buildCommit = (meta.buildCommit ?? BUILD_COMMIT).trim() || 'unknown';
+    const buildTime = (meta.buildTime ?? BUILD_TIME).trim();
+    const buildLine = buildTime
+      ? `- **Build:** \`${buildCommit}\` (${buildTime})`
+      : `- **Build:** \`${buildCommit}\``;
+
     const lines: string[] = [
       '# AI Studio Powerpack Diagnostic Report',
       '',
       `- **Version:** ${meta.version || 'unknown'}`,
+      buildLine,
       `- **Timestamp:** ${timestamp}`,
       `- **Route:** \`${routePattern}\``,
       `- **Overall Health:** \`${summary.overall}\` (${summary.activeIssueCount} active issue${summary.activeIssueCount === 1 ? '' : 's'})`,

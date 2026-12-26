@@ -154,6 +154,8 @@ export interface DiagnosticReportMeta {
   enabledPlugins: string[];
   domSnapshot?: string;
   now?: Date;
+  buildCommit?: string;
+  buildTime?: string;
 }
 
 export type PersistedHealthEventKind = 'check-warn' | 'check-fail' | 'anomaly' | 'error';
@@ -170,6 +172,8 @@ export interface PersistedHealthEvent {
   details?: string;
   route: string;
   version: string;
+  buildCommit?: string;
+  buildTime?: string;
   firstSeenAt: number;
   lastSeenAt: number;
   count: number;

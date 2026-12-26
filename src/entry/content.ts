@@ -6,6 +6,7 @@ import {
 } from '../adapters/aistudio';
 import { getUrlModel, isNewChatPath } from '../adapters/aistudio/selectors';
 import { IsolatedBridgeClient } from '../core/bridge';
+import { BUILD_COMMIT, BUILD_TIME } from '../core/build-info';
 import { EventBus } from '../core/event-bus';
 import { HealthMonitor } from '../core/health';
 import { runMigrationIfNeeded } from '../core/migration';
@@ -184,6 +185,8 @@ async function bootstrap(): Promise<void> {
       const shouldIncludeSnapshot = includeDomSnapshot || summary.activeIssueCount > 0;
       return {
         version: getExtensionVersion(),
+        buildCommit: BUILD_COMMIT,
+        buildTime: BUILD_TIME,
         routePattern: getSanitizedRoutePattern(location.pathname),
         enabledPlugins: manager
           .getPlugins()

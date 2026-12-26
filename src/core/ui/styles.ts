@@ -1311,6 +1311,13 @@ dialog.aispp-health-dialog[open] {
   gap: 7px;
 }
 
+.aispp-health-build-meta {
+  font-family: var(--aispp-mono);
+  font-size: 11px;
+  color: var(--aispp-muted);
+  white-space: nowrap;
+}
+
 .aispp-health-head-actions {
   display: flex;
   align-items: center;

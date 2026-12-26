@@ -183,6 +183,8 @@ describe('health-history pure helpers', () => {
       details: 'at C:\\Users\\devuser\\ext\\plugin.ts:12',
       route: '/prompts/1AbCdEfGhIjKlMnOp',
       version: '1.2.0',
+      buildCommit: 'a1b2c3d',
+      buildTime: '2026-12-26T16:30:00.000Z',
       now: Date.UTC(2026, 3, 15, 10, 30, 0),
       domSnapshot: 'route: /prompts/<redacted>\nms-elements (1 distinct): ms-chat-turn (2)',
     });
@@ -191,13 +193,22 @@ describe('health-history pure helpers', () => {
     expect(single).toContain('# AI Studio Powerpack Incident Report');
     expect(single).toContain('`ERROR`');
     expect(single).toContain('`plugin:sample:error`');
+    expect(single).toContain('- **Build:** `a1b2c3d` (2026-12-26T16:30:00.000Z)');
     expect(single).toContain('## Captured Structural DOM Snapshot (at Failure Time)');
     expect(single).toContain('ms-chat-turn (2)');
     expect(single).not.toContain('dev@example.test');
     expect(single).not.toContain('devuser');
 
-    const full = formatHistoryReport(next, '1.2.0', new Date(Date.UTC(2026, 3, 15, 11, 0, 0)));
+    const full = formatHistoryReport(
+      next,
+      '1.2.0',
+      new Date(Date.UTC(2026, 3, 15, 11, 0, 0)),
+      'a1b2c3d',
+      '2026-12-26T16:30:00.000Z'
+    );
     expect(full).toContain('# AI Studio Powerpack Persisted Issue History');
+    expect(full).toContain('- **Build:** `a1b2c3d` (2026-12-26T16:30:00.000Z)');
+    expect(full).toContain('build a1b2c3d');
     expect(full).toContain('Recorded Incidents:** 1');
     expect(full).toContain('Sample Plugin Error');
     expect(full).toContain('DOM Snapshot: captured');
@@ -256,6 +267,7 @@ describe('HealthMonitor persistence across reloads & Diagnostics modal history t
     expect(history1.some((e) => e.kind === 'error')).toBe(true);
     const driftEvent = history1.find((e) => e.sourceId === 'dom:real-drift')!;
     expect(driftEvent.domSnapshot).toContain('ms-token-status (3)');
+    expect(driftEvent.buildCommit).toBeTruthy();
     expect(driftEvent.message).not.toContain('user@example.test');
     expect(driftEvent.route).toBe('/prompts/<redacted>');
 
@@ -289,9 +301,12 @@ describe('HealthMonitor persistence across reloads & Diagnostics modal history t
     // Diagnostic report appends compact Persisted Issue History (Last 5)
     const fullReport = health2.buildDiagnosticReport({
       version: '1.1.0',
+      buildCommit: 'c0ffee1',
+      buildTime: '2026-12-26T16:30:00.000Z',
       routePattern: '/prompts/new_chat',
       enabledPlugins: ['usage-meter'],
     });
+    expect(fullReport).toContain('- **Build:** `c0ffee1` (2026-12-26T16:30:00.000Z)');
     expect(fullReport).toContain('## Persisted Issue History (Last 5)');
     expect(fullReport).toContain('dom:real-drift');
 
@@ -303,6 +318,8 @@ describe('HealthMonitor persistence across reloads & Diagnostics modal history t
       ui,
       getReportMeta: () => ({
         version: '1.1.0',
+        buildCommit: 'c0ffee1',
+        buildTime: '2026-12-26T16:30:00.000Z',
         routePattern: '/prompts/new_chat',
         enabledPlugins: [],
       }),
@@ -310,6 +327,9 @@ describe('HealthMonitor persistence across reloads & Diagnostics modal history t
     modal.open();
 
     const shadow = document.getElementById('aispp-shadow-host')?.shadowRoot;
+    expect(shadow?.querySelector('.aispp-health-build-meta')?.textContent).toBe(
+      'v1.1.0 · build c0ffee1'
+    );
     const historyTab = shadow?.querySelector<HTMLButtonElement>('button[data-tab="history"]');
     expect(historyTab?.textContent).toBe('Issue History (2)');
     historyTab?.click();
@@ -317,6 +337,7 @@ describe('HealthMonitor persistence across reloads & Diagnostics modal history t
     const modalBody = shadow?.querySelector('.aispp-health-body');
     expect(modalBody?.textContent).toContain('Persistent Drift');
     expect(modalBody?.textContent).toContain('Past');
+    expect(modalBody?.textContent).toContain(`build ${driftEvent.buildCommit}`);
     expect(modalBody?.querySelector('details.aispp-health-snapshot-details')?.textContent).toContain(
       'ms-token-status (3)'
     );

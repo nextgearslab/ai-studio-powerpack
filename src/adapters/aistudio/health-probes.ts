@@ -13,6 +13,7 @@ import {
   getCleanSidebarLabel,
   getHeaderTokenCount,
   getPromptIdFromLocation,
+  getRightPanelVisibilityInfo,
   getSidebarItemCandidates,
   hasCompletedModelTurnFooter,
   inspectTurnError,
@@ -216,9 +217,11 @@ export function collectSanitizedDomHints(
   const headerControls = collectControlDescriptors(headerRoots, 12);
   const composerControls = collectControlDescriptors(composerRoots, 12);
   const footerControls = collectControlDescriptors(footerRoots, 12);
+  const rightPanelInfo = getRightPanelVisibilityInfo(doc);
 
   const lines: string[] = [
     `route: ${route}`,
+    `right-panel: open=${rightPanelInfo.open} panels=${rightPanelInfo.panels}`,
     `ms-elements (${tagCounts.size} distinct): ${
       sortedTags.length > 0
         ? sortedTags.map(([tag, count]) => `${tag} (${count})`).join(', ')
