@@ -40,6 +40,7 @@ export interface TurnRecord {
   isWeekend: boolean;
   model: string;
   chatId: string;
+  promptId?: string;
   chatTitle: string;
   inTok: number;
   outTok: number;

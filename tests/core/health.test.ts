@@ -525,6 +525,64 @@ describe('AI Studio sanitized DOM hints & route-aware probes', () => {
     dispose();
   });
 
+  it('dom:sidebar-nav passes when left sidebar is collapsed with Open navigation menu button or Zen Mode, and warns when neither exists', async () => {
+    const health = new HealthMonitor({ retryDelayMs: 0 });
+    const dispose = registerAiStudioHealthProbes(health, {
+      doc: document,
+      getPathname: () => '/prompts/prompt_alpha_01',
+      getHref: () => 'https://aistudio.google.com/prompts/prompt_alpha_01',
+    });
+
+    // Case 1: Left sidebar unmounted/collapsed, header shows "Open navigation menu" button -> ok
+    document.body.innerHTML = '';
+    const header = document.createElement('ms-header');
+    const menuBtn = document.createElement('button');
+    menuBtn.setAttribute('aria-label', 'Open navigation menu');
+    const icon = document.createElement('mat-icon');
+    icon.textContent = 'menu';
+    menuBtn.appendChild(icon);
+    header.appendChild(menuBtn);
+    document.body.appendChild(header);
+
+    const collapsedOk = (await health.runAllChecks()).checks.find(
+      (c) => c.id === 'dom:sidebar-nav'
+    );
+    expect(collapsedOk?.status).toBe('ok');
+    expect(collapsedOk?.details).toBe(
+      'Left sidebar is collapsed (navigation menu button present)'
+    );
+
+    // Case 2: Zen Mode active (no sidebar, no menu button, data-aispp-zen-hide="true" present) -> ok
+    document.body.innerHTML = '';
+    const hiddenRail = document.createElement('div');
+    hiddenRail.setAttribute('data-aispp-zen-hide', 'true');
+    document.body.appendChild(hiddenRail);
+
+    const zenOk = (await health.runAllChecks()).checks.find(
+      (c) => c.id === 'dom:sidebar-nav'
+    );
+    expect(zenOk?.status).toBe('ok');
+    expect(zenOk?.details).toContain('Zen Mode');
+
+    // Case 3: Neither expanded sidebar nor collapsed navigation menu toggle exists -> warn
+    document.body.innerHTML = '';
+    const emptyHeader = document.createElement('ms-header');
+    const unrelatedBtn = document.createElement('button');
+    unrelatedBtn.setAttribute('aria-label', 'Share prompt');
+    emptyHeader.appendChild(unrelatedBtn);
+    document.body.appendChild(emptyHeader);
+
+    const missingWarn = (await health.runAllChecks()).checks.find(
+      (c) => c.id === 'dom:sidebar-nav'
+    );
+    expect(missingWarn?.status).toBe('warn');
+    expect(missingWarn?.details).toContain(
+      'Left sidebar container did not match expected navigation selectors'
+    );
+
+    dispose();
+  });
+
   it('dom:chat-title-and-tokens passes for ms-token-status and collapsed Run Settings panel, and warns when panel is open without token counter', async () => {
     const makeBaseChatDom = () => {
       document.body.innerHTML = '';

@@ -2,6 +2,18 @@ import type { DisposableTracker } from '../../core/types';
 import { clearChildren, h } from '../../core/ui/dom';
 import { getViewportSize, listenViewportResize } from '../../core/ui/position';
 import {
+  computeChainTelemetryRollup,
+  formatBriefTokensEstimate,
+  formatCompactTokens,
+  formatDuration,
+  formatShortModel,
+  formatUsdCost,
+  hasDisplayableStats,
+  mergeChatTelemetryStats,
+  type ChatStatsMap,
+  type ChatTelemetryStats,
+} from './chat-stats';
+import {
   analyzeChainSearchMatch,
   cleanDisplayTitle,
   extractPromptIdFromUrl,
@@ -41,10 +53,43 @@ export function formatBriefSize(charCount?: number): string | null {
   if (typeof charCount !== 'number' || !Number.isFinite(charCount) || charCount <= 0) {
     return null;
   }
-  if (charCount >= 1000) {
-    return `${(charCount / 1000).toFixed(1)}K chars`;
+  return formatBriefTokensEstimate(charCount) || null;
+}
+
+function formatTooltipDateTime(ts?: number): string {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return '';
+  try {
+    return new Date(ts).toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  } catch {
+    return new Date(ts).toISOString();
   }
-  return `${charCount} chars`;
+}
+
+function buildTokenBreakdownTitle(
+  inTok: number,
+  outTok: number,
+  thinkTok: number
+): string {
+  return `In: ${formatCompactTokens(inTok)} · Out: ${formatCompactTokens(outTok)} · Think: ${formatCompactTokens(thinkTok)}`;
+}
+
+function buildLifespanTitle(stats: ChatTelemetryStats): string {
+  const parts: string[] = [];
+  if (stats.firstSeenAt > 0) {
+    parts.push(`First seen: ${formatTooltipDateTime(stats.firstSeenAt)}`);
+  }
+  if (stats.lastActiveAt > 0) {
+    parts.push(`Last active: ${formatTooltipDateTime(stats.lastActiveAt)}`);
+  }
+  if (stats.transferredAt && stats.transferredAt > 0) {
+    parts.push(`Transferred: ${formatTooltipDateTime(stats.transferredAt)}`);
+  }
+  return parts.join(' · ');
 }
 
 export function formatRelativeTime(ts: number, now: number = Date.now()): string {
@@ -127,6 +172,7 @@ function findHistoryBrief(
 
 export interface LineagePopoverCallbacks {
   getStore: () => LineageStore;
+  getChatStats?: () => ChatStatsMap;
   getCurrentChatId: () => string | null;
   getRenamePrefix: () => string;
   getHistorySync?: () => HandoffHistoryEntry[];
@@ -371,6 +417,7 @@ export class LineageQuickJumpPopover {
     if (matchingChain) {
       const steps = flattenChainSteps(matchingChain);
       const isBranched = matchingChain.branchCount > 0;
+      const statsMap = this.cb.getChatStats?.() ?? {};
       for (const step of steps) {
         const isCurrent = step.node.id === currentChatId;
         const displayTitle = getDisplayTitle(step.node.title, step.node.id, renamePrefix);
@@ -378,6 +425,14 @@ export class LineageQuickJumpPopover {
         const relTime = formatRelativeTime(
           step.edgeFromParent?.createdAt ?? step.node.updatedAt
         );
+        const stepStats = mergeChatTelemetryStats(step.node.stats, statsMap[step.node.id]);
+        const microStatParts: string[] = [];
+        if (stepStats && stepStats.turns > 0) {
+          microStatParts.push(`${stepStats.turns} ${stepStats.turns === 1 ? 'turn' : 'turns'}`);
+        }
+        if (stepStats && stepStats.peakContextTokens > 0) {
+          microStatParts.push(`${formatCompactTokens(stepStats.peakContextTokens)} ctx`);
+        }
 
         const microPills: HTMLElement[] = [];
         if (step.isRoot) {
@@ -453,8 +508,19 @@ export class LineageQuickJumpPopover {
                   copyBtn
                 )
               ),
-              microPills.length > 0
-                ? h('div', { className: 'aispp-lineage-tl-pills' }, microPills)
+              microPills.length > 0 || microStatParts.length > 0
+                ? h(
+                    'div',
+                    { className: 'aispp-lineage-tl-pills' },
+                    microPills,
+                    microStatParts.length > 0
+                      ? h(
+                          'span',
+                          { className: 'aispp-lineage-tl-stats' },
+                          microStatParts.join(' · ')
+                        )
+                      : null
+                  )
                 : null,
               step.node.note
                 ? h(
@@ -564,6 +630,7 @@ export class LineageQuickJumpPopover {
 
 export interface LineageMapModalCallbacks {
   getStore: () => LineageStore;
+  getChatStats?: () => ChatStatsMap;
   getHistory: () => Promise<HandoffHistoryEntry[]>;
   getCurrentChatId: () => string | null;
   getCurrentChatTitle: () => string;
@@ -1086,6 +1153,7 @@ export class LineageMapModal {
     }
 
     const currentChatId = this.cb.getCurrentChatId();
+    const statsMap = this.cb.getChatStats?.() ?? {};
 
     for (const chain of chains) {
       const isSelected = chain.rootNode.id === this.selectedChainRootId;
@@ -1097,7 +1165,13 @@ export class LineageMapModal {
         !isPlaceholderTitle(ogClean, chain.rootNode.id) &&
         ogClean.toLowerCase() !== displayTitle.toLowerCase();
       const matchInfo = matchByRootId.get(chain.rootNode.id);
-      const chatLabel = chain.totalNodes === 1 ? '1 chat' : `${chain.totalNodes} chats`;
+      const chainNodes = chain.nodeIds.map((id) => store.nodes[id] ?? { id });
+      const rollup = computeChainTelemetryRollup(chainNodes, statsMap);
+      const chatLabelBase = chain.totalNodes === 1 ? '1 chat' : `${chain.totalNodes} chats`;
+      const chatLabel =
+        rollup.totalTurns > 0
+          ? `${chatLabelBase} · ${rollup.totalTurns} ${rollup.totalTurns === 1 ? 'turn' : 'turns'}`
+          : chatLabelBase;
 
       const item = h(
         'a',
@@ -1284,6 +1358,101 @@ export class LineageMapModal {
 
     this.canvasEl.appendChild(canvasHeader);
 
+    const statsMap = this.cb.getChatStats?.() ?? {};
+    const chainNodes = chain.nodeIds.map((id) => store.nodes[id] ?? { id });
+    const rollup = computeChainTelemetryRollup(chainNodes, statsMap);
+    if (rollup.hasAnyStats) {
+      const summaryItems: HTMLElement[] = [
+        h(
+          'span',
+          { className: 'aispp-lineage-stat-chip' },
+          `${rollup.chatCount} ${rollup.chatCount === 1 ? 'chat' : 'chats'}`
+        ),
+      ];
+      if (rollup.totalTurns > 0) {
+        summaryItems.push(
+          h(
+            'span',
+            { className: 'aispp-lineage-stat-chip' },
+            `${rollup.totalTurns} ${rollup.totalTurns === 1 ? 'turn' : 'turns'}`
+          )
+        );
+      }
+      if (rollup.peakContextTokens > 0) {
+        summaryItems.push(
+          h(
+            'span',
+            { className: 'aispp-lineage-stat-chip' },
+            `${formatCompactTokens(rollup.peakContextTokens)} peak ctx`
+          )
+        );
+      }
+      if (rollup.totalTokens > 0) {
+        summaryItems.push(
+          h(
+            'span',
+            {
+              className: 'aispp-lineage-stat-chip',
+              title: buildTokenBreakdownTitle(
+                rollup.totalInputTokens,
+                rollup.totalOutputTokens,
+                rollup.totalThinkingTokens
+              ),
+            },
+            `${formatCompactTokens(rollup.totalTokens)} total tok`
+          )
+        );
+      }
+      if (rollup.totalActiveMs > 0) {
+        const spanParts: string[] = [];
+        if (rollup.spanMs > 0) {
+          spanParts.push(`Span: ${formatDuration(rollup.spanMs)}`);
+        }
+        if (rollup.firstSeenAt) {
+          spanParts.push(`First seen: ${formatTooltipDateTime(rollup.firstSeenAt)}`);
+        }
+        if (rollup.lastActiveAt) {
+          spanParts.push(`Last active: ${formatTooltipDateTime(rollup.lastActiveAt)}`);
+        }
+        summaryItems.push(
+          h(
+            'span',
+            {
+              className: 'aispp-lineage-stat-chip',
+              title: spanParts.join(' · ') || undefined,
+            },
+            `Active ${formatDuration(rollup.totalActiveMs)}`
+          )
+        );
+      }
+      const chainCostStr = formatUsdCost(rollup.estimatedCostUsd);
+      if (chainCostStr) {
+        summaryItems.push(
+          h('span', { className: 'aispp-lineage-stat-chip is-cost' }, chainCostStr)
+        );
+      }
+      for (const modelId of rollup.modelsUsed) {
+        summaryItems.push(
+          h(
+            'span',
+            { className: 'aispp-lineage-stat-chip is-model', title: modelId },
+            formatShortModel(modelId)
+          )
+        );
+      }
+      this.canvasEl.appendChild(
+        h(
+          'div',
+          {
+            className: 'aispp-lineage-summary-strip',
+            role: 'region',
+            'aria-label': 'Chain telemetry summary',
+          },
+          summaryItems
+        )
+      );
+    }
+
     const stepNumberByNodeId = new Map<string, number>();
     for (const step of flattenChainSteps(chain)) {
       stepNumberByNodeId.set(step.node.id, step.stepNumber);
@@ -1299,6 +1468,7 @@ export class LineageMapModal {
           searchQuery,
           stepNumberByNodeId,
           matchInfo,
+          statsMap,
           (el) => {
             noteInputToFocus = el;
           }
@@ -1326,6 +1496,7 @@ export class LineageMapModal {
     searchQuery: string,
     stepNumberByNodeId: Map<string, number>,
     matchInfo: ChainSearchMatchInfo | null,
+    statsMap: ChatStatsMap,
     onNoteInputMounted: (input: HTMLInputElement) => void
   ): HTMLElement {
     const { node, edgeFromParent, children, isRoot, isLatestInChain } = treeNode;
@@ -1375,10 +1546,90 @@ export class LineageMapModal {
         )
       );
       const sizeStr = formatBriefSize(edgeFromParent.charCount);
-      if (sizeStr) {
-        metaParts.push(h('span', { className: 'aispp-lineage-node-size' }, sizeStr));
+      if (sizeStr && edgeFromParent.charCount) {
+        metaParts.push(
+          h(
+            'span',
+            {
+              className: 'aispp-lineage-node-size',
+              title: `${edgeFromParent.charCount.toLocaleString()} chars`,
+            },
+            sizeStr
+          )
+        );
       }
     }
+
+    const stepStats = mergeChatTelemetryStats(node.stats, statsMap[node.id]);
+    const stepStatChips: HTMLElement[] = [];
+    if (stepStats && hasDisplayableStats(stepStats)) {
+      if (stepStats.turns > 0) {
+        stepStatChips.push(
+          h(
+            'span',
+            { className: 'aispp-lineage-stat-chip' },
+            `${stepStats.turns} ${stepStats.turns === 1 ? 'turn' : 'turns'}`
+          )
+        );
+      }
+      if (stepStats.peakContextTokens > 0) {
+        stepStatChips.push(
+          h(
+            'span',
+            { className: 'aispp-lineage-stat-chip' },
+            `${formatCompactTokens(stepStats.peakContextTokens)} ctx`
+          )
+        );
+      }
+      if (stepStats.totalTokens > 0) {
+        stepStatChips.push(
+          h(
+            'span',
+            {
+              className: 'aispp-lineage-stat-chip',
+              title: buildTokenBreakdownTitle(
+                stepStats.totalInputTokens,
+                stepStats.totalOutputTokens,
+                stepStats.totalThinkingTokens
+              ),
+            },
+            `${formatCompactTokens(stepStats.totalTokens)} tok`
+          )
+        );
+      }
+      if (stepStats.activeDurationMs > 0) {
+        const lifeTitle = buildLifespanTitle(stepStats);
+        stepStatChips.push(
+          h(
+            'span',
+            {
+              className: 'aispp-lineage-stat-chip',
+              title: lifeTitle || undefined,
+            },
+            `Active ${formatDuration(stepStats.activeDurationMs)}`
+          )
+        );
+      }
+      const stepCostStr = formatUsdCost(stepStats.estimatedCostUsd);
+      if (stepCostStr) {
+        stepStatChips.push(
+          h('span', { className: 'aispp-lineage-stat-chip is-cost' }, stepCostStr)
+        );
+      }
+      for (const modelId of stepStats.modelsUsed) {
+        stepStatChips.push(
+          h(
+            'span',
+            { className: 'aispp-lineage-stat-chip is-model', title: modelId },
+            formatShortModel(modelId)
+          )
+        );
+      }
+    }
+    const stepStatsRow =
+      stepStatChips.length > 0
+        ? h('div', { className: 'aispp-lineage-node-stats' }, stepStatChips)
+        : null;
 
     const savedBrief = this.findSavedBrief(edgeFromParent);
     const isPreviewOpen = Boolean(savedBrief && this.expandedBriefNodeIds.has(node.id));
@@ -1554,8 +1805,11 @@ export class LineageMapModal {
               { className: 'aispp-lineage-brief-preview-head' },
               h(
                 'span',
-                { className: 'aispp-lineage-brief-preview-meta' },
-                `Handoff Brief · ${savedBrief.text.length.toLocaleString()} chars`
+                {
+                  className: 'aispp-lineage-brief-preview-meta',
+                  title: `${savedBrief.text.length.toLocaleString()} chars`,
+                },
+                `Handoff Brief · ${formatBriefTokensEstimate(savedBrief.text.length)} (${savedBrief.text.length.toLocaleString()} chars)`
               ),
               h(
                 'button',
@@ -1599,6 +1853,7 @@ export class LineageMapModal {
         pills.length > 0 ? h('div', { className: 'aispp-lineage-node-pills' }, pills) : null
       ),
       noteSection,
+      stepStatsRow,
       h(
         'div',
         { className: 'aispp-lineage-node-bottom' },
@@ -1620,6 +1875,7 @@ export class LineageMapModal {
                 searchQuery,
                 stepNumberByNodeId,
                 matchInfo,
+                statsMap,
                 onNoteInputMounted
               )
             )

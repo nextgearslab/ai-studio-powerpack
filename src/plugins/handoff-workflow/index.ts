@@ -10,6 +10,19 @@ import type {
 } from '../../core/types';
 import { clearChildren, h } from '../../core/ui/dom';
 import {
+  CHAT_STATS_DATA_KEY,
+  backfillStatsFromUsageHistory,
+  mergeChatTelemetryStats,
+  normalizeChatStatsMap,
+  pruneChatStatsMap,
+  recordActiveHeartbeat,
+  recordChatVisit,
+  recordTurnTelemetry,
+  stampTransferredStats,
+  type ChatStatsMap,
+  type UsageHistoryTurnLike,
+} from './chat-stats';
+import {
   LINEAGE_DATA_KEY,
   PENDING_LINEAGE_KEY,
   PENDING_LINEAGE_TTL_MS,
@@ -24,6 +37,7 @@ import {
   removeNode,
   setChainName,
   setNodeNote,
+  stampNodeStats,
   stripTransferPrefix,
   syncNodeTitle,
   type LineageStore,
@@ -75,7 +89,7 @@ import {
 } from './templates';
 
 interface UsageMeterPublicSnapshot {
-  turns?: Array<{ model?: string; ts?: number }>;
+  turns?: Array<UsageHistoryTurnLike & { model?: string; ts?: number }>;
   lockouts?: Array<{ model?: string; pstDay?: string; ignored?: boolean }>;
   learnedCaps?: Record<string, unknown>;
   customCaps?: Record<string, unknown>;
@@ -237,6 +251,12 @@ class HandoffWorkflowController {
   private selectedTemplate: HandoffTemplateId = 'universal';
 
   private lineageStore: LineageStore = createEmptyLineageStore();
+  private chatStats: ChatStatsMap = {};
+  private chatStatsSaveTimerId = -1;
+  private chatStatsDirty = false;
+  private visitHydrationTimerId = -1;
+  private activeVisitPromptId: string | null = null;
+  private usageBackfilledOnce = false;
   private historyCache: HandoffHistoryEntry[] = [];
   private lineagePopover: LineageQuickJumpPopover | null = null;
   private lineageMapModal: LineageMapModal | null = null;
@@ -317,16 +337,34 @@ class HandoffWorkflowController {
     this.draftDirty = false;
     this.hasActiveDraftInStorage = false;
     this.backdropPressStarted = false;
+    this.chatStats = {};
+    this.chatStatsSaveTimerId = -1;
+    this.chatStatsDirty = false;
+    this.visitHydrationTimerId = -1;
+    this.activeVisitPromptId = null;
+    this.usageBackfilledOnce = false;
     this.consumeAbort = ctx.timers.createAbortController();
 
     ctx.timers.addEventListener(window, 'beforeunload', () => {
       if (this.dialogEl?.open || this.draftSaveTimerId !== -1) {
         this.flushModalDraft();
       }
+      this.checkpointActiveChatHeartbeat();
+      void this.flushChatStatsNow();
+    });
+
+    ctx.timers.addEventListener(document, 'visibilitychange', () => {
+      this.checkpointActiveChatHeartbeat();
+      if (document.hidden) {
+        void this.flushChatStatsNow();
+      }
     });
 
     this.lineageStore = normalizeLineageStore(
       await ctx.storage.getData<LineageStore>(LINEAGE_DATA_KEY, createEmptyLineageStore())
+    );
+    this.chatStats = normalizeChatStatsMap(
+      await ctx.storage.getData<ChatStatsMap>(CHAT_STATS_DATA_KEY, {})
     );
     this.historyCache = await loadHandoffHistory(ctx.storage);
 
@@ -340,6 +378,7 @@ class HandoffWorkflowController {
 
     this.lineagePopover = new LineageQuickJumpPopover({
       getStore: () => this.lineageStore,
+      getChatStats: () => this.chatStats,
       getCurrentChatId: () => this.getCurrentPromptId(),
       getRenamePrefix: () => this.settings.renamePrefix,
       getHistorySync: () => this.historyCache,
@@ -356,6 +395,7 @@ class HandoffWorkflowController {
 
     this.lineageMapModal = new LineageMapModal({
       getStore: () => this.lineageStore,
+      getChatStats: () => this.chatStats,
       getHistory: () => loadHandoffHistory(ctx.storage),
       getCurrentChatId: () => this.getCurrentPromptId(),
       getCurrentChatTitle: () => ctx.adapter.selectors.getCurrentChatTitle(),
@@ -403,6 +443,9 @@ class HandoffWorkflowController {
           }
         }
         const genChatId = this.getCurrentPromptId();
+        if (genChatId) {
+          this.scheduleChatVisitRefresh(genChatId, 300);
+        }
         if (genChatId && this.lineageStore.nodes[genChatId]) {
           void this.syncCurrentChatTitleToLineage();
           this.scheduleDelayedTitleSync(genChatId, 2000);
@@ -436,16 +479,37 @@ class HandoffWorkflowController {
       this.handleQuotaLimitEvent(ev);
     });
 
+    // Track per-chat turn telemetry emitted by usage-meter (zero direct plugin coupling)
+    ctx.bus.on('usage:turn-recorded', (ev) => {
+      if (!ev.promptId) return;
+      this.chatStats[ev.promptId] = recordTurnTelemetry(this.chatStats[ev.promptId], ev);
+      this.activeVisitPromptId = ev.promptId;
+      this.scheduleChatStatsSave();
+      this.refreshLineageViewsIfOpen();
+    });
+
+    ctx.bus.on('aistudio:generation-attempt', () => {
+      this.checkpointActiveChatHeartbeat();
+    });
+
     // Step 5 trigger & lineage tracking on SPA route changes
     ctx.bus.on('route:change', (ev) => {
+      this.checkpointActiveChatHeartbeat();
       this.lineagePopover?.close();
       this.historyOrganizer?.handleRouteChange(ev.pathname);
       if (ctx.adapter.selectors.isNewChatPath(ev.pathname)) {
+        this.activeVisitPromptId = null;
         void this.markNewChatIfPendingLink();
         void this.tryConsumePendingHandoff();
       } else {
         if (ctx.adapter.selectors.isNewChatPath(ev.prevPathname)) {
           this.sawNewChatForPendingLink = true;
+        }
+        const nextPromptId = this.getCurrentPromptId();
+        this.activeVisitPromptId = nextPromptId;
+        if (nextPromptId) {
+          this.recordCurrentChatVisit(nextPromptId);
+          this.scheduleChatVisitRefresh(nextPromptId, 1400);
         }
         void this.handlePromptRouteSettled();
       }
@@ -472,12 +536,19 @@ class HandoffWorkflowController {
       this.refreshLineagePillBadge();
       this.syncLineageEntryButton();
       this.historyOrganizer?.handleLineageUpdated();
-      if (this.lineagePopover?.isOpen()) {
-        this.lineagePopover.refresh();
+      this.refreshLineageViewsIfOpen();
+    });
+
+    // Keep chat telemetry stats synced across tabs
+    ctx.storage.onDataChange<ChatStatsMap>(CHAT_STATS_DATA_KEY, (next) => {
+      const incoming = normalizeChatStatsMap(next);
+      const merged: ChatStatsMap = { ...this.chatStats };
+      for (const [pid, stat] of Object.entries(incoming)) {
+        const m = mergeChatTelemetryStats(merged[pid], stat);
+        if (m) merged[pid] = m;
       }
-      if (this.lineageMapModal?.isOpen()) {
-        void this.lineageMapModal.refresh();
-      }
+      this.chatStats = pruneChatStatsMap(merged);
+      this.refreshLineageViewsIfOpen();
     });
 
     // History Page Organizer (/library)
@@ -504,9 +575,16 @@ class HandoffWorkflowController {
 
     // Initial load checks (new_chat handoff consumption & lineage sync)
     if (ctx.adapter.selectors.isNewChatPath()) {
+      this.activeVisitPromptId = null;
       void this.markNewChatIfPendingLink();
       void this.tryConsumePendingHandoff();
     } else {
+      const initPromptId = this.getCurrentPromptId();
+      this.activeVisitPromptId = initPromptId;
+      if (initPromptId) {
+        this.recordCurrentChatVisit(initPromptId);
+        this.scheduleChatVisitRefresh(initPromptId, 1400);
+      }
       void this.handlePromptRouteSettled();
     }
     this.refreshLineagePillBadge();
@@ -565,6 +643,18 @@ class HandoffWorkflowController {
       this.ctx.timers.clearTimeout(this.titleSyncTimerId);
       this.titleSyncTimerId = -1;
     }
+    if (this.ctx && this.chatStatsSaveTimerId !== -1) {
+      this.ctx.timers.clearTimeout(this.chatStatsSaveTimerId);
+      this.chatStatsSaveTimerId = -1;
+    }
+    if (this.ctx && this.visitHydrationTimerId !== -1) {
+      this.ctx.timers.clearTimeout(this.visitHydrationTimerId);
+      this.visitHydrationTimerId = -1;
+    }
+    this.chatStats = {};
+    this.chatStatsDirty = false;
+    this.activeVisitPromptId = null;
+    this.usageBackfilledOnce = false;
     this.consumeAbort?.abort();
     this.consumeAbort = null;
     this.stopProgressTimer();
@@ -743,9 +833,18 @@ class HandoffWorkflowController {
   async openLineageMap(preferredChainRootId?: string): Promise<void> {
     if (!this.ctx || !this.lineageMapModal) return;
     this.lineagePopover?.close();
+    this.checkpointActiveChatHeartbeat();
     this.lineageStore = normalizeLineageStore(
       await this.ctx.storage.getData<LineageStore>(LINEAGE_DATA_KEY, createEmptyLineageStore())
     );
+    const storedStats = normalizeChatStatsMap(
+      await this.ctx.storage.getData<ChatStatsMap>(CHAT_STATS_DATA_KEY, {})
+    );
+    for (const [pid, stat] of Object.entries(storedStats)) {
+      const merged = mergeChatTelemetryStats(this.chatStats[pid], stat);
+      if (merged) this.chatStats[pid] = merged;
+    }
+    await this.maybeBackfillStatsFromUsageMeter();
     await this.lineageMapModal.open(preferredChainRootId);
   }
 
@@ -2980,6 +3079,24 @@ class HandoffWorkflowController {
 
       if (run.sourceId) {
         const now = Date.now();
+        this.recordCurrentChatVisit(run.sourceId);
+        const stampedStats = stampTransferredStats(
+          this.chatStats[run.sourceId],
+          run.sourceId,
+          now
+        );
+        this.chatStats[run.sourceId] = stampedStats;
+        await this.flushChatStatsNow();
+
+        if (this.lineageStore.nodes[run.sourceId]) {
+          const updatedLineage = await ctx.storage.mutateData<LineageStore>(
+            LINEAGE_DATA_KEY,
+            createEmptyLineageStore(),
+            (raw) => stampNodeStats(normalizeLineageStore(raw), run.sourceId!, stampedStats)
+          );
+          this.lineageStore = normalizeLineageStore(updatedLineage);
+        }
+
         const trimmedNote = run.customNote.replace(/\r?\n+/g, ' ').trim();
         const pendingLink: PendingLineageLink = {
           fromId: run.sourceId,
@@ -2991,6 +3108,7 @@ class HandoffWorkflowController {
           briefPreview: brief.replace(/\s+/g, ' ').trim().slice(0, 160),
           promptFingerprint: computePromptFingerprint(brief),
           historyId: historyEntry.id,
+          fromStats: stampedStats,
           ...(trimmedNote ? { note: trimmedNote } : {}),
         };
         await ctx.storage.setData(PENDING_LINEAGE_KEY, pendingLink);
@@ -3170,9 +3288,147 @@ class HandoffWorkflowController {
       title: `Chat Lineage: Step ${pos.depth} of ${pos.chainTotal} — click for quick jump`,
       tone: pos.badgeTone,
       onClick: (anchorEl) => {
+        this.checkpointActiveChatHeartbeat();
         this.lineagePopover?.toggle(anchorEl);
+        if (this.lineagePopover?.isOpen() && !this.usageBackfilledOnce) {
+          void this.maybeBackfillStatsFromUsageMeter().then((changed) => {
+            if (changed && this.lineagePopover?.isOpen()) {
+              this.lineagePopover.refresh();
+            }
+          });
+        }
       },
     });
+  }
+
+  private refreshLineageViewsIfOpen(): void {
+    if (this.lineagePopover?.isOpen()) {
+      this.lineagePopover.refresh();
+    }
+    if (this.lineageMapModal?.isOpen()) {
+      void this.lineageMapModal.refresh();
+    }
+  }
+
+  private recordCurrentChatVisit(promptIdOverride?: string | null): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const promptId = promptIdOverride ?? this.getCurrentPromptId();
+    if (!promptId) return;
+
+    this.activeVisitPromptId = promptId;
+    const model =
+      ctx.adapter.selectors.readModelForMeter?.('unknown') ??
+      ctx.adapter.selectors.detectModelFromDom?.() ??
+      null;
+    const headerTokens = ctx.adapter.selectors.getHeaderTokenCount?.() ?? null;
+    const domTurnCount = ctx.adapter.selectors.findModelTurns?.().length ?? 0;
+
+    const prev = this.chatStats[promptId];
+    const next = recordChatVisit(prev, {
+      promptId,
+      now: Date.now(),
+      model: model && model !== 'unknown' ? model : null,
+      headerTokens,
+      domTurnCount,
+    });
+    this.chatStats[promptId] = next;
+    this.scheduleChatStatsSave();
+  }
+
+  private scheduleChatVisitRefresh(expectedPromptId: string, delayMs: number): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    if (this.visitHydrationTimerId !== -1) {
+      ctx.timers.clearTimeout(this.visitHydrationTimerId);
+    }
+    this.visitHydrationTimerId = ctx.timers.setTimeout(() => {
+      this.visitHydrationTimerId = -1;
+      if (this.getCurrentPromptId() === expectedPromptId) {
+        this.recordCurrentChatVisit(expectedPromptId);
+      }
+    }, delayMs);
+  }
+
+  private checkpointActiveChatHeartbeat(now: number = Date.now()): void {
+    const promptId = this.activeVisitPromptId ?? this.getCurrentPromptId();
+    if (!promptId) return;
+    const existing = this.chatStats[promptId];
+    if (!existing) return;
+    const updated = recordActiveHeartbeat(existing, now);
+    if (updated !== existing) {
+      this.chatStats[promptId] = updated;
+      this.scheduleChatStatsSave();
+    }
+  }
+
+  private scheduleChatStatsSave(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    this.chatStatsDirty = true;
+    if (this.chatStatsSaveTimerId !== -1) {
+      ctx.timers.clearTimeout(this.chatStatsSaveTimerId);
+    }
+    this.chatStatsSaveTimerId = ctx.timers.setTimeout(() => {
+      this.chatStatsSaveTimerId = -1;
+      void this.flushChatStatsNow();
+    }, 1500);
+  }
+
+  private async flushChatStatsNow(): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx || !this.chatStatsDirty || !ctx.storage.isAvailable()) return;
+    if (this.chatStatsSaveTimerId !== -1) {
+      ctx.timers.clearTimeout(this.chatStatsSaveTimerId);
+      this.chatStatsSaveTimerId = -1;
+    }
+    this.chatStatsDirty = false;
+    const localSnapshot = pruneChatStatsMap(this.chatStats);
+    try {
+      const saved = await ctx.storage.mutateData<ChatStatsMap>(
+        CHAT_STATS_DATA_KEY,
+        {},
+        (raw) => {
+          const base = normalizeChatStatsMap(raw);
+          for (const [pid, stat] of Object.entries(localSnapshot)) {
+            const merged = mergeChatTelemetryStats(base[pid], stat);
+            if (merged) base[pid] = merged;
+          }
+          return pruneChatStatsMap(base);
+        }
+      );
+      this.chatStats = normalizeChatStatsMap(saved);
+    } catch {
+      // Non-fatal: keep in-memory telemetry intact
+    }
+  }
+
+  private async maybeBackfillStatsFromUsageMeter(): Promise<boolean> {
+    const ctx = this.ctx;
+    if (!ctx || this.usageBackfilledOnce) return false;
+    this.usageBackfilledOnce = true;
+
+    try {
+      const meterState = await ctx.storage.readExternalData<UsageMeterPublicSnapshot>(
+        'usage-meter',
+        'state',
+        {}
+      );
+      const turns = Array.isArray(meterState?.turns) ? meterState.turns : [];
+      if (turns.length === 0) return false;
+
+      const beforeJson = JSON.stringify(this.chatStats);
+      const enriched = backfillStatsFromUsageHistory(turns, this.chatStats);
+      const afterJson = JSON.stringify(enriched);
+      if (beforeJson === afterJson) return false;
+
+      this.chatStats = enriched;
+      this.chatStatsDirty = true;
+      await this.flushChatStatsNow();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private async markNewChatIfPendingLink(): Promise<void> {
@@ -3266,6 +3522,7 @@ class HandoffWorkflowController {
             briefPreview: pendingLink.briefPreview,
             historyId: pendingLink.historyId,
             note: pendingLink.note,
+            fromStats: pendingLink.fromStats ?? this.chatStats[pendingLink.fromId],
           });
           if (res.added || res.reason === undefined) {
             committed = true;

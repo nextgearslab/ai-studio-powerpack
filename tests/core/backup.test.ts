@@ -141,6 +141,24 @@ function createSampleSnapshot(): Record<string, unknown> {
     [STORAGE_KEYS.dataKey('handoff-workflow', 'history')]: [
       { id: 'h1', text: 'Sample brief body', createdAt: 2, sourceTitle: 'Sample Root', templateId: 'universal' },
     ],
+    [STORAGE_KEYS.dataKey('handoff-workflow', 'chatStats')]: {
+      'chat-sample-1': {
+        promptId: 'chat-sample-1',
+        firstSeenAt: 1000,
+        lastActiveAt: 2000,
+        activeDurationMs: 1000,
+        turns: 8,
+        peakContextTokens: 42000,
+        totalTokens: 120000,
+        totalInputTokens: 100000,
+        totalOutputTokens: 15000,
+        totalThinkingTokens: 5000,
+        estimatedCostUsd: 0.45,
+        modelsUsed: ['gemini-4-neon'],
+        canceledTurns: 0,
+        safetyTurns: 0,
+      },
+    },
     // Transient & safety backup keys that must be excluded
     [STORAGE_KEYS.HEALTH_HISTORY]: [{ id: 'hh_1', kind: 'check-warn', sourceId: 'dom:test' }],
     [STORAGE_KEYS.dataKey('handoff-workflow', 'pendingHandoff')]: { text: 'temp' },
@@ -225,9 +243,11 @@ describe('categorizeStorageSnapshot', () => {
 
     const handoffCat = categories.find((c) => c.id === 'data:handoff-workflow')!;
     expect(handoffCat.portable).toBe(false);
+    expect(handoffCat.keys).toContain(STORAGE_KEYS.dataKey('handoff-workflow', 'chatStats'));
     expect(handoffCat.detailSummary).toContain('2 chats');
     expect(handoffCat.detailSummary).toContain('1 link');
     expect(handoffCat.detailSummary).toContain('1 saved brief');
+    expect(handoffCat.detailSummary).toContain('1 chat stat');
 
     const meterCat = categories.find((c) => c.id === 'data:usage-meter')!;
     expect(meterCat.portable).toBe(false);
@@ -283,6 +303,7 @@ describe('createBackupBundle', () => {
     expect(res.bundle.exportedAt).toBe('2026-04-15T12:30:00.000Z');
     expect(res.filename).toBe('ai-studio-powerpack-full-2026-04-15.json');
     expect(res.bundle.data).toHaveProperty(STORAGE_KEYS.dataKey('usage-meter', 'state'));
+    expect(res.bundle.data).toHaveProperty(STORAGE_KEYS.dataKey('handoff-workflow', 'chatStats'));
     expect(res.bundle.data).toHaveProperty(STORAGE_KEYS.QUICK_MENU_PREFS);
     expect(res.bundle.data).toHaveProperty(STORAGE_KEYS.dataKey('config-save', 'savedConfig'));
     expect(res.bundle.data).not.toHaveProperty(STORAGE_KEYS.HEALTH_HISTORY);
@@ -312,6 +333,7 @@ describe('createBackupBundle', () => {
     expect(res.bundle.data).not.toHaveProperty(STORAGE_KEYS.dataKey('usage-meter', 'state'));
     expect(res.bundle.data).not.toHaveProperty(STORAGE_KEYS.dataKey('draft-guard', 'store'));
     expect(res.bundle.data).not.toHaveProperty(STORAGE_KEYS.dataKey('handoff-workflow', 'lineage'));
+    expect(res.bundle.data).not.toHaveProperty(STORAGE_KEYS.dataKey('handoff-workflow', 'chatStats'));
   });
 
   it('builds a custom bundle when selecting a partial mix of categories', () => {
@@ -468,7 +490,7 @@ describe('applyBackupImport', () => {
       pluginMeta: SAMPLE_PLUGIN_META,
     });
 
-    expect(res.writtenKeys).toBe(2); // lineage + history
+    expect(res.writtenKeys).toBe(3); // lineage + history + chatStats
     expect(res.removedKeys).toBe(1); // legacyExtra cleaned
     expect(map.has(STORAGE_KEYS.dataKey('handoff-workflow', 'legacyExtra'))).toBe(false);
     expect(map.get(STORAGE_KEYS.dataKey('handoff-workflow', 'history'))).toHaveLength(1);

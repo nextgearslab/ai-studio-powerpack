@@ -31,6 +31,7 @@ import {
   safeParseStreamingJson,
 } from './parsers';
 import {
+  computeCosts,
   createEmptyMeterState,
   normalizeMeterState,
   normalizeModel,
@@ -64,8 +65,39 @@ function normalizeAlertSig(text: string): string {
     .replace(/resets?\s+in\s+[^).]+/gi, 'resets in <t>');
 }
 
+const NON_PROMPT_CHAT_IDS = new Set([
+  'unknown',
+  'new_chat',
+  'library',
+  'history',
+  'shared',
+  'gallery',
+  'templates',
+  'create',
+  'import',
+]);
+
 function isPersistentChatId(chatId: string): boolean {
   return Boolean(chatId && chatId !== 'new_chat' && !chatId.startsWith('session:'));
+}
+
+function extractPersistentPromptId(
+  candidate?: string | null,
+  fallbackLocationPromptId?: string | null
+): string | undefined {
+  const clean = (raw?: string | null): string | undefined => {
+    if (!raw || typeof raw !== 'string') return undefined;
+    const stripped = raw.trim().replace(/^prompts\//i, '');
+    if (
+      !stripped ||
+      stripped.startsWith('session:') ||
+      NON_PROMPT_CHAT_IDS.has(stripped.toLowerCase())
+    ) {
+      return undefined;
+    }
+    return stripped;
+  };
+  return clean(candidate) ?? clean(fallbackLocationPromptId);
 }
 
 function findChunkErrorString(node: unknown, depth = 0): string | null {
@@ -186,6 +218,7 @@ class UsageMeterController {
     { id: string; ts: number; source: string }
   > = {};
   private readonly seenUpdatePromptTurns = new Set<string>();
+  private readonly emittedTurnTelemetryIds = new Set<string>();
   private staleLockoutSignatures = new WeakMap<Element, string>();
   private activeGenerationAttempt: {
     model: string;
@@ -577,6 +610,7 @@ class UsageMeterController {
       delete this.lastLockoutNoticeByModel[k];
     }
     this.seenUpdatePromptTurns.clear();
+    this.emittedTurnTelemetryIds.clear();
     this.lastPlanScanAt = 0;
     this.domFallbackState = {
       chatId: '',
@@ -1218,9 +1252,50 @@ class UsageMeterController {
     return detected;
   }
 
+  private emitTurnTelemetry(record: TurnRecord): void {
+    const ctx = this.ctx;
+    if (!ctx || !record.promptId) return;
+    if (this.emittedTurnTelemetryIds.has(record.id)) return;
+    this.emittedTurnTelemetryIds.add(record.id);
+    if (this.emittedTurnTelemetryIds.size > 200) {
+      const keep = Array.from(this.emittedTurnTelemetryIds).slice(-100);
+      this.emittedTurnTelemetryIds.clear();
+      for (const k of keep) this.emittedTurnTelemetryIds.add(k);
+    }
+
+    const inputTokens = Math.max(0, Math.round(record.inTok || 0));
+    const outputTokens = Math.max(0, Math.round(record.outTok || 0));
+    const thinkingTokens = Math.max(0, Math.round(record.thinkTok || 0));
+    const totalTokens = inputTokens + outputTokens + thinkingTokens;
+    const costs = computeCosts(
+      record.model,
+      inputTokens,
+      outputTokens,
+      thinkingTokens,
+      this.appState.settings.customPricing
+    );
+
+    ctx.bus.emit('usage:turn-recorded', {
+      promptId: record.promptId,
+      model: record.model,
+      inputTokens,
+      outputTokens,
+      thinkingTokens,
+      totalTokens,
+      status: record.status,
+      timestamp: record.ts,
+      estimatedCostUsd: costs.costUncached,
+      turnId: record.id,
+    });
+  }
+
   private recordTurn(turnData: Partial<TurnRecord>): TurnRecord {
     const now = turnData.ts || Date.now();
     const chatId = turnData.chatId || this.getActiveChatId() || 'unknown';
+    const promptId = extractPersistentPromptId(
+      turnData.promptId ?? chatId,
+      this.ctx?.adapter.selectors.getPromptIdFromLocation?.()
+    );
     const model = this.resolveModelForChat({
       chatId,
       payloadModel: turnData.model,
@@ -1238,6 +1313,7 @@ class UsageMeterController {
       isWeekend: turnData.isWeekend !== undefined ? turnData.isWeekend : pst.isWeekend,
       model,
       chatId,
+      ...(promptId ? { promptId } : {}),
       chatTitle: turnData.chatTitle || this.ctx?.adapter.selectors.getCurrentChatTitle() || 'unknown',
       inTok: Math.max(0, Math.round(turnData.inTok || 0)),
       outTok: Math.max(0, Math.round(turnData.outTok || 0)),
@@ -1262,6 +1338,7 @@ class UsageMeterController {
       source: record.source,
     };
     this.trackCaptureHealth(record.source, record.model);
+    this.emitTurnTelemetry(record);
     return record;
   }
 
@@ -1916,12 +1993,21 @@ class UsageMeterController {
     const turnKey = `${chatId}::${lastModelIdx}::${Math.round(lastModelTsMs / 1000)}`;
     const recent = this.lastActiveTurnIdByChat[chatId];
 
+    const resolvedPromptId = extractPersistentPromptId(
+      chatId,
+      this.ctx.adapter.selectors.getPromptIdFromLocation?.()
+    );
+
     if (recent && now - recent.ts < 45_000) {
       this.recordSeenUpdatePromptTurn(turnKey);
       this.trackCaptureHealth('update_prompt', resolvedModel);
+      let newlyAttributedTurn: TurnRecord | null = null;
       void this.mutateState((st) => {
         const t = st.turns.find((x) => x.id === recent.id);
         if (t) {
+          if (resolvedPromptId && !t.promptId) {
+            t.promptId = resolvedPromptId;
+          }
           if (chatTitle && (!t.chatTitle || t.chatTitle === chatId)) t.chatTitle = chatTitle;
           if (
             resolvedModel !== 'unknown' &&
@@ -1950,9 +2036,16 @@ class UsageMeterController {
             }
             recent.source = 'update_prompt';
           }
+          if (t.promptId && !this.emittedTurnTelemetryIds.has(t.id)) {
+            newlyAttributedTurn = { ...t };
+          }
         }
         if (resolvedModel !== 'unknown') {
           reconcileUnknownDomFallbackTurns(st, chatId, resolvedModel, now);
+        }
+      }).then(() => {
+        if (newlyAttributedTurn) {
+          this.emitTurnTelemetry(newlyAttributedTurn);
         }
       });
       return;
@@ -2031,6 +2124,7 @@ class UsageMeterController {
     if (this.seenUpdatePromptTurns.size > 200) {
       const keep = Array.from(this.seenUpdatePromptTurns).slice(-100);
       this.seenUpdatePromptTurns.clear();
+    this.emittedTurnTelemetryIds.clear();
       for (const k of keep) this.seenUpdatePromptTurns.add(k);
     }
   }

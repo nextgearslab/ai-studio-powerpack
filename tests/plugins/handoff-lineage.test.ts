@@ -1086,4 +1086,196 @@ describe('handoff-workflow lineage-ui DOM behavior', () => {
     modal.dispose();
     timers.disposeAll();
   });
+
+  it('renders ~X tok brief, chain summary strip, per-step telemetry chips, and omits zero clutter on legacy nodes', async () => {
+    const BASE_TS = 1_750_000_000_000;
+    const MIN = 60_000;
+    const HR = 60 * MIN;
+
+    let store = createEmptyLineageStore();
+    store = addLineageLink(store, {
+      fromId: 'prompt_alpha_01',
+      toId: 'prompt_alpha_02',
+      fromTitle: 'Project Alpha OG',
+      toTitle: 'Project Alpha Step 2',
+      createdAt: BASE_TS + 2 * HR,
+      template: 'coding',
+      charCount: 27_700,
+    }).store;
+    store = addLineageLink(store, {
+      fromId: 'prompt_alpha_02',
+      toId: 'prompt_alpha_03',
+      toTitle: 'Project Alpha Legacy Step 3',
+      createdAt: BASE_TS + 4 * HR,
+      template: 'universal',
+    }).store;
+
+    const statsMap = {
+      prompt_alpha_01: {
+        promptId: 'prompt_alpha_01',
+        firstSeenAt: BASE_TS,
+        lastActiveAt: BASE_TS + 2 * HR,
+        transferredAt: BASE_TS + 2 * HR,
+        activeDurationMs: 105 * MIN, // 1h 45m
+        turns: 32,
+        peakContextTokens: 96_400,
+        totalTokens: 1_450_000,
+        totalInputTokens: 1_100_000,
+        totalOutputTokens: 200_000,
+        totalThinkingTokens: 150_000,
+        estimatedCostUsd: 2.1,
+        modelsUsed: ['gemini-4-neon', 'gemini-4-helium'],
+        canceledTurns: 1,
+        safetyTurns: 0,
+      },
+      prompt_alpha_02: {
+        promptId: 'prompt_alpha_02',
+        firstSeenAt: BASE_TS + 2 * HR,
+        lastActiveAt: BASE_TS + 3 * HR,
+        activeDurationMs: 30 * MIN,
+        turns: 12,
+        peakContextTokens: 128_400,
+        totalTokens: 370_000,
+        totalInputTokens: 300_000,
+        totalOutputTokens: 50_000,
+        totalThinkingTokens: 20_000,
+        estimatedCostUsd: 0.55,
+        modelsUsed: ['gemini-4-neon'],
+        canceledTurns: 0,
+        safetyTurns: 0,
+      },
+    };
+
+    const timers = new PluginDisposables();
+    const dialogs = new Map<string, HTMLDialogElement>();
+    const panels = new Map<string, HTMLElement>();
+
+    const modal = new LineageMapModal({
+      getStore: () => store,
+      getChatStats: () => statsMap,
+      getHistory: async () => [],
+      getCurrentChatId: () => 'prompt_alpha_02',
+      getCurrentChatTitle: () => 'Project Alpha Step 2',
+      getRenamePrefix: () => '[TRANSFERRED] ',
+      onManualLink: async () => ({ ok: true }),
+      onRemoveEdge: async () => {},
+      onRemoveNode: async () => {},
+      onCopyBrief: async () => {},
+      mountDialog: (id, dlg) => {
+        Object.assign(dlg, {
+          showModal: () => dlg.setAttribute('open', ''),
+          close: () => dlg.removeAttribute('open'),
+        });
+        dialogs.set(id, dlg);
+      },
+      unmountDialog: (id) => dialogs.delete(id),
+      timers,
+    });
+
+    await modal.open();
+    const dlg = dialogs.get('lineage-map')!;
+
+    // Left sidebar shows crisp chat + turn counts
+    const sidebarItem = dlg.querySelector<HTMLElement>('.aispp-lineage-chain-item')!;
+    expect(sidebarItem.textContent).toContain('3 chats · 44 turns');
+
+    // Chain summary strip renders aggregated telemetry
+    const summaryStrip = dlg.querySelector<HTMLElement>('.aispp-lineage-summary-strip')!;
+    expect(summaryStrip).toBeTruthy();
+    expect(summaryStrip.textContent).toContain('3 chats');
+    expect(summaryStrip.textContent).toContain('44 turns');
+    expect(summaryStrip.textContent).toContain('128.4K peak ctx');
+    expect(summaryStrip.textContent).toContain('1.82M total tok');
+    expect(summaryStrip.textContent).toContain('Active 2h 15m');
+    expect(summaryStrip.textContent).toContain('~$2.65');
+    expect(summaryStrip.textContent).toContain('neon');
+    expect(summaryStrip.textContent).toContain('helium');
+
+    // Step 2 brief size uses ~6.9K tok brief (NOT 27.7K chars) with char-count tooltip
+    const step2Card = dlg.querySelector<HTMLElement>(
+      '.aispp-lineage-node-card[data-prompt-id="prompt_alpha_02"]'
+    )!;
+    const briefSizeEl = step2Card.querySelector<HTMLElement>('.aispp-lineage-node-size')!;
+    expect(briefSizeEl.textContent).toBe('~6.9K tok brief');
+    expect(briefSizeEl.getAttribute('title')).toBe('27,700 chars');
+    expect(step2Card.textContent).not.toContain('27.7K chars');
+
+    // Step 1 card renders full stat chips with token breakdown and lifespan tooltips
+    const step1Card = dlg.querySelector<HTMLElement>(
+      '.aispp-lineage-node-card[data-prompt-id="prompt_alpha_01"]'
+    )!;
+    const step1Stats = step1Card.querySelector<HTMLElement>('.aispp-lineage-node-stats')!;
+    expect(step1Stats).toBeTruthy();
+    expect(step1Stats.textContent).toContain('32 turns');
+    expect(step1Stats.textContent).toContain('96.4K ctx');
+    expect(step1Stats.textContent).toContain('1.45M tok');
+    expect(step1Stats.textContent).toContain('Active 1h 45m');
+    expect(step1Stats.textContent).toContain('~$2.10');
+    expect(step1Stats.textContent).toContain('neon');
+    expect(step1Stats.textContent).toContain('helium');
+
+    const tokChip = Array.from(step1Stats.querySelectorAll('.aispp-lineage-stat-chip')).find((el) =>
+      el.textContent?.includes('1.45M tok')
+    )!;
+    expect(tokChip.getAttribute('title')).toContain('In: 1.10M');
+    expect(tokChip.getAttribute('title')).toContain('Out: 200.0K');
+    expect(tokChip.getAttribute('title')).toContain('Think: 150.0K');
+
+    // Legacy step 3 without stats renders cleanly with NO stat chip row / zero clutter
+    const step3Card = dlg.querySelector<HTMLElement>(
+      '.aispp-lineage-node-card[data-prompt-id="prompt_alpha_03"]'
+    )!;
+    expect(step3Card.querySelector('.aispp-lineage-node-stats')).toBeNull();
+    expect(step3Card.textContent).not.toContain('0 turns');
+    expect(step3Card.textContent).not.toContain('0 ctx');
+
+    // Quick-Jump Popover renders compact turns + peak ctx micro-meta for tracked steps only
+    const popover = new LineageQuickJumpPopover({
+      getStore: () => store,
+      getChatStats: () => statsMap,
+      getCurrentChatId: () => 'prompt_alpha_02',
+      getRenamePrefix: () => '[TRANSFERRED] ',
+      onOpenFullMap: () => {},
+      mountFloatingPanel: (id, el) => panels.set(id, el),
+      unmountFloatingPanel: (id) => panels.delete(id),
+      timers,
+    });
+    popover.open(document.createElement('button'));
+    const popEl = panels.get('lineage-popover')!;
+    const popItems = popEl.querySelectorAll('.aispp-lineage-tl-item');
+    expect(popItems[0].textContent).toContain('32 turns · 96.4K ctx');
+    expect(popItems[1].textContent).toContain('12 turns · 128.4K ctx');
+    expect(popItems[2].querySelector('.aispp-lineage-tl-stats')).toBeNull();
+
+    // Legacy chain with zero stats omits summary strip cleanly
+    modal.dispose();
+    const legacyModal = new LineageMapModal({
+      getStore: () => store,
+      getHistory: async () => [],
+      getCurrentChatId: () => 'prompt_alpha_01',
+      getCurrentChatTitle: () => 'Project Alpha OG',
+      getRenamePrefix: () => '[TRANSFERRED] ',
+      onManualLink: async () => ({ ok: true }),
+      onRemoveEdge: async () => {},
+      onRemoveNode: async () => {},
+      onCopyBrief: async () => {},
+      mountDialog: (id, d) => {
+        Object.assign(d, {
+          showModal: () => d.setAttribute('open', ''),
+          close: () => d.removeAttribute('open'),
+        });
+        dialogs.set(id, d);
+      },
+      unmountDialog: (id) => dialogs.delete(id),
+      timers,
+    });
+    await legacyModal.open();
+    const legacyDlg = dialogs.get('lineage-map')!;
+    expect(legacyDlg.querySelector('.aispp-lineage-summary-strip')).toBeNull();
+    expect(legacyDlg.querySelector('.aispp-lineage-node-stats')).toBeNull();
+
+    popover.close();
+    legacyModal.dispose();
+    timers.disposeAll();
+  });
 });

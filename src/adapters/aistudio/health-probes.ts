@@ -2,6 +2,7 @@ import { sanitizeDiagnosticText } from '../../core/health';
 import type { HealthMonitorApi } from '../../core/types';
 import {
   OVERLAY_LINK_CLASS,
+  findCollapsedNavMenuToggle,
   findLeftSidebar,
   findModelSelectorControl,
   findModelTurns,
@@ -21,6 +22,7 @@ import {
   isNewChatPath,
   isPromptPagePath,
   isRunSettingsPanelCollapsed,
+  isZenModeActive,
   readModelForMeter,
 } from './selectors';
 
@@ -399,10 +401,28 @@ export function registerAiStudioHealthProbes(
       id: 'dom:sidebar-nav',
       name: 'Sidebar Navigation',
       category: 'dom',
-      applies: () => isOnPromptRoute() && !isSidebarCollapsed(doc),
+      applies: isOnPromptRoute,
       run: () => {
         const sidebar = findLeftSidebar();
-        if (!sidebar) {
+        if (!sidebar || isSidebarCollapsed(doc)) {
+          if (findCollapsedNavMenuToggle(doc)) {
+            return {
+              status: 'ok',
+              details: 'Left sidebar is collapsed (navigation menu button present)',
+            };
+          }
+          if (isZenModeActive(doc)) {
+            return {
+              status: 'ok',
+              details: 'Left sidebar is collapsed (Zen Mode active)',
+            };
+          }
+          if (isSidebarCollapsed(doc)) {
+            return {
+              status: 'ok',
+              details: 'Left sidebar is collapsed',
+            };
+          }
           return {
             status: 'warn',
             details: 'Left sidebar container did not match expected navigation selectors',

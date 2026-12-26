@@ -79,6 +79,19 @@ export interface GenerationAttemptEvent {
   source: 'user' | 'programmatic' | 'rerun';
 }
 
+export interface UsageTurnRecordedEvent {
+  promptId: string;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  totalTokens: number;
+  status: string;
+  timestamp: number;
+  estimatedCostUsd: number;
+  turnId?: string;
+}
+
 export interface MainWorldHooksStatus {
   fetch: boolean;
   xhr: boolean;
@@ -214,6 +227,7 @@ export interface PowerpackEvents {
   'net:stats': HookStatsSnapshot;
   'aispp:stale-net-blocked': NetStaleBlockedEvent;
   'quota:limit-hit': QuotaLimitHitEvent;
+  'usage:turn-recorded': UsageTurnRecordedEvent;
   'aistudio:generation-attempt': GenerationAttemptEvent;
   'ui:open-settings': { pluginId?: string };
   'ui:reset-positions': Record<string, never>;

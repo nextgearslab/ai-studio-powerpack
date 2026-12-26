@@ -1838,6 +1838,48 @@ export function getRightPanelVisibilityInfo(
 }
 
 /**
+ * Detects whether AI Studio's left navigation sidebar is intentionally collapsed
+ * by locating a visible "Open navigation menu" / navigation-menu toggle button in the header.
+ */
+const COLLAPSED_NAV_TOGGLE_SELECTOR = [
+  'button[aria-label="Open navigation menu"]',
+  'button[aria-label*="navigation menu" i]',
+  '[role="button"][aria-label*="navigation menu" i]',
+].join(', ');
+
+export function findCollapsedNavMenuToggle(doc: Document = document): HTMLElement | null {
+  const candidates = Array.from(
+    doc.querySelectorAll<HTMLElement>(COLLAPSED_NAV_TOGGLE_SELECTOR)
+  ).filter((el) => !isOwnUiNode(el));
+  if (candidates.length === 0) return null;
+
+  const bodyRect = doc.body?.getBoundingClientRect?.();
+  const hasLayoutEngine = Boolean(bodyRect && (bodyRect.width > 0 || bodyRect.height > 0));
+
+  for (const el of candidates) {
+    if (isElementVisiblyHidden(el, doc)) continue;
+    if (hasLayoutEngine || hasMeasuredRect(el)) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+    }
+    const aria = (el.getAttribute('aria-label') || '').trim().toLowerCase();
+    const expanded = el.getAttribute('aria-expanded');
+    if (/\b(close|hide|collapse)\b/.test(aria) && expanded !== 'false') {
+      continue;
+    }
+    return el;
+  }
+  return null;
+}
+
+/**
+ * Returns true when Powerpack Zen Mode is actively hiding AI Studio sidebars.
+ */
+export function isZenModeActive(doc: Document = document): boolean {
+  return Boolean(doc.querySelector('[data-aispp-zen-hide="true"]'));
+}
+
+/**
  * Detects whether AI Studio's right-hand Run Settings panel is currently collapsed
  * or hidden (including via Powerpack Zen Mode), so health probes avoid false-positive
  * warnings when panel-hosted token counters are intentionally not rendered visibly.

@@ -1,3 +1,9 @@
+import {
+  mergeChatTelemetryStats,
+  normalizeChatTelemetryStats,
+  type ChatTelemetryStats,
+} from './chat-stats';
+
 export const LINEAGE_DATA_KEY = 'lineage';
 export const PENDING_LINEAGE_KEY = 'pendingLink';
 export const PENDING_LINEAGE_TTL_MS = 20 * 60 * 1000;
@@ -8,6 +14,7 @@ export interface ChatNode {
   createdAt: number;
   updatedAt: number;
   note?: string;
+  stats?: ChatTelemetryStats;
 }
 
 export type LineageNode = ChatNode;
@@ -34,6 +41,7 @@ export interface PendingLineageLink {
   promptFingerprint?: string;
   historyId?: string;
   note?: string;
+  fromStats?: ChatTelemetryStats;
 }
 
 export interface LineageStore {
@@ -56,6 +64,8 @@ export interface AddLineageLinkParams {
   briefPreview?: string;
   historyId?: string;
   note?: string;
+  fromStats?: ChatTelemetryStats;
+  toStats?: ChatTelemetryStats;
 }
 
 export interface AddLineageLinkResult {
@@ -198,14 +208,17 @@ export function normalizeLineageStore(raw: unknown): LineageStore {
       const rec = node as Partial<ChatNode>;
       const now = Date.now();
       const note = normalizeNote(rec.note);
+      const nodeId = typeof rec.id === 'string' && rec.id ? rec.id : id;
+      const stats = normalizeChatTelemetryStats(rec.stats, nodeId);
       nodes[id] = {
-        id: typeof rec.id === 'string' && rec.id ? rec.id : id,
+        id: nodeId,
         title: typeof rec.title === 'string' ? rec.title : 'Untitled prompt',
         createdAt:
           typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) ? rec.createdAt : now,
         updatedAt:
           typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : now,
         ...(note ? { note } : {}),
+        ...(stats ? { stats } : {}),
       };
     }
   }
@@ -366,12 +379,16 @@ function upsertNode(
   id: string,
   rawTitle: string | undefined,
   now: number,
-  rawNote?: string
+  rawNote?: string,
+  incomingStats?: ChatTelemetryStats
 ): void {
   const trimmed = (rawTitle ?? '').trim();
   const isReal = !isPlaceholderTitle(trimmed, id);
   const existing = nodes[id];
   const nextNote = normalizeNote(rawNote);
+  const normalizedIncoming = incomingStats
+    ? normalizeChatTelemetryStats(incomingStats, id) ?? undefined
+    : undefined;
 
   if (existing) {
     const existingIsReal = !isPlaceholderTitle(existing.title, id);
@@ -381,11 +398,13 @@ function upsertNode(
         ? existing.title
         : existing.title || 'Untitled prompt';
     const resolvedNote = nextNote ?? existing.note;
+    const mergedStats = mergeChatTelemetryStats(existing.stats, normalizedIncoming) ?? undefined;
     nodes[id] = {
       ...existing,
       title: nextTitle,
       updatedAt: Math.max(existing.updatedAt, now),
       ...(resolvedNote ? { note: resolvedNote } : {}),
+      ...(mergedStats ? { stats: mergedStats } : {}),
     };
   } else {
     nodes[id] = {
@@ -394,6 +413,7 @@ function upsertNode(
       createdAt: now,
       updatedAt: now,
       ...(nextNote ? { note: nextNote } : {}),
+      ...(normalizedIncoming ? { stats: normalizedIncoming } : {}),
     };
   }
 }
@@ -415,8 +435,8 @@ export function addLineageLink(
 
   const now = params.createdAt ?? Date.now();
   const nextNodes: Record<string, ChatNode> = { ...store.nodes };
-  upsertNode(nextNodes, fromId, params.fromTitle, now);
-  upsertNode(nextNodes, toId, params.toTitle, now, params.note);
+  upsertNode(nextNodes, fromId, params.fromTitle, now, undefined, params.fromStats);
+  upsertNode(nextNodes, toId, params.toTitle, now, params.note, params.toStats);
 
   const existingIdx = store.edges.findIndex((e) => e.fromId === fromId && e.toId === toId);
   if (existingIdx !== -1) {
@@ -523,12 +543,38 @@ export function setNodeNote(graph: LineageStore, promptId: string, note: string)
     createdAt: existing.createdAt,
     updatedAt: existing.updatedAt,
     ...(trimmed ? { note: trimmed } : {}),
+    ...(existing.stats ? { stats: existing.stats } : {}),
   };
 
   return buildStore(
     {
       ...graph.nodes,
       [promptId]: updatedNode,
+    },
+    graph.edges,
+    graph.chainNames
+  );
+}
+
+export function stampNodeStats(
+  graph: LineageStore,
+  promptId: string,
+  stats: ChatTelemetryStats
+): LineageStore {
+  const existing = graph.nodes[promptId];
+  if (!existing) return graph;
+  const normalized = normalizeChatTelemetryStats(stats, promptId);
+  if (!normalized) return graph;
+  const merged = mergeChatTelemetryStats(existing.stats, normalized);
+  if (!merged) return graph;
+
+  return buildStore(
+    {
+      ...graph.nodes,
+      [promptId]: {
+        ...existing,
+        stats: merged,
+      },
     },
     graph.edges,
     graph.chainNames

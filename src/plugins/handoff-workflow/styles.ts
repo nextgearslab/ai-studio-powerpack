@@ -920,6 +920,13 @@ dialog.aispp-handoff-dialog[open] {
   flex-wrap: wrap;
 }
 
+.aispp-lineage-tl-stats {
+  font-size: 10px;
+  font-family: var(--aispp-mono);
+  color: var(--aispp-muted);
+  white-space: nowrap;
+}
+
 .aispp-lineage-tl-note {
   font-size: 11px;
   color: var(--aispp-muted);
@@ -1278,6 +1285,51 @@ dialog.aispp-lineage-dialog[open] {
   margin-bottom: 12px;
   border-bottom: 1px solid var(--aispp-border-soft);
   flex-wrap: wrap;
+}
+
+.aispp-lineage-summary-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--aispp-border-soft);
+}
+
+.aispp-lineage-node-stats {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.aispp-lineage-stat-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1.5px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--aispp-text);
+  font-family: var(--aispp-mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.aispp-lineage-stat-chip.is-cost {
+  background: rgba(129, 201, 149, 0.12);
+  border-color: rgba(129, 201, 149, 0.3);
+  color: var(--aispp-green);
+}
+
+.aispp-lineage-stat-chip.is-model {
+  background: rgba(138, 180, 248, 0.12);
+  border-color: rgba(138, 180, 248, 0.28);
+  color: var(--aispp-accent);
 }
 
 .aispp-lineage-canvas-head.is-editing {
