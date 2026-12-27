@@ -2236,8 +2236,19 @@ class UsageMeterController {
       document,
       'aispp:submit-attempt',
       (e) => {
-        const detail = (e as CustomEvent<{ modelId?: string }>).detail;
-        this.armGenerationAttempt(detail?.modelId);
+        const rawDetail = (e as CustomEvent<string | { modelId?: string }>).detail;
+        let modelId: string | undefined;
+        if (typeof rawDetail === 'string') {
+          try {
+            const parsed = JSON.parse(rawDetail) as { modelId?: unknown };
+            modelId = typeof parsed?.modelId === 'string' ? parsed.modelId : undefined;
+          } catch {
+            modelId = undefined;
+          }
+        } else if (rawDetail && typeof rawDetail === 'object') {
+          modelId = typeof rawDetail.modelId === 'string' ? rawDetail.modelId : undefined;
+        }
+        this.armGenerationAttempt(modelId);
       },
       true
     );

@@ -21,6 +21,6 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     include: ['tests/**/*.test.ts'],
-    exclude: ['reference/**', 'dist/**', 'node_modules/**'],
+    exclude: ['reference/**', 'dist/**', 'dist-firefox/**', 'node_modules/**'],
   },
 });

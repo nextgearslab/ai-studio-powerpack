@@ -84,9 +84,11 @@ import type {
 
 function notifyProgrammaticSubmit(source: 'programmatic' | 'rerun'): void {
   try {
+    // Serialize detail as a primitive JSON string so dispatching on Xray-wrapped
+    // `document` in Firefox never exposes cross-compartment objects.
     document.dispatchEvent(
       new CustomEvent('aispp:submit-attempt', {
-        detail: { source, modelId: readModelForMeter('unknown') },
+        detail: JSON.stringify({ source, modelId: readModelForMeter('unknown') }),
       })
     );
   } catch {

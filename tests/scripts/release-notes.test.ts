@@ -122,6 +122,31 @@ describe('scripts/release-notes', () => {
     expect(notes).toContain('**SHA-256:** `deadbeef`');
   });
 
+  it('builds dual-artifact Chrome + Firefox RELEASE_NOTES.md with both install guides and checksums', () => {
+    const notes = buildReleaseNotes({
+      version: '1.2.0',
+      prevTag: 'v1.1.0',
+      commits: ['abc1234 feat(build): add Firefox MV3 support'],
+      changelogMarkdown: SAMPLE_CHANGELOG,
+      zipFileName: 'ai-studio-powerpack-v1.2.0.zip',
+      zipSizeKb: '180.5',
+      zipSha256: 'chrome_sha_123',
+      firefoxZipFileName: 'ai-studio-powerpack-v1.2.0-firefox.zip',
+      firefoxZipSizeKb: '181.2',
+      firefoxZipSha256: 'firefox_sha_456',
+    });
+
+    expect(notes).toContain('## Quick Install (Chrome / Chromium)');
+    expect(notes).toContain('## Quick Install (Firefox MV3)');
+    expect(notes).toContain('about:debugging#/runtime/this-firefox');
+    expect(notes).toContain('Grant AI Studio Access');
+    expect(notes).toContain('`ai-studio-powerpack-v1.2.0.zip` (180.5 KB)');
+    expect(notes).toContain('**SHA-256:** `chrome_sha_123`');
+    expect(notes).toContain('`ai-studio-powerpack-v1.2.0-firefox.zip` (181.2 KB)');
+    expect(notes).toContain('**SHA-256:** `firefox_sha_456`');
+    expect(notes).toContain('`npm run build:all`');
+  });
+
   it('repo CHANGELOG.md contains a valid section matching package.json and public/manifest.json', () => {
     const pkg = JSON.parse(packageJsonRaw) as { version: string };
     const manifest = JSON.parse(manifestJsonRaw) as { version: string; permissions: string[] };

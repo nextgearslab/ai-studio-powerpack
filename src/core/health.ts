@@ -36,7 +36,7 @@ const PROMPT_ID_PATH_RE =
 const WINDOWS_USER_PATH_RE = /[A-Za-z]:\\Users\\[^\\\s"'`<>|]+(?:\\[^\s"'`<>|]*)?/gi;
 const WINDOWS_USER_FWD_PATH_RE = /[A-Za-z]:\/Users\/[^/\s"'`<>|]+(?:\/[^\s"'`<>|]*)?/gi;
 const POSIX_HOME_PATH_RE = /(?:\/Users\/|\/home\/)[^/\s"'`<>|]+(?:\/[^\s"'`<>|]*)?/g;
-const CHROME_EXT_ORIGIN_RE = /chrome-extension:\/\/[a-z]{32}\//gi;
+const EXT_ORIGIN_RE = /(?:chrome-extension:\/\/[a-z]{32}|moz-extension:\/\/[a-f0-9-]+)\//gi;
 
 /**
  * Strictly redacts PII, real prompt IDs, email addresses, and local user filesystem paths
@@ -50,7 +50,7 @@ export function sanitizeDiagnosticText(input: string | null | undefined): string
     .replace(WINDOWS_USER_PATH_RE, '<redacted-path>')
     .replace(WINDOWS_USER_FWD_PATH_RE, '<redacted-path>')
     .replace(POSIX_HOME_PATH_RE, '<redacted-path>')
-    .replace(CHROME_EXT_ORIGIN_RE, 'ext://');
+    .replace(EXT_ORIGIN_RE, 'ext://');
 }
 
 export function formatDiagnosticError(err: unknown): { message: string; details?: string } {

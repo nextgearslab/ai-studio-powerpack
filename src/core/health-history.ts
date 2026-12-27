@@ -14,7 +14,7 @@ const WINDOWS_USER_PATH_RE = /[A-Za-z]:\\Users\\[^\\\s"'`<>|]+(?:\\[^\s"'`<>|]*)
 const WINDOWS_USER_FWD_PATH_RE = /[A-Za-z]:\/Users\/[^/\s"'`<>|]+(?:\/[^\s"'`<>|]*)?/gi;
 const WINDOWS_ABS_PATH_RE = /[A-Za-z]:\\(?:[^\\\s"'`<>|]+\\)+[^\s"'`<>|]*/g;
 const POSIX_HOME_PATH_RE = /(?:\/Users\/|\/home\/)[^/\s"'`<>|]+(?:\/[^\s"'`<>|]*)?/g;
-const CHROME_EXT_ORIGIN_RE = /chrome-extension:\/\/[a-z]{32}\//gi;
+const EXT_ORIGIN_RE = /(?:chrome-extension:\/\/[a-z]{32}|moz-extension:\/\/[a-f0-9-]+)\//gi;
 const LONG_QUOTED_TEXT_RE = /(["'`])[^"'`\n]{120,}\1/g;
 
 const STATIC_PROMPT_SEGMENTS = new Set([
@@ -54,7 +54,7 @@ export function scrubHealthText(
     .replace(WINDOWS_USER_FWD_PATH_RE, '<redacted-path>')
     .replace(WINDOWS_ABS_PATH_RE, '<redacted-path>')
     .replace(POSIX_HOME_PATH_RE, '<redacted-path>')
-    .replace(CHROME_EXT_ORIGIN_RE, 'ext://')
+    .replace(EXT_ORIGIN_RE, 'ext://')
     .replace(LONG_QUOTED_TEXT_RE, '"<redacted-text>"');
 
   if (preserveNewlines) {

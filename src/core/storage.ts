@@ -31,8 +31,13 @@ function isContextValid(): boolean {
 }
 
 function isContextInvalidatedError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
-  return msg.includes('Extension context invalidated');
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  return (
+    msg.includes('extension context invalidated') ||
+    msg.includes("can't access dead object") ||
+    msg.includes('context is inactive') ||
+    msg.includes("actor 'conduits' destroyed")
+  );
 }
 
 function createChromeLocalBackend(): StorageBackend {

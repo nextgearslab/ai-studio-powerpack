@@ -146,10 +146,26 @@ const VOICE_CSS = `
 }
 `;
 
+function getSpeechSynthesisSafe(): SpeechSynthesis | null {
+  try {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+    return window.speechSynthesis || null;
+  } catch {
+    return null;
+  }
+}
+
 function getVoiceOptions(): SelectOption[] {
   const opts: SelectOption[] = [{ value: '', label: 'Auto (Best English)' }];
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return opts;
-  const voices = [...(window.speechSynthesis.getVoices() || [])].sort((a, b) => {
+  const synth = getSpeechSynthesisSafe();
+  if (!synth) return opts;
+  let rawVoices: SpeechSynthesisVoice[] = [];
+  try {
+    rawVoices = synth.getVoices() || [];
+  } catch {
+    rawVoices = [];
+  }
+  const voices = [...rawVoices].sort((a, b) => {
     const aEn = /^en/i.test(a.lang) ? 0 : 1;
     const bEn = /^en/i.test(b.lang) ? 0 : 1;
     if (aEn !== bEn) return aEn - bEn;
@@ -204,10 +220,25 @@ class VoiceChatController {
     this.buildFloatingBar();
     this.loadVoices();
 
-    if ('speechSynthesis' in window) {
-      ctx.timers.addEventListener(window.speechSynthesis, 'voiceschanged', () => {
-        this.loadVoices();
-      });
+    const synth = getSpeechSynthesisSafe();
+    if (synth && typeof synth.addEventListener === 'function') {
+      try {
+        ctx.timers.addEventListener(synth, 'voiceschanged', () => {
+          this.loadVoices();
+        });
+      } catch {
+        // Ignore browsers where SpeechSynthesis lacks EventTarget support
+      }
+    }
+    // Retry voice loading on browsers (e.g. Firefox) where voices populate asynchronously after boot
+    if (this.availableVoices.length === 0 && synth) {
+      for (const delayMs of [350, 1200]) {
+        ctx.timers.setTimeout(() => {
+          if (this.availableVoices.length === 0) {
+            this.loadVoices();
+          }
+        }, delayMs);
+      }
     }
 
     // Replace legacy URL polling with shared route:change event
@@ -375,8 +406,13 @@ class VoiceChatController {
   }
 
   private loadVoices(): void {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    this.availableVoices = window.speechSynthesis.getVoices() || [];
+    const synth = getSpeechSynthesisSafe();
+    if (!synth) return;
+    try {
+      this.availableVoices = synth.getVoices() || [];
+    } catch {
+      this.availableVoices = [];
+    }
     this.populateVoiceSelect();
   }
 
@@ -385,9 +421,7 @@ class VoiceChatController {
     this.ttsQueue = [];
     this.ttsActive = false;
     try {
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
+      getSpeechSynthesisSafe()?.cancel();
     } catch {}
     if (this.state === 'SPEAKING') {
       this.state = 'IDLE';
@@ -409,7 +443,8 @@ class VoiceChatController {
   }
 
   private speakText(text: string): void {
-    if (!text || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const synth = getSpeechSynthesisSafe();
+    if (!text || !synth || typeof SpeechSynthesisUtterance !== 'function') return;
     this.stopSpeaking(false);
     this.lastSpokenText = text;
     this.ttsCancelledManually = false;
@@ -424,6 +459,14 @@ class VoiceChatController {
 
   private speakNextChunk(): void {
     if (!this.ttsActive || this.ttsCancelledManually || !this.ctx) return;
+    const synth = getSpeechSynthesisSafe();
+    if (!synth || typeof SpeechSynthesisUtterance !== 'function') {
+      this.ttsActive = false;
+      this.ttsQueue = [];
+      this.state = 'IDLE';
+      this.updateStatusUI();
+      return;
+    }
     if (this.ttsQueue.length === 0) {
       this.ttsActive = false;
       this.state = 'IDLE';
@@ -434,22 +477,33 @@ class VoiceChatController {
 
     const chunk = this.ttsQueue.shift();
     if (!chunk) return;
-    const utter = new SpeechSynthesisUtterance(chunk);
-    if (!this.availableVoices.length) {
-      this.availableVoices = window.speechSynthesis.getVoices() || [];
+    try {
+      const utter = new SpeechSynthesisUtterance(chunk);
+      if (!this.availableVoices.length) {
+        try {
+          this.availableVoices = synth.getVoices() || [];
+        } catch {
+          this.availableVoices = [];
+        }
+      }
+      const voice = pickPreferredVoice(this.availableVoices, this.settings.voiceName);
+      if (voice) utter.voice = voice;
+      utter.rate = this.settings.rate;
+
+      utter.onend = () => {
+        if (this.ttsActive && !this.ttsCancelledManually) this.speakNextChunk();
+      };
+      utter.onerror = (e) => {
+        if (e.error !== 'interrupted' && e.error !== 'canceled') this.speakNextChunk();
+      };
+
+      synth.speak(utter);
+    } catch {
+      this.ttsActive = false;
+      this.ttsQueue = [];
+      this.state = 'IDLE';
+      this.updateStatusUI();
     }
-    const voice = pickPreferredVoice(this.availableVoices, this.settings.voiceName);
-    if (voice) utter.voice = voice;
-    utter.rate = this.settings.rate;
-
-    utter.onend = () => {
-      if (this.ttsActive && !this.ttsCancelledManually) this.speakNextChunk();
-    };
-    utter.onerror = (e) => {
-      if (e.error !== 'interrupted' && e.error !== 'canceled') this.speakNextChunk();
-    };
-
-    window.speechSynthesis.speak(utter);
   }
 
   private onSpeechFinishedNaturally(): void {

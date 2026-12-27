@@ -24,6 +24,17 @@ export const CORE_SHADOW_CSS = `
   box-sizing: border-box;
 }
 
+/* Standard thin scrollbars for Firefox & Chromium Shadow DOM containers */
+.aispp-quick-body,
+.aispp-drawer-body,
+.aispp-backup-body,
+.aispp-health-body,
+.aispp-health-snapshot-pre,
+.aispp-cmd-list {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+
 /* Shared Toast Stack */
 .aispp-toast-wrap {
   position: fixed;

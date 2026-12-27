@@ -17,6 +17,8 @@
   "scripts": {
     "dev": "node scripts/build.mjs --watch",
     "build": "node scripts/build.mjs",
+    "build:firefox": "node scripts/build.mjs --target=firefox",
+    "build:all": "node scripts/build.mjs --target=all",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "generate-icons": "node scripts/generate-icons.mjs",

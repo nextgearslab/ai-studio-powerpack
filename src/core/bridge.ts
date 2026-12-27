@@ -16,6 +16,7 @@ import {
 } from './types';
 
 const CHANNEL_TAG = 'aispp-bridge-v1';
+const WIRE_PREFIX = `${CHANNEL_TAG}:`;
 const MAX_EARLY_QUEUE = 100;
 
 export const STALE_TAB_BLOCKED_ERROR_NAME = 'StaleTabBlockedError';
@@ -100,11 +101,62 @@ interface WireEnvelope<TDir extends 'main->iso' | 'iso->main', TMsg> {
   msg: TMsg;
 }
 
-function isValidBridgeEvent(event: MessageEvent): boolean {
-  if (event.source !== window) return false;
-  if (event.origin !== window.location.origin) return false;
-  const data = event.data as Partial<WireEnvelope<'main->iso' | 'iso->main', unknown>> | null;
-  return Boolean(data && typeof data === 'object' && data.__channel === CHANNEL_TAG);
+/**
+ * Serializes a cross-world bridge envelope to a primitive JSON string so
+ * `window.postMessage` never leaks cross-compartment object references or
+ * triggers Firefox Xray wrapper property-access errors.
+ */
+export function serializeBridgeEnvelope<
+  TDir extends 'main->iso' | 'iso->main',
+  TMsg,
+>(dir: TDir, msg: TMsg): string {
+  const envelope: WireEnvelope<TDir, TMsg> = {
+    __channel: CHANNEL_TAG,
+    dir,
+    msg,
+  };
+  return `${WIRE_PREFIX}${JSON.stringify(envelope)}`;
+}
+
+/**
+ * Parses an incoming bridge message into a fresh local-compartment envelope.
+ * Accepts both the primitive string wire format and legacy plain-object envelopes.
+ */
+export function deserializeBridgeEnvelope(
+  data: unknown
+): WireEnvelope<'main->iso' | 'iso->main', unknown> | null {
+  let candidate: unknown = null;
+
+  if (typeof data === 'string') {
+    if (!data.startsWith(WIRE_PREFIX)) return null;
+    try {
+      candidate = JSON.parse(data.slice(WIRE_PREFIX.length));
+    } catch {
+      return null;
+    }
+  } else if (data && typeof data === 'object') {
+    const rec = data as Partial<WireEnvelope<'main->iso' | 'iso->main', unknown>>;
+    if (rec.__channel !== CHANNEL_TAG) return null;
+    try {
+      candidate = JSON.parse(JSON.stringify(rec));
+    } catch {
+      return null;
+    }
+  } else {
+    return null;
+  }
+
+  if (!candidate || typeof candidate !== 'object') return null;
+  const env = candidate as Partial<WireEnvelope<'main->iso' | 'iso->main', unknown>>;
+  if (env.__channel !== CHANNEL_TAG) return null;
+  if (env.dir !== 'main->iso' && env.dir !== 'iso->main') return null;
+  if (!env.msg || typeof env.msg !== 'object') return null;
+
+  return {
+    __channel: CHANNEL_TAG,
+    dir: env.dir,
+    msg: env.msg,
+  };
 }
 
 /**
@@ -135,10 +187,10 @@ export class MainBridgeHost {
 
     window.addEventListener('message', (event) => {
       if (event.source !== window || event.origin !== window.location.origin) return;
-      if (isValidBridgeEvent(event)) {
-        const env = event.data as WireEnvelope<'iso->main', IsoToMainMessage>;
-        if (env.dir !== 'iso->main' || !env.msg) return;
-        this.handleIsoMessage(env.msg);
+      const env = deserializeBridgeEnvelope(event.data);
+      if (env) {
+        if (env.dir !== 'iso->main') return;
+        this.handleIsoMessage(env.msg as IsoToMainMessage);
         return;
       }
       const raw = event.data as Partial<DirectStaleLockMessage> | null;
@@ -170,12 +222,10 @@ export class MainBridgeHost {
 
   private postRaw(msg: MainToIsoMessage): void {
     try {
-      const envelope: WireEnvelope<'main->iso', MainToIsoMessage> = {
-        __channel: CHANNEL_TAG,
-        dir: 'main->iso',
-        msg,
-      };
-      window.postMessage(envelope, window.location.origin);
+      window.postMessage(
+        serializeBridgeEnvelope('main->iso', msg),
+        window.location.origin
+      );
     } catch {
       // Ignore postMessage errors during teardown
     }
@@ -234,10 +284,10 @@ export class IsolatedBridgeClient implements MainBridgeClient {
     this.bus = bus;
     this.listener = (event: MessageEvent) => {
       if (event.source !== window || event.origin !== window.location.origin) return;
-      if (isValidBridgeEvent(event)) {
-        const env = event.data as WireEnvelope<'main->iso', MainToIsoMessage>;
-        if (env.dir !== 'main->iso' || !env.msg) return;
-        this.dispatchToBus(env.msg);
+      const env = deserializeBridgeEnvelope(event.data);
+      if (env) {
+        if (env.dir !== 'main->iso') return;
+        this.dispatchToBus(env.msg as MainToIsoMessage);
         return;
       }
       const raw = event.data as Partial<DirectStaleBlockedMessage> | null;
@@ -306,12 +356,10 @@ export class IsolatedBridgeClient implements MainBridgeClient {
 
   private post(msg: IsoToMainMessage): void {
     try {
-      const envelope: WireEnvelope<'iso->main', IsoToMainMessage> = {
-        __channel: CHANNEL_TAG,
-        dir: 'iso->main',
-        msg,
-      };
-      window.postMessage(envelope, window.location.origin);
+      window.postMessage(
+        serializeBridgeEnvelope('iso->main', msg),
+        window.location.origin
+      );
     } catch {
       // Ignore postMessage failures
     }

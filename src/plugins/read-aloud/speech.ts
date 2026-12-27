@@ -938,7 +938,13 @@ export class SpeechEngine {
     utter.onend = finishPreview;
     utter.onerror = finishPreview;
 
-    this.synth.speak(utter);
+    try {
+      this.synth.speak(utter);
+    } catch {
+      this.previewing = false;
+      this.emitState();
+      return false;
+    }
     this.emitState();
     return true;
   }
@@ -1185,7 +1191,12 @@ export class SpeechEngine {
       }
     };
 
-    this.synth.speak(utter);
+    try {
+      this.synth.speak(utter);
+    } catch {
+      this.resetPlaybackToIdle();
+      this.emitState();
+    }
   }
 
   private stopPreviewInternal(emit: boolean): void {

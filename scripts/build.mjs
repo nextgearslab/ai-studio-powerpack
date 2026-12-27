@@ -2,10 +2,16 @@ import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { build } from 'vite';
+import {
+  getTargetOutDirName,
+  parseBuildTargets,
+  transformManifest,
+} from './manifest-transform.mjs';
 
-const isWatch = process.argv.includes('--watch');
+const args = process.argv.slice(2);
+const isWatch = args.includes('--watch');
+const targets = parseBuildTargets(args);
 const rootDir = process.cwd();
-const distDir = path.join(rootDir, 'dist');
 
 function getBuildMeta() {
   let commit = 'unknown';
@@ -38,11 +44,23 @@ function copyDirRecursive(src, dest) {
   }
 }
 
-function copyStaticAssets() {
-  fs.mkdirSync(distDir, { recursive: true });
-  copyDirRecursive(path.join(rootDir, 'public'), distDir);
+function writeTargetManifest(outDir, target) {
+  const srcManifestPath = path.join(rootDir, 'public', 'manifest.json');
+  const baseManifest = JSON.parse(fs.readFileSync(srcManifestPath, 'utf8'));
+  const transformed = transformManifest(baseManifest, target);
+  fs.writeFileSync(
+    path.join(outDir, 'manifest.json'),
+    `${JSON.stringify(transformed, null, 2)}\n`,
+    'utf8'
+  );
+}
 
-  const popupOut = path.join(distDir, 'popup');
+function copyStaticAssets(outDir, target) {
+  fs.mkdirSync(outDir, { recursive: true });
+  copyDirRecursive(path.join(rootDir, 'public'), outDir);
+  writeTargetManifest(outDir, target);
+
+  const popupOut = path.join(outDir, 'popup');
   fs.mkdirSync(popupOut, { recursive: true });
   for (const file of ['popup.html', 'popup.css']) {
     const src = path.join(rootDir, 'src', 'popup', file);
@@ -52,28 +70,30 @@ function copyStaticAssets() {
   }
 }
 
-const entries = [
-  {
-    name: 'AISPPMainWorld',
-    entry: path.join(rootDir, 'src', 'entry', 'main-world.ts'),
-    outFile: 'main-world.js',
-    outDir: distDir,
-  },
-  {
-    name: 'AISPPContent',
-    entry: path.join(rootDir, 'src', 'entry', 'content.ts'),
-    outFile: 'content.js',
-    outDir: distDir,
-  },
-  {
-    name: 'AISPPPopup',
-    entry: path.join(rootDir, 'src', 'popup', 'popup.ts'),
-    outFile: 'popup.js',
-    outDir: path.join(distDir, 'popup'),
-  },
-];
+function getEntries(outDir) {
+  return [
+    {
+      name: 'AISPPMainWorld',
+      entry: path.join(rootDir, 'src', 'entry', 'main-world.ts'),
+      outFile: 'main-world.js',
+      outDir,
+    },
+    {
+      name: 'AISPPContent',
+      entry: path.join(rootDir, 'src', 'entry', 'content.ts'),
+      outFile: 'content.js',
+      outDir,
+    },
+    {
+      name: 'AISPPPopup',
+      entry: path.join(rootDir, 'src', 'popup', 'popup.ts'),
+      outFile: 'popup.js',
+      outDir: path.join(outDir, 'popup'),
+    },
+  ];
+}
 
-function createViteConfig(target, buildMeta) {
+function createViteConfig(entryTarget, buildMeta) {
   return {
     configFile: false,
     root: rootDir,
@@ -85,17 +105,17 @@ function createViteConfig(target, buildMeta) {
       __AISPP_BUILD_TIME__: JSON.stringify(buildMeta.builtAt),
     },
     build: {
-      outDir: target.outDir,
+      outDir: entryTarget.outDir,
       emptyOutDir: false,
       sourcemap: isWatch ? 'inline' : false,
       minify: isWatch ? false : 'esbuild',
       target: 'es2022',
-      watch: isWatch ? { exclude: ['dist/**', 'release/**', 'tests/**'] } : null,
+      watch: isWatch ? { exclude: ['dist/**', 'dist-firefox/**', 'release/**', 'tests/**'] } : null,
       lib: {
-        entry: target.entry,
-        name: target.name,
+        entry: entryTarget.entry,
+        name: entryTarget.name,
         formats: ['iife'],
-        fileName: () => target.outFile,
+        fileName: () => entryTarget.outFile,
       },
       rollupOptions: {
         output: {
@@ -109,17 +129,28 @@ function createViteConfig(target, buildMeta) {
 
 async function run() {
   const buildMeta = getBuildMeta();
-  fs.rmSync(distDir, { recursive: true, force: true });
-  copyStaticAssets();
+  const targetDirs = targets.map((target) => {
+    const dirName = getTargetOutDirName(target);
+    return {
+      target,
+      dirName,
+      outDir: path.join(rootDir, dirName),
+    };
+  });
 
   if (isWatch) {
+    const labelList = targetDirs.map((t) => `${t.dirName}/`).join(', ');
     console.log(
-      `[AI Studio Powerpack] Starting Vite watch build (${buildMeta.commit}) -> dist/ ...`
+      `[AI Studio Powerpack] Starting Vite watch build (${buildMeta.commit}) -> ${labelList} ...`
     );
     const watchers = [];
-    for (const target of entries) {
-      const watcher = await build(createViteConfig(target, buildMeta));
-      watchers.push(watcher);
+    for (const { target, outDir } of targetDirs) {
+      fs.rmSync(outDir, { recursive: true, force: true });
+      copyStaticAssets(outDir, target);
+      for (const entryTarget of getEntries(outDir)) {
+        const watcher = await build(createViteConfig(entryTarget, buildMeta));
+        watchers.push(watcher);
+      }
     }
 
     const staticDirs = [
@@ -132,7 +163,9 @@ async function run() {
         if (!filename) return;
         if (filename.endsWith('.ts')) return;
         try {
-          copyStaticAssets();
+          for (const { target, outDir } of targetDirs) {
+            copyStaticAssets(outDir, target);
+          }
           console.log(`[AI Studio Powerpack] Synced static asset: ${filename}`);
         } catch (err) {
           console.warn('[AI Studio Powerpack] Failed syncing static asset:', err);
@@ -148,16 +181,28 @@ async function run() {
     };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
-    console.log('[AI Studio Powerpack] Watching for changes. Load dist/ via chrome://extensions -> Load unpacked.');
-  } else {
-    const start = Date.now();
-    for (const target of entries) {
-      await build(createViteConfig(target, buildMeta));
+    if (targets.includes('firefox') && !targets.includes('chrome')) {
+      console.log(
+        '[AI Studio Powerpack] Watching for changes. Load dist-firefox/manifest.json via about:debugging.'
+      );
+    } else {
+      console.log(
+        '[AI Studio Powerpack] Watching for changes. Load dist/ via chrome://extensions -> Load unpacked.'
+      );
     }
-    copyStaticAssets();
-    console.log(
-      `[AI Studio Powerpack] Built dist/ (${buildMeta.commit}) cleanly in ${Date.now() - start}ms.`
-    );
+  } else {
+    for (const { target, dirName, outDir } of targetDirs) {
+      const start = Date.now();
+      fs.rmSync(outDir, { recursive: true, force: true });
+      copyStaticAssets(outDir, target);
+      for (const entryTarget of getEntries(outDir)) {
+        await build(createViteConfig(entryTarget, buildMeta));
+      }
+      copyStaticAssets(outDir, target);
+      console.log(
+        `[AI Studio Powerpack] Built ${dirName}/ (${target}, ${buildMeta.commit}) cleanly in ${Date.now() - start}ms.`
+      );
+    }
   }
 }
 

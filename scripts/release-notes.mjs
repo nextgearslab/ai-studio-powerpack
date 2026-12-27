@@ -171,9 +171,35 @@ export function buildReleaseNotes({
   zipFileName,
   zipSizeKb,
   zipSha256,
+  firefoxZipFileName,
+  firefoxZipSizeKb,
+  firefoxZipSha256,
 }) {
   const versionTag = `v${String(version).replace(/^v/i, '')}`;
   const body = buildReleaseBody({ version, prevTag, commits, changelogMarkdown });
+  const hasFirefox = Boolean(firefoxZipFileName && firefoxZipSha256);
+
+  const firefoxInstallSection = hasFirefox
+    ? `
+## Quick Install (Firefox MV3)
+
+1. Download **\`${firefoxZipFileName}\`** from the release assets below and unzip it to a local folder.
+2. Open \`about:debugging#/runtime/this-firefox\`, click **Load Temporary Add-on…**, and select the unzipped \`manifest.json\`.
+3. Click the **AI Studio Powerpack** toolbar icon and click **Grant AI Studio Access** to enable \`https://aistudio.google.com/*\` (Firefox MV3 requires explicit host-permission approval), then reload any open AI Studio tab.
+`
+    : '';
+
+  const buildVerifyLine = hasFirefox
+    ? '- `npm run build:all` — Passed (Chrome + Firefox Manifest V3, `storage`-only permission, zero external network calls)'
+    : '- `npm run build` — Passed (Manifest V3, `storage`-only permission, zero external network calls)';
+
+  const checksumLines = hasFirefox
+    ? `- **Chrome / Chromium Archive:** \`${zipFileName}\` (${zipSizeKb} KB)
+  - **SHA-256:** \`${zipSha256}\`
+- **Firefox (MV3) Archive:** \`${firefoxZipFileName}\` (${firefoxZipSizeKb} KB)
+  - **SHA-256:** \`${firefoxZipSha256}\``
+    : `- **Archive:** \`${zipFileName}\` (${zipSizeKb} KB)
+- **SHA-256:** \`${zipSha256}\``;
 
   return `# AI Studio Powerpack ${versionTag}
 
@@ -184,13 +210,12 @@ ${body}
 1. Download **\`${zipFileName}\`** from the release assets below and unzip it to a local folder.
 2. Open \`chrome://extensions\` and enable **Developer mode** (top-right).
 3. Click **Load unpacked** and select the unzipped folder containing \`manifest.json\`.
-
-## Verification & Checksum
+${firefoxInstallSection}
+## Verification & Checksums
 
 - \`npm run typecheck\` — Passed
 - \`npm run test\` — Passed
-- \`npm run build\` — Passed (Manifest V3, \`storage\`-only permission, zero external network calls)
-- **Archive:** \`${zipFileName}\` (${zipSizeKb} KB)
-- **SHA-256:** \`${zipSha256}\`
+${buildVerifyLine}
+${checksumLines}
 `;
 }

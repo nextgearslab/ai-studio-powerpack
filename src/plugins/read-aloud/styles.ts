@@ -99,6 +99,20 @@ export const READ_ALOUD_CSS = `
   transform: scale(1.16);
 }
 
+.aispp-ra-scrub-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--aispp-accent);
+  border: 2px solid #1a1b20;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  transition: transform 0.12s ease;
+}
+
+.aispp-ra-scrub-slider:hover::-moz-range-thumb {
+  transform: scale(1.16);
+}
+
 .aispp-ra-scrub-slider:disabled {
   opacity: 0.4;
   cursor: not-allowed;

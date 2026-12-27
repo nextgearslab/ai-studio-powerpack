@@ -77,14 +77,28 @@ npm run build
 
 Load the generated `dist/` directory via `chrome://extensions` → **Developer mode** → **Load unpacked**.
 
+### Firefox (MV3)
+
+Requires **Firefox 140+**.
+
+```bash
+npm run build:firefox
+```
+
+1. Open `about:debugging#/runtime/this-firefox` in Firefox.
+2. Click **Load Temporary Add-on…** and select `dist-firefox/manifest.json` (or unzip `ai-studio-powerpack-vX.Y.Z-firefox.zip` from Releases and select its `manifest.json`).
+3. Because Firefox MV3 treats `host_permissions` as user-granted, click the **AI Studio Powerpack** toolbar icon and click **Grant AI Studio Access** to enable `https://aistudio.google.com/*`, then reload any open AI Studio tab.
+
 ### Development & Verification Scripts
 
 ```bash
-npm run dev        # Vite watch build -> dist/ with inline sourcemaps
-npm run typecheck  # TypeScript strict check (tsc --noEmit)
-npm run test       # Vitest unit & jsdom integration test suite
-npm run build      # Production minified IIFE bundles -> dist/
-npm run release    # Verify + build + zip dist/ + generate RELEASE_NOTES.md
+npm run dev            # Vite watch build -> dist/ with inline sourcemaps
+npm run typecheck      # TypeScript strict check (tsc --noEmit)
+npm run test           # Vitest unit & jsdom integration test suite
+npm run build          # Production Chrome MV3 bundle -> dist/
+npm run build:firefox  # Production Firefox MV3 bundle -> dist-firefox/
+npm run build:all      # Build both Chrome (dist/) and Firefox (dist-firefox/)
+npm run release        # Verify + build both + zip Chrome & Firefox + generate RELEASE_NOTES.md
 ```
 
 ---

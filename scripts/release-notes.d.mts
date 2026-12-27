@@ -15,6 +15,9 @@ export interface ReleaseNotesOptions extends ReleaseBodyOptions {
   zipFileName: string;
   zipSizeKb: string;
   zipSha256: string;
+  firefoxZipFileName?: string;
+  firefoxZipSizeKb?: string;
+  firefoxZipSha256?: string;
 }
 
 export function extractChangelogSection(

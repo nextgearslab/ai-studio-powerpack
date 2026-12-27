@@ -15,5 +15,5 @@
     "noEmit": true
   },
   "include": ["src", "tests"],
-  "exclude": ["dist", "node_modules"]
+  "exclude": ["dist", "dist-firefox", "node_modules"]
 }

@@ -5,7 +5,8 @@ import path from 'node:path';
 import { buildReleaseNotes } from './release-notes.mjs';
 
 const rootDir = process.cwd();
-const distDir = path.join(rootDir, 'dist');
+const chromeDistDir = path.join(rootDir, 'dist');
+const firefoxDistDir = path.join(rootDir, 'dist-firefox');
 const releaseBaseDir = path.join(rootDir, 'release');
 
 function runStep(label, command, args, options = {}) {
@@ -54,18 +55,22 @@ function sha256File(filePath) {
   return hash.digest('hex');
 }
 
-function createZipFromDist(zipPath) {
+function createZipFromDir(sourceDir, zipPath) {
   if (process.platform === 'win32') {
     const psScript = [
       "$ErrorActionPreference = 'Stop'",
       "$ProgressPreference = 'SilentlyContinue'",
-      `Compress-Archive -Path '${distDir.replace(/'/g, "''")}\\*' -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`,
+      `Compress-Archive -Path '${sourceDir.replace(/'/g, "''")}\\*' -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`,
     ].join('; ');
-    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
-      cwd: rootDir,
-      stdio: 'inherit',
-      shell: false,
-    });
+    const result = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      {
+        cwd: rootDir,
+        stdio: 'inherit',
+        shell: false,
+      }
+    );
     if (result.error || result.status !== 0) {
       throw new Error(`PowerShell Compress-Archive failed (exit ${result.status ?? 'error'}).`);
     }
@@ -73,12 +78,14 @@ function createZipFromDist(zipPath) {
   }
 
   const result = spawnSync('zip', ['-r', '-q', zipPath, '.'], {
-    cwd: distDir,
+    cwd: sourceDir,
     stdio: 'inherit',
     shell: false,
   });
   if (result.error || result.status !== 0) {
-    throw new Error(`zip command failed (exit ${result.status ?? 'error'}). Ensure 'zip' is installed.`);
+    throw new Error(
+      `zip command failed (exit ${result.status ?? 'error'}). Ensure 'zip' is installed.`
+    );
   }
 }
 
@@ -112,15 +119,16 @@ function readChangelogIfPresent() {
 }
 
 function main() {
-  // 1. Run full verification & production build
+  // 1. Run full verification & dual-target production build (Chrome + Firefox)
   runStep('Typechecking (npm run typecheck)', 'npm', ['run', 'typecheck']);
   runStep('Running tests (npm run test)', 'npm', ['run', 'test']);
-  runStep('Building extension (npm run build)', 'npm', ['run', 'build']);
+  runStep('Building Chrome & Firefox extensions (npm run build:all)', 'npm', ['run', 'build:all']);
 
-  // 2. Read & verify version consistency across public/manifest.json, package.json, and dist/manifest.json
+  // 2. Read & verify version + manifest invariants across public, Chrome dist, and Firefox dist
   const manifest = readJson(path.join(rootDir, 'public', 'manifest.json'));
   const pkg = readJson(path.join(rootDir, 'package.json'));
-  const distManifestPath = path.join(distDir, 'manifest.json');
+  const chromeManifestPath = path.join(chromeDistDir, 'manifest.json');
+  const firefoxManifestPath = path.join(firefoxDistDir, 'manifest.json');
 
   if (!manifest.version || typeof manifest.version !== 'string') {
     throw new Error('public/manifest.json is missing a valid "version" string.');
@@ -130,38 +138,68 @@ function main() {
       `Version mismatch: public/manifest.json has "${manifest.version}" but package.json has "${pkg.version}".`
     );
   }
-  if (!fs.existsSync(distManifestPath)) {
+  if (!fs.existsSync(chromeManifestPath)) {
     throw new Error('dist/manifest.json not found after build.');
   }
-  const distManifest = readJson(distManifestPath);
-  if (distManifest.version !== manifest.version) {
+  if (!fs.existsSync(firefoxManifestPath)) {
+    throw new Error('dist-firefox/manifest.json not found after build.');
+  }
+
+  const chromeManifest = readJson(chromeManifestPath);
+  if (chromeManifest.version !== manifest.version) {
     throw new Error(
-      `Version mismatch: dist/manifest.json has "${distManifest.version}" but public/manifest.json has "${manifest.version}".`
+      `Version mismatch: dist/manifest.json has "${chromeManifest.version}" but public/manifest.json has "${manifest.version}".`
     );
+  }
+  if ('browser_specific_settings' in chromeManifest) {
+    throw new Error('dist/manifest.json (Chrome) must not include browser_specific_settings.');
+  }
+
+  const firefoxManifest = readJson(firefoxManifestPath);
+  if (firefoxManifest.version !== manifest.version) {
+    throw new Error(
+      `Version mismatch: dist-firefox/manifest.json has "${firefoxManifest.version}" but public/manifest.json has "${manifest.version}".`
+    );
+  }
+  if (!firefoxManifest.browser_specific_settings?.gecko?.id) {
+    throw new Error('dist-firefox/manifest.json is missing browser_specific_settings.gecko.id.');
   }
 
   const version = manifest.version;
   const versionTag = `v${version}`;
   const releaseDir = path.join(releaseBaseDir, versionTag);
-  const zipFileName = `ai-studio-powerpack-${versionTag}.zip`;
-  const zipPath = path.join(releaseDir, zipFileName);
+  const chromeZipFileName = `ai-studio-powerpack-${versionTag}.zip`;
+  const firefoxZipFileName = `ai-studio-powerpack-${versionTag}-firefox.zip`;
+  const chromeZipPath = path.join(releaseDir, chromeZipFileName);
+  const firefoxZipPath = path.join(releaseDir, firefoxZipFileName);
   const notesPath = path.join(releaseDir, 'RELEASE_NOTES.md');
 
   // 3. Cleanly recreate release/v<version>/
   fs.rmSync(releaseDir, { recursive: true, force: true });
   fs.mkdirSync(releaseDir, { recursive: true });
 
-  // 4. Zip dist/ with manifest.json at archive root
-  console.log(`\n[release] Packaging dist/ -> release/${versionTag}/${zipFileName}...`);
-  createZipFromDist(zipPath);
-
-  if (!fs.existsSync(zipPath)) {
-    throw new Error(`Expected zip file was not created at ${zipPath}`);
+  // 4. Zip dist/ (Chrome) and dist-firefox/ (Firefox) with manifest.json at archive root
+  console.log(`\n[release] Packaging dist/ -> release/${versionTag}/${chromeZipFileName}...`);
+  createZipFromDir(chromeDistDir, chromeZipPath);
+  if (!fs.existsSync(chromeZipPath)) {
+    throw new Error(`Expected Chrome zip file was not created at ${chromeZipPath}`);
   }
 
-  const zipStats = fs.statSync(zipPath);
-  const zipSha256 = sha256File(zipPath);
-  const zipSizeKb = (zipStats.size / 1024).toFixed(1);
+  console.log(
+    `\n[release] Packaging dist-firefox/ -> release/${versionTag}/${firefoxZipFileName}...`
+  );
+  createZipFromDir(firefoxDistDir, firefoxZipPath);
+  if (!fs.existsSync(firefoxZipPath)) {
+    throw new Error(`Expected Firefox zip file was not created at ${firefoxZipPath}`);
+  }
+
+  const chromeStats = fs.statSync(chromeZipPath);
+  const chromeSha256 = sha256File(chromeZipPath);
+  const chromeSizeKb = (chromeStats.size / 1024).toFixed(1);
+
+  const firefoxStats = fs.statSync(firefoxZipPath);
+  const firefoxSha256 = sha256File(firefoxZipPath);
+  const firefoxSizeKb = (firefoxStats.size / 1024).toFixed(1);
 
   // 5. Generate release/v<version>/RELEASE_NOTES.md
   const prevTag = getPreviousVersionTag(version);
@@ -173,18 +211,23 @@ function main() {
     prevTag,
     commits,
     changelogMarkdown,
-    zipFileName,
-    zipSizeKb,
-    zipSha256,
+    zipFileName: chromeZipFileName,
+    zipSizeKb: chromeSizeKb,
+    zipSha256: chromeSha256,
+    firefoxZipFileName,
+    firefoxZipSizeKb: firefoxSizeKb,
+    firefoxZipSha256: firefoxSha256,
   });
 
   fs.writeFileSync(notesPath, releaseNotes, 'utf8');
 
-  // 6. Print exact output file paths
-  console.log('\n[release] Release bundle ready:');
-  console.log(`  ZIP:   ${path.relative(rootDir, zipPath).replace(/\\/g, '/')}`);
-  console.log(`  NOTES: ${path.relative(rootDir, notesPath).replace(/\\/g, '/')}`);
-  console.log(`  SHA256: ${zipSha256}`);
+  // 6. Print exact output file paths & checksums
+  console.log('\n[release] Release bundles ready:');
+  console.log(`  CHROME ZIP:  ${path.relative(rootDir, chromeZipPath).replace(/\\/g, '/')}`);
+  console.log(`  SHA256:      ${chromeSha256}`);
+  console.log(`  FIREFOX ZIP: ${path.relative(rootDir, firefoxZipPath).replace(/\\/g, '/')}`);
+  console.log(`  SHA256:      ${firefoxSha256}`);
+  console.log(`  NOTES:       ${path.relative(rootDir, notesPath).replace(/\\/g, '/')}`);
 }
 
 try {
