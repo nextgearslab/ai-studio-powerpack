@@ -21,6 +21,9 @@ export const LIBRARY_UPDATED_DISPLAY_ATTR = 'data-aispp-updated-display';
 export const LIBRARY_ROW_META_ATTR = 'data-aispp-row-meta';
 export const LIBRARY_PIN_BTN_ATTR = 'data-aispp-pin-btn';
 export const LIBRARY_PIN_CELL_ATTR = 'data-aispp-pin-cell';
+export const LIBRARY_PIN_HEADER_ATTR = 'data-aispp-pin-header';
+export const LIBRARY_PIN_COL_ATTR = 'data-aispp-pin-col';
+export const LIBRARY_PIN_WRAP_ATTR = 'data-aispp-pin-wrap';
 
 const LIBRARY_ROUTE_RE = /^\/(?:u\/\d+\/)?(?:app\/)?library\/?$/i;
 
@@ -284,43 +287,111 @@ td:has([${LIBRARY_UPDATED_ENHANCED_ATTR}="1"]),
   box-sizing: border-box;
 }
 
-/* Keep trailing options menu column compact and aligned cleanly with optional 1-click pin button */
+/* Keep trailing options menu column compact and aligned cleanly when no pin button is mounted */
 th.mat-column-options,
 td.mat-column-options,
 th.mat-column-actions,
 td.mat-column-actions,
 th.mat-column-menu,
-td.mat-column-menu,
-td[${LIBRARY_PIN_CELL_ATTR}="1"] {
-  width: 82px;
-  min-width: 82px;
+td.mat-column-menu {
+  width: 48px;
+  min-width: 48px;
   text-align: right;
   white-space: nowrap;
 }
 
-td[${LIBRARY_PIN_CELL_ATTR}="1"] ms-prompt-options-menu {
-  display: inline-flex;
-  align-items: center;
-  vertical-align: middle;
+/* Widen trailing actions column (col, header, and cells) whenever the 1-click Pin button is mounted
+   so Pin and AI Studio's native options menu sit side-by-side with >=10px gap and zero clipping */
+col[${LIBRARY_PIN_COL_ATTR}="1"] {
+  width: 112px !important;
+  min-width: 112px !important;
+}
+
+ms-library-table th[${LIBRARY_PIN_HEADER_ATTR}="1"],
+ms-library-table td[${LIBRARY_PIN_CELL_ATTR}="1"],
+th[${LIBRARY_PIN_HEADER_ATTR}="1"],
+td[${LIBRARY_PIN_CELL_ATTR}="1"],
+[role="columnheader"][${LIBRARY_PIN_HEADER_ATTR}="1"],
+[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"] {
+  width: 112px !important;
+  min-width: 112px !important;
+  max-width: none !important;
+  padding-left: 8px !important;
+  padding-right: 12px !important;
+  text-align: right !important;
+  white-space: nowrap !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  box-sizing: border-box !important;
+}
+
+:not(th)[role="columnheader"][${LIBRARY_PIN_HEADER_ATTR}="1"],
+:not(td)[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"] {
+  flex: 0 0 112px !important;
+}
+
+:not(td)[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"] {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: flex-end !important;
+  gap: 10px !important;
+}
+
+[${LIBRARY_PIN_WRAP_ATTR}="1"] {
+  display: inline-flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: flex-end !important;
+  gap: 10px !important;
+  width: auto !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  white-space: nowrap !important;
+  vertical-align: middle !important;
+}
+
+td[${LIBRARY_PIN_CELL_ATTR}="1"] ms-prompt-options-menu,
+[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"] ms-prompt-options-menu {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  vertical-align: middle !important;
+  width: auto !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  margin: 0 !important;
+  overflow: visible !important;
+  flex-shrink: 0 !important;
 }
 
 .aispp-lib-pin-btn {
+  position: static;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  margin-right: 4px;
+  width: 28px;
+  height: 28px;
+  margin: 0 10px 0 0;
   padding: 0;
   border-radius: 999px;
   border: 1px solid transparent;
   background: transparent;
   color: rgba(154, 160, 166, 0.9);
-  opacity: 0.24;
+  opacity: 0.28;
   vertical-align: middle;
   cursor: pointer;
   flex-shrink: 0;
+  pointer-events: auto;
+  box-sizing: border-box;
   transition: opacity 0.14s ease, color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+:not(td)[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"] > .aispp-lib-pin-btn,
+[${LIBRARY_PIN_WRAP_ATTR}="1"] > .aispp-lib-pin-btn {
+  margin-right: 0;
 }
 
 .aispp-lib-pin-btn svg {
@@ -476,11 +547,6 @@ tr:focus-within .aispp-lib-pin-btn,
 
 [${LIBRARY_COMPACT_ATTR}="true"] .aispp-lib-updated-sub {
   display: none;
-}
-
-[${LIBRARY_COMPACT_ATTR}="true"] .aispp-lib-pin-btn {
-  width: 24px;
-  height: 24px;
 }
 
 @media (prefers-color-scheme: light) {
@@ -1422,16 +1488,21 @@ function buildPinSvgIcon(doc: Document, pinned: boolean): SVGSVGElement {
 
 function findRowOptionsSlot(row: LibraryRowInfo): {
   cell: HTMLElement | null;
+  mountParent: HTMLElement | null;
   menuEl: HTMLElement | null;
 } {
   const menuEl = row.rowEl.querySelector<HTMLElement>('ms-prompt-options-menu');
   if (menuEl) {
     const cell = menuEl.closest<HTMLElement>('td, [role="cell"]');
     if (cell && row.rowEl.contains(cell)) {
-      return { cell, menuEl };
+      const mountParent =
+        menuEl.parentElement && cell.contains(menuEl.parentElement)
+          ? menuEl.parentElement
+          : cell;
+      return { cell, mountParent, menuEl };
     }
     if (menuEl.parentElement && row.rowEl.contains(menuEl.parentElement)) {
-      return { cell: menuEl.parentElement, menuEl };
+      return { cell: menuEl.parentElement, mountParent: menuEl.parentElement, menuEl };
     }
   }
 
@@ -1439,11 +1510,60 @@ function findRowOptionsSlot(row: LibraryRowInfo): {
   if (cells.length >= 2) {
     const lastCell = cells[cells.length - 1];
     if (lastCell !== row.titleEl && lastCell !== row.updatedEl && !lastCell.contains(row.titleEl)) {
-      return { cell: lastCell, menuEl: null };
+      return { cell: lastCell, mountParent: lastCell, menuEl: null };
     }
   }
 
-  return { cell: null, menuEl: null };
+  return { cell: null, mountParent: null, menuEl: null };
+}
+
+function syncLibraryPinColumnHeader(cell: HTMLElement, active: boolean): void {
+  const tableEl = cell.closest<HTMLElement>('table, [role="table"], ms-library-table');
+  if (!tableEl) return;
+
+  if (!active) {
+    if (tableEl.querySelector(`[${LIBRARY_PIN_CELL_ATTR}="1"]`)) {
+      return;
+    }
+    tableEl.querySelectorAll(`[${LIBRARY_PIN_HEADER_ATTR}]`).forEach((el) => {
+      el.removeAttribute(LIBRARY_PIN_HEADER_ATTR);
+    });
+    tableEl.querySelectorAll(`[${LIBRARY_PIN_COL_ATTR}]`).forEach((el) => {
+      el.removeAttribute(LIBRARY_PIN_COL_ATTR);
+    });
+    return;
+  }
+
+  const rowEl = cell.closest<HTMLElement>('tr, [role="row"]');
+  const rowCells = rowEl
+    ? Array.from(rowEl.querySelectorAll<HTMLElement>(':scope > td, :scope > [role="cell"]'))
+    : [];
+  const colIdx = rowCells.indexOf(cell);
+
+  let headerCells: HTMLElement[] = [];
+  const headerRow =
+    tableEl.querySelector<HTMLElement>('thead tr') ??
+    tableEl.querySelector<HTMLElement>('tr.mat-mdc-header-row, tr.mat-header-row');
+  if (headerRow) {
+    headerCells = Array.from(
+      headerRow.querySelectorAll<HTMLElement>(':scope > th, :scope > [role="columnheader"]')
+    );
+  } else {
+    headerCells = Array.from(tableEl.querySelectorAll<HTMLElement>('[role="columnheader"]'));
+  }
+
+  const targetHeader =
+    colIdx >= 0 && colIdx < headerCells.length
+      ? headerCells[colIdx]
+      : headerCells[headerCells.length - 1] ?? null;
+  if (targetHeader && targetHeader.getAttribute(LIBRARY_PIN_HEADER_ATTR) !== '1') {
+    targetHeader.setAttribute(LIBRARY_PIN_HEADER_ATTR, '1');
+  }
+
+  const cols = Array.from(tableEl.querySelectorAll<HTMLElement>('colgroup col'));
+  if (colIdx >= 0 && colIdx < cols.length && cols[colIdx].getAttribute(LIBRARY_PIN_COL_ATTR) !== '1') {
+    cols[colIdx].setAttribute(LIBRARY_PIN_COL_ATTR, '1');
+  }
 }
 
 /**
@@ -1455,11 +1575,11 @@ export function syncLibraryRowPinButton(
   spec: LibraryRowPinSpec | null,
   callbacks: LibraryRowPinCallbacks = {}
 ): void {
-  const { cell, menuEl } = findRowOptionsSlot(row);
-  if (!cell) return;
+  const { cell, mountParent, menuEl } = findRowOptionsSlot(row);
+  if (!cell || !mountParent) return;
 
   const existing = cell.querySelector<HTMLButtonElement>(
-    `:scope > button[${LIBRARY_PIN_BTN_ATTR}="1"]`
+    `button[${LIBRARY_PIN_BTN_ATTR}="1"]`
   );
 
   if (!spec) {
@@ -1468,6 +1588,13 @@ export function syncLibraryRowPinButton(
       existing.remove();
     }
     cell.removeAttribute(LIBRARY_PIN_CELL_ATTR);
+    if (mountParent !== cell) {
+      mountParent.removeAttribute(LIBRARY_PIN_WRAP_ATTR);
+    }
+    cell.querySelectorAll(`[${LIBRARY_PIN_WRAP_ATTR}]`).forEach((el) => {
+      el.removeAttribute(LIBRARY_PIN_WRAP_ATTR);
+    });
+    syncLibraryPinColumnHeader(cell, false);
     return;
   }
 
@@ -1505,15 +1632,21 @@ export function syncLibraryRowPinButton(
     btn.appendChild(buildPinSvgIcon(doc, spec.isPinned));
   }
 
-  if (menuEl && menuEl.parentElement === cell) {
-    if (btn.nextSibling !== menuEl) {
-      cell.insertBefore(btn, menuEl);
+  if (menuEl && menuEl.parentElement === mountParent) {
+    if (btn.parentElement !== mountParent || btn.nextSibling !== menuEl) {
+      mountParent.insertBefore(btn, menuEl);
     }
-  } else if (!existing) {
-    cell.appendChild(btn);
+  } else if (btn.parentElement !== mountParent) {
+    mountParent.appendChild(btn);
   }
 
-  cell.setAttribute(LIBRARY_PIN_CELL_ATTR, '1');
+  if (mountParent !== cell && mountParent.getAttribute(LIBRARY_PIN_WRAP_ATTR) !== '1') {
+    mountParent.setAttribute(LIBRARY_PIN_WRAP_ATTR, '1');
+  }
+  if (cell.getAttribute(LIBRARY_PIN_CELL_ATTR) !== '1') {
+    cell.setAttribute(LIBRARY_PIN_CELL_ATTR, '1');
+  }
+  syncLibraryPinColumnHeader(cell, true);
 }
 
 export function clearLibraryRowEnhancements(doc: Document = document): void {
@@ -1547,6 +1680,15 @@ export function clearLibraryRowEnhancements(doc: Document = document): void {
   });
   doc.querySelectorAll(`[${LIBRARY_PIN_CELL_ATTR}]`).forEach((el) => {
     el.removeAttribute(LIBRARY_PIN_CELL_ATTR);
+  });
+  doc.querySelectorAll(`[${LIBRARY_PIN_HEADER_ATTR}]`).forEach((el) => {
+    el.removeAttribute(LIBRARY_PIN_HEADER_ATTR);
+  });
+  doc.querySelectorAll(`[${LIBRARY_PIN_COL_ATTR}]`).forEach((el) => {
+    el.removeAttribute(LIBRARY_PIN_COL_ATTR);
+  });
+  doc.querySelectorAll(`[${LIBRARY_PIN_WRAP_ATTR}]`).forEach((el) => {
+    el.removeAttribute(LIBRARY_PIN_WRAP_ATTR);
   });
   unmountLibraryToolbar(doc);
   doc.querySelectorAll(`style[${LIBRARY_STYLE_ATTR}="1"]`).forEach((el) => {

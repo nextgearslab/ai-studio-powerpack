@@ -5,6 +5,9 @@ import {
   LIBRARY_COMPACT_ATTR,
   LIBRARY_PIN_BTN_ATTR,
   LIBRARY_PIN_CELL_ATTR,
+  LIBRARY_PIN_COL_ATTR,
+  LIBRARY_PIN_HEADER_ATTR,
+  LIBRARY_PIN_WRAP_ATTR,
   LIBRARY_ROW_HIDDEN_ATTR,
   LIBRARY_ROW_META_ATTR,
   LIBRARY_STYLE_ATTR,
@@ -848,6 +851,7 @@ describe('AI Studio /library adapter', () => {
     await manager.setEnabled('real-links', false);
     expect(document.querySelectorAll(`button[${LIBRARY_PIN_BTN_ATTR}="1"]`)).toHaveLength(0);
     expect(document.querySelectorAll(`[${LIBRARY_PIN_CELL_ATTR}]`)).toHaveLength(0);
+    expect(document.querySelectorAll(`[${LIBRARY_PIN_HEADER_ATTR}]`)).toHaveLength(0);
     // Passive pin badge stays visible for still-pinned row 0
     expect(trs[0].querySelector('.aispp-lib-pin-badge')?.textContent).toBe('📌');
 
@@ -857,17 +861,94 @@ describe('AI Studio /library adapter', () => {
     expect(restoredBtn0).not.toBeNull();
     expect(restoredBtn0?.getAttribute('aria-pressed')).toBe('true');
     expect(restoredBtn0?.classList.contains('is-pinned')).toBe(true);
+    expect(document.querySelectorAll(`th[${LIBRARY_PIN_HEADER_ATTR}="1"]`)).toHaveLength(1);
 
     // Adapter direct helper safety: re-reading rows ignores pin button & cleanup removes everything
     const parsedRows = getLibraryRows(document);
     expect(parsedRows[0].title).toBe('Project Alpha Latest');
     syncLibraryRowPinButton(parsedRows[0], null);
     expect(trs[0].querySelector(`button[${LIBRARY_PIN_BTN_ATTR}="1"]`)).toBeNull();
+    // Header stays tagged while other rows still have pin buttons
+    expect(document.querySelectorAll(`th[${LIBRARY_PIN_HEADER_ATTR}="1"]`)).toHaveLength(1);
 
     clearLibraryRowEnhancements(document);
     expect(document.querySelector(`button[${LIBRARY_PIN_BTN_ATTR}="1"]`)).toBeNull();
+    expect(document.querySelector(`[${LIBRARY_PIN_HEADER_ATTR}]`)).toBeNull();
+    expect(document.querySelector(`[${LIBRARY_PIN_COL_ATTR}]`)).toBeNull();
+    expect(document.querySelector(`[${LIBRARY_PIN_WRAP_ATTR}]`)).toBeNull();
 
     await manager.disposeAll();
     storage.dispose();
+  });
+
+  it('widens trailing actions col/th/td cleanly without clipping, supports inner menu wrappers, and keeps Pin separated from native menu button', () => {
+    mountSampleLibraryDom([
+      { title: 'Wrapped Menu Row', promptId: 'prompt_wrap_01', updated: '5m ago' },
+      { title: 'Direct Menu Row', promptId: 'prompt_direct_02', updated: '10m ago' },
+    ]);
+
+    // Add a <colgroup> to verify fixed-table <col> widening
+    const table = document.querySelector('table')!;
+    const colgroup = document.createElement('colgroup');
+    const colName = document.createElement('col');
+    const colUpdated = document.createElement('col');
+    const colActions = document.createElement('col');
+    colgroup.append(colName, colUpdated, colActions);
+    table.insertBefore(colgroup, table.firstChild);
+
+    // Wrap ms-prompt-options-menu in row 0 inside an inner container div (common Angular Material pattern)
+    const trs = Array.from(document.querySelectorAll<HTMLElement>('tbody tr'));
+    const row0MenuTd = trs[0].querySelectorAll<HTMLElement>('td')[2];
+    const row0MenuEl = row0MenuTd.querySelector<HTMLElement>('ms-prompt-options-menu')!;
+    const innerWrap = document.createElement('div');
+    innerWrap.className = 'actions-wrap';
+    row0MenuTd.appendChild(innerWrap);
+    innerWrap.appendChild(row0MenuEl);
+
+    const rows = getLibraryRows(document);
+    syncLibraryRowPinButton(rows[0], { isPinned: false, title: 'Pin chat' });
+    syncLibraryRowPinButton(rows[1], { isPinned: true, title: 'Unpin chat' });
+
+    // Row 0 pin mounts inside innerWrap directly before ms-prompt-options-menu without reparenting menu
+    const pin0 = row0MenuTd.querySelector<HTMLButtonElement>(`button[${LIBRARY_PIN_BTN_ATTR}="1"]`);
+    expect(pin0?.parentElement).toBe(innerWrap);
+    expect(pin0?.nextSibling).toBe(row0MenuEl);
+    expect(innerWrap.getAttribute(LIBRARY_PIN_WRAP_ATTR)).toBe('1');
+    expect(row0MenuTd.getAttribute(LIBRARY_PIN_CELL_ATTR)).toBe('1');
+
+    // Matching trailing <th> and <col> are tagged for fixed-table widening
+    const ths = Array.from(document.querySelectorAll<HTMLElement>('thead th'));
+    expect(ths[0].hasAttribute(LIBRARY_PIN_HEADER_ATTR)).toBe(false);
+    expect(ths[1].hasAttribute(LIBRARY_PIN_HEADER_ATTR)).toBe(false);
+    expect(ths[2].getAttribute(LIBRARY_PIN_HEADER_ATTR)).toBe('1');
+    expect(colActions.getAttribute(LIBRARY_PIN_COL_ATTR)).toBe('1');
+
+    // Injected CSS enforces unclipped widened column, >=10px separation, static 28px button, and never turns HTML <td> into flex
+    const css = document.querySelector(`style[${LIBRARY_STYLE_ATTR}="1"]`)?.textContent ?? '';
+    expect(css).toContain(`th[${LIBRARY_PIN_HEADER_ATTR}="1"]`);
+    expect(css).toContain(`td[${LIBRARY_PIN_CELL_ATTR}="1"]`);
+    expect(css).toContain('width: 112px !important;');
+    expect(css).toContain('min-width: 112px !important;');
+    expect(css).toContain('overflow: visible !important;');
+    expect(css).toContain('text-overflow: clip !important;');
+    expect(css).toContain('padding-right: 12px !important;');
+    expect(css).toContain(`:not(td)[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"]`);
+    expect(css).toContain('position: static;');
+    expect(css).toContain('width: 28px;');
+    expect(css).toContain('height: 28px;');
+    expect(css).toContain('margin: 0 10px 0 0;');
+    expect(css).toContain('pointer-events: auto;');
+
+    // Removing pin from row 0 only keeps th/col tagged while row 1 still has a pin button
+    syncLibraryRowPinButton(rows[0], null);
+    expect(innerWrap.hasAttribute(LIBRARY_PIN_WRAP_ATTR)).toBe(false);
+    expect(row0MenuTd.hasAttribute(LIBRARY_PIN_CELL_ATTR)).toBe(false);
+    expect(ths[2].getAttribute(LIBRARY_PIN_HEADER_ATTR)).toBe('1');
+    expect(colActions.getAttribute(LIBRARY_PIN_COL_ATTR)).toBe('1');
+
+    // Removing the last remaining pin button cleans up th and col attributes too
+    syncLibraryRowPinButton(rows[1], null);
+    expect(ths[2].hasAttribute(LIBRARY_PIN_HEADER_ATTR)).toBe(false);
+    expect(colActions.hasAttribute(LIBRARY_PIN_COL_ATTR)).toBe(false);
   });
 });
