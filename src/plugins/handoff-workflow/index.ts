@@ -494,6 +494,12 @@ class HandoffWorkflowController {
       this.refreshLineageViewsIfOpen();
     });
 
+    // Open Lineage Map on decoupled cross-plugin requests (e.g. Usage Meter Turn Inspector)
+    ctx.bus.on('lineage:open-map', (ev) => {
+      const targetId = ev?.rootId || ev?.promptId;
+      void this.openLineageMap(targetId);
+    });
+
     ctx.bus.on('aistudio:generation-attempt', () => {
       const promptId = this.getCurrentPromptId();
       if (!promptId) return;
@@ -882,7 +888,17 @@ class HandoffWorkflowController {
       if (merged) this.chatStats[pid] = merged;
     }
     await this.maybeBackfillStatsFromUsageMeter();
-    await this.lineageMapModal.open(preferredChainRootId);
+    let resolvedRootId = preferredChainRootId;
+    if (preferredChainRootId) {
+      const chains = getLineageChains(this.lineageStore);
+      const matchingChain = chains.find(
+        (c) => c.rootNode.id === preferredChainRootId || c.nodeIds.includes(preferredChainRootId)
+      );
+      if (matchingChain) {
+        resolvedRootId = matchingChain.rootNode.id;
+      }
+    }
+    await this.lineageMapModal.open(resolvedRootId);
   }
 
   closeDialog(): void {

@@ -1,5 +1,13 @@
+declare const __AISPP_BUILD_VERSION__: string | undefined;
 declare const __AISPP_BUILD_COMMIT__: string | undefined;
 declare const __AISPP_BUILD_TIME__: string | undefined;
+
+export const BUILD_VERSION: string =
+  typeof __AISPP_BUILD_VERSION__ !== 'undefined' &&
+  typeof __AISPP_BUILD_VERSION__ === 'string' &&
+  __AISPP_BUILD_VERSION__.trim()
+    ? __AISPP_BUILD_VERSION__.trim()
+    : 'unknown';
 
 export const BUILD_COMMIT: string =
   typeof __AISPP_BUILD_COMMIT__ !== 'undefined' &&
@@ -14,6 +22,34 @@ export const BUILD_TIME: string =
   __AISPP_BUILD_TIME__.trim()
     ? __AISPP_BUILD_TIME__.trim()
     : '';
+
+function normalizeVersionValue(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'unknown') return '';
+  return trimmed;
+}
+
+/**
+ * Resolves the extension version by preferring `chrome.runtime.getManifest().version`
+ * and falling back to the build-time injected `BUILD_VERSION` before ever returning `'unknown'`.
+ */
+export function resolveExtensionVersion(
+  getManifestVersion?: () => string | undefined,
+  buildVersion: string = BUILD_VERSION
+): string {
+  try {
+    const manifestVersion = getManifestVersion
+      ? getManifestVersion()
+      : globalThis.chrome?.runtime?.getManifest?.()?.version;
+    const cleanManifest = normalizeVersionValue(manifestVersion);
+    if (cleanManifest) return cleanManifest;
+  } catch {
+    // Ignore invalidated context or missing chrome.runtime
+  }
+  const cleanBuild = normalizeVersionValue(buildVersion);
+  return cleanBuild || 'unknown';
+}
 
 function isRealCommit(commit: string): boolean {
   const c = commit.trim();

@@ -773,7 +773,6 @@ export function parseDrivePromptJson(
           isWeekend: pst.isWeekend,
           model,
           chatId: `drive:${fileName}`,
-          chatTitle: fileName,
           inTok: turnIn,
           outTok: 0,
           thinkTok: 0,

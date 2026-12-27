@@ -39,6 +39,13 @@ import {
 } from './pricing';
 import { USAGE_METER_CSS } from './styles';
 import { fmtM, getPacificParts, getResetCountdown, uid, weekdayLabelFromDayStr } from './timezone';
+import {
+  resolveChatMetadataFromSources,
+  type HandoffHistoryLike,
+  type LineageStoreLike,
+  type PinnedChatLike,
+  type TurnChatMetadata,
+} from './turn-inspector';
 import type {
   DebugWireEntry,
   LockoutRecord,
@@ -460,6 +467,10 @@ class UsageMeterController {
       }),
       requestMainStats: () => ctx.bridge.requestStats(),
       toast: (msg, opts) => ctx.ui.toast(msg, opts),
+      resolveTurnChatMetadata: (promptId) => this.resolveTurnChatMetadata(promptId),
+      openLineageMap: (promptId, rootId) => {
+        ctx.bus.emit('lineage:open-map', { promptId, rootId });
+      },
     });
     ctx.ui.mountDialog('dashboard', this.dashboard.getDialog());
 
@@ -609,6 +620,10 @@ class UsageMeterController {
     for (const k of Object.keys(this.lastLockoutNoticeByModel)) {
       delete this.lastLockoutNoticeByModel[k];
     }
+    for (const k of Object.keys(this.lastActiveTurnIdByChat)) {
+      delete this.lastActiveTurnIdByChat[k];
+    }
+    this.lastGenSignature = { key: '', ts: 0 };
     this.seenUpdatePromptTurns.clear();
     this.emittedTurnTelemetryIds.clear();
     this.lastPlanScanAt = 0;
@@ -768,6 +783,16 @@ class UsageMeterController {
         t.chatId === chatId &&
         t.source === 'dom_fallback' &&
         normalizeModel(t.model) === 'unknown' &&
+        Math.abs(refTs - (t.ts || 0)) <= RECONCILE_WINDOW_MS
+    );
+  }
+
+  private hasRecentDomFallbackTurns(chatId: string, refTs: number): boolean {
+    if (!chatId) return false;
+    return this.appState.turns.some(
+      (t) =>
+        t.chatId === chatId &&
+        t.source === 'dom_fallback' &&
         Math.abs(refTs - (t.ts || 0)) <= RECONCILE_WINDOW_MS
     );
   }
@@ -1289,6 +1314,29 @@ class UsageMeterController {
     });
   }
 
+  private async resolveTurnChatMetadata(promptId: string | null): Promise<TurnChatMetadata> {
+    const ctx = this.ctx;
+    if (!ctx || !promptId) {
+      return { promptId: null, title: null, inLineage: false };
+    }
+
+    const [lineageData, handoffHistory, pinnedChats, learnedRoutes] = await Promise.all([
+      ctx.storage.readExternalData<LineageStoreLike | null>('handoff-workflow', 'lineage', null),
+      ctx.storage.readExternalData<HandoffHistoryLike[]>('handoff-workflow', 'history', []),
+      ctx.storage.readExternalData<PinnedChatLike[]>('real-links', 'pins', []),
+      ctx.storage.readExternalData<Record<string, string>>('real-links', 'routes', {}),
+    ]);
+
+    return resolveChatMetadataFromSources(promptId, {
+      currentPagePromptId: ctx.adapter.selectors.getPromptIdFromLocation?.() ?? null,
+      currentPageTitle: ctx.adapter.selectors.getCurrentChatTitle(),
+      lineageData,
+      handoffHistory,
+      pinnedChats,
+      learnedRoutes,
+    });
+  }
+
   private recordTurn(turnData: Partial<TurnRecord>): TurnRecord {
     const now = turnData.ts || Date.now();
     const chatId = turnData.chatId || this.getActiveChatId() || 'unknown';
@@ -1314,7 +1362,6 @@ class UsageMeterController {
       model,
       chatId,
       ...(promptId ? { promptId } : {}),
-      chatTitle: turnData.chatTitle || this.ctx?.adapter.selectors.getCurrentChatTitle() || 'unknown',
       inTok: Math.max(0, Math.round(turnData.inTok || 0)),
       outTok: Math.max(0, Math.round(turnData.outTok || 0)),
       thinkTok: Math.max(0, Math.round(turnData.thinkTok || 0)),
@@ -1345,6 +1392,17 @@ class UsageMeterController {
   private clearNetworkDrift(): void {
     this.consecutiveDomFallbacks = 0;
     this.ctx?.health.clearAnomaly('usage-meter:network-drift');
+  }
+
+  private clearDriftOnNetworkCapture(
+    source: 'update_prompt' | 'count_tokens' | 'drive_sync',
+    model: string
+  ): void {
+    if (normalizeModel(model) !== 'unknown') {
+      this.trackCaptureHealth(source, model);
+    } else {
+      this.clearNetworkDrift();
+    }
   }
 
   private trackCaptureHealth(source: string, model: string): void {
@@ -1604,10 +1662,11 @@ class UsageMeterController {
 
     const chatId = this.ctx.adapter.selectors.getCurrentChatId();
     const recent = this.lastActiveTurnIdByChat[chatId];
-    if (!recent || Date.now() - recent.ts > 30_000) return;
+    const maxWindowMs = recent?.source === 'dom_fallback' ? 120_000 : 30_000;
+    if (!recent || Date.now() - recent.ts > maxWindowMs) return;
     if (recent.source === 'usage_metadata') return;
 
-    if (recent.source === 'dom_fallback') {
+    if (recent.source === 'dom_fallback' || this.consecutiveDomFallbacks > 0) {
       this.clearNetworkDrift();
     }
     void this.mutateState((st) => {
@@ -1624,14 +1683,14 @@ class UsageMeterController {
 
   private handleRpcComplete(ev: NetRpcCompleteEvent): void {
     if (!this.ctx) return;
-    const { kind, url, reqBodyText, status, resText, preDomTokens, preModel, chatId, chatTitle, transport } = ev;
+    const { kind, url, reqBodyText, status, resText, preDomTokens, preModel, chatId, transport } = ev;
 
     const targetChatId = chatId || this.getActiveChatId();
 
     if (kind === 'count_tokens') {
       this.hookStats.matchedCount++;
       const toks = parseCountTokensResponse(resText);
-      if (toks && toks > 0) {
+      if (status < 400 && toks && toks > 0) {
         const model = this.resolveModelForChat({
           chatId: targetChatId,
           payloadModel: extractModelFromRequest(url, reqBodyText) || extractModelFromResponse(resText),
@@ -1643,6 +1702,7 @@ class UsageMeterController {
           ts: Date.now(),
           chatId: targetChatId,
         };
+        this.clearDriftOnNetworkCapture('count_tokens', model);
         this.pushDebug({
           kind: `CountTokens (${transport})`,
           model,
@@ -1752,7 +1812,6 @@ class UsageMeterController {
       this.recordTurn({
         model,
         chatId,
-        chatTitle,
         inTok: parsed.inTok || bestFallbackIn,
         outTok: parsed.outTok || Math.ceil(parsed.estOutChars / 4),
         thinkTok: parsed.thinkTok || Math.ceil(parsed.estThinkChars / 4),
@@ -1812,7 +1871,6 @@ class UsageMeterController {
       id: upgradeId,
       model,
       chatId,
-      chatTitle,
       inTok,
       outTok,
       thinkTok,
@@ -1850,10 +1908,6 @@ class UsageMeterController {
         this.activeGenerationAttempt.model = rpcModel;
       }
     }
-    const chatTitle =
-      Array.isArray(root[4]) && typeof root[4][0] === 'string' && root[4][0].trim()
-        ? root[4][0].trim().slice(0, 60)
-        : this.ctx.adapter.selectors.getCurrentChatTitle();
     const chunks: unknown[] =
       Array.isArray(root[13]) && Array.isArray(root[13][0]) ? (root[13][0] as unknown[]) : [];
     if (chunks.length === 0) {
@@ -1998,9 +2052,10 @@ class UsageMeterController {
       this.ctx.adapter.selectors.getPromptIdFromLocation?.()
     );
 
-    if (recent && now - recent.ts < 45_000) {
+    const recentWindowMs = recent?.source === 'dom_fallback' ? 120_000 : 45_000;
+    if (recent && now - recent.ts < recentWindowMs) {
       this.recordSeenUpdatePromptTurn(turnKey);
-      this.trackCaptureHealth('update_prompt', resolvedModel);
+      this.clearDriftOnNetworkCapture('update_prompt', resolvedModel);
       let newlyAttributedTurn: TurnRecord | null = null;
       void this.mutateState((st) => {
         const t = st.turns.find((x) => x.id === recent.id);
@@ -2008,7 +2063,6 @@ class UsageMeterController {
           if (resolvedPromptId && !t.promptId) {
             t.promptId = resolvedPromptId;
           }
-          if (chatTitle && (!t.chatTitle || t.chatTitle === chatId)) t.chatTitle = chatTitle;
           if (
             resolvedModel !== 'unknown' &&
             (normalizeModel(t.model) === 'unknown' || !t.model.includes('-'))
@@ -2052,9 +2106,12 @@ class UsageMeterController {
     }
 
     const isFresh = lastModelTsMs > 0 ? Math.abs(now - lastModelTsMs) < 120_000 : false;
+    const hasRecentDomFallback = this.hasRecentDomFallbackTurns(chatId, now);
     if (!isFresh || this.seenUpdatePromptTurns.has(turnKey)) {
+      if (isFresh || hasRecentDomFallback) {
+        this.clearDriftOnNetworkCapture('update_prompt', resolvedModel);
+      }
       if (resolvedModel !== 'unknown' && this.hasReconcilableUnknownTurns(chatId, now)) {
-        this.clearNetworkDrift();
         void this.mutateState((st) => {
           reconcileUnknownDomFallbackTurns(st, chatId, resolvedModel, now);
         });
@@ -2063,16 +2120,22 @@ class UsageMeterController {
     }
 
     const existingTurn = this.appState.turns.find(
-      (t) => t.chatId === chatId && Math.abs((t.ts || 0) - lastModelTsMs) < 20_000
+      (t) =>
+        t.chatId === chatId &&
+        (Math.abs((t.ts || 0) - lastModelTsMs) < 20_000 ||
+          (t.source === 'dom_fallback' &&
+            Math.abs((t.ts || 0) - lastModelTsMs) < 120_000))
     );
     this.recordSeenUpdatePromptTurn(turnKey);
     if (existingTurn) {
+      this.clearDriftOnNetworkCapture('update_prompt', resolvedModel);
       if (existingTurn.source === 'dom_fallback') {
-        this.trackCaptureHealth('update_prompt', resolvedModel);
         void this.mutateState((st) => {
           const t = st.turns.find((x) => x.id === existingTurn.id);
           if (t && t.source === 'dom_fallback') {
-            if (chatTitle && (!t.chatTitle || t.chatTitle === chatId)) t.chatTitle = chatTitle;
+            if (resolvedPromptId && !t.promptId) {
+              t.promptId = resolvedPromptId;
+            }
             if (resolvedModel !== 'unknown' && normalizeModel(t.model) === 'unknown') {
               t.model = resolvedModel;
             }
@@ -2095,7 +2158,6 @@ class UsageMeterController {
           }
         });
       } else if (resolvedModel !== 'unknown' && this.hasReconcilableUnknownTurns(chatId, now)) {
-        this.clearNetworkDrift();
         void this.mutateState((st) => {
           reconcileUnknownDomFallbackTurns(st, chatId, resolvedModel, now);
         });
@@ -2107,7 +2169,6 @@ class UsageMeterController {
       ts: lastModelTsMs || now,
       model: resolvedModel,
       chatId,
-      chatTitle,
       inTok: lastIn,
       outTok: lastOut,
       thinkTok: lastThink,
@@ -2331,7 +2392,6 @@ class UsageMeterController {
           this.recordTurn({
             model: curModel,
             chatId: curChat,
-            chatTitle: selectors.getCurrentChatTitle(),
             inTok: estIn,
             outTok: estOut,
             thinkTok: 0,

@@ -41,7 +41,8 @@ export interface TurnRecord {
   model: string;
   chatId: string;
   promptId?: string;
-  chatTitle: string;
+  /** Legacy field only — never populated on new turns or included in CSV/JSON exports. */
+  chatTitle?: string;
   inTok: number;
   outTok: number;
   thinkTok: number;

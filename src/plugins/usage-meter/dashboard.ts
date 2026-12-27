@@ -9,10 +9,17 @@ import {
 } from './analytics';
 import {
   buildLockoutMarkdownTable,
-  downloadTextFile,
   exportDailyCsv,
+  exportFullJsonBackup,
   exportTurnsCsv,
 } from './exporter';
+import {
+  buildTurnInspectorViewModel,
+  isTurnInSameChat,
+  normalizeInspectablePromptId,
+  type TurnChatMetadata,
+  type TurnInspectorViewModel,
+} from './turn-inspector';
 import { parseDrivePromptJson } from './parsers';
 import {
   CORE_PRICING_MODELS,
@@ -63,6 +70,8 @@ export interface DashboardCallbacks {
   };
   requestMainStats: () => void;
   toast: (msg: string, opts?: ToastOptions) => void;
+  resolveTurnChatMetadata?: (promptId: string | null) => Promise<TurnChatMetadata>;
+  openLineageMap?: (promptId: string, rootId?: string) => void;
 }
 
 function formatRateInput(val: number): string {
@@ -85,6 +94,17 @@ export class UsageMeterDashboard {
   private pricingJsonDraft: string | null = null;
   private pricingJsonError: string | null = null;
   private pricingJsonStatus: string | null = null;
+
+  private highlightedChatKey: string | null = null;
+  private inspectedTurnId: string | null = null;
+  private popoverEl: HTMLDivElement | null = null;
+  private popoverAnchorEl: HTMLElement | null = null;
+  private popoverCleanup: (() => void) | null = null;
+  private inspectorRequestSeq = 0;
+  private turnsTableBodyEl: HTMLTableSectionElement | null = null;
+  private highlightChipSlotEl: HTMLSpanElement | null = null;
+  private renderedTodayTurns: TurnRecord[] = [];
+  private currentContentScrollEl: HTMLElement | null = null;
 
   constructor(cb: DashboardCallbacks) {
     this.cb = cb;
@@ -114,6 +134,13 @@ export class UsageMeterDashboard {
         });
       }
 
+      dlg.addEventListener('cancel', (e) => {
+        if (this.popoverEl) {
+          e.preventDefault();
+          this.closeTurnInspector();
+        }
+      });
+
       this.dialogEl = dlg;
     }
     return this.dialogEl;
@@ -138,6 +165,8 @@ export class UsageMeterDashboard {
   }
 
   close(): void {
+    this.closeTurnInspector();
+    this.highlightedChatKey = null;
     this.pricingJsonOpen = false;
     this.pricingJsonDraft = null;
     this.pricingJsonError = null;
@@ -147,8 +176,372 @@ export class UsageMeterDashboard {
     }
   }
 
+  private closeTurnInspector(): void {
+    this.inspectorRequestSeq++;
+    this.popoverCleanup?.();
+    this.popoverCleanup = null;
+    if (this.popoverAnchorEl) {
+      this.popoverAnchorEl.setAttribute('aria-expanded', 'false');
+    }
+    this.popoverEl?.remove();
+    this.popoverEl = null;
+    this.popoverAnchorEl = null;
+    this.inspectedTurnId = null;
+  }
+
+  private positionTurnInspector(): void {
+    const pop = this.popoverEl;
+    const anchor = this.popoverAnchorEl;
+    if (!pop || !anchor) return;
+    if (!anchor.isConnected) {
+      this.closeTurnInspector();
+      return;
+    }
+
+    const margin = 12;
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const anchorRect = anchor.getBoundingClientRect();
+    const popRect = pop.getBoundingClientRect();
+    const popW = popRect.width || Math.min(328, vw - margin * 2);
+    const popH = popRect.height || 260;
+
+    let left = anchorRect.right - popW;
+    if (left < margin) left = margin;
+    if (left + popW > vw - margin) left = Math.max(margin, vw - margin - popW);
+
+    let top = anchorRect.bottom + 6;
+    if (top + popH > vh - margin) {
+      const aboveTop = anchorRect.top - popH - 6;
+      top = aboveTop >= margin ? aboveTop : Math.max(margin, vh - margin - popH);
+    }
+
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  private syncTurnHighlightDom(): void {
+    const activeKey = this.highlightedChatKey;
+    const tbody = this.turnsTableBodyEl;
+    let matchedCount = 0;
+
+    if (tbody) {
+      const rows = Array.from(tbody.querySelectorAll<HTMLTableRowElement>('tr[data-turn-id]'));
+      for (const row of rows) {
+        const turnId = row.dataset.turnId;
+        const turn = this.renderedTodayTurns.find((t) => t.id === turnId);
+        const matched = Boolean(activeKey && turn && isTurnInSameChat(turn, activeKey));
+        row.classList.toggle('asum-row-highlighted', matched);
+        if (matched) matchedCount++;
+      }
+    }
+
+    if (activeKey && matchedCount === 0) {
+      this.highlightedChatKey = null;
+    }
+
+    const slot = this.highlightChipSlotEl;
+    if (slot) {
+      clearChildren(slot);
+      if (this.highlightedChatKey && matchedCount > 0) {
+        const label =
+          matchedCount === 1
+            ? 'Highlighting 1 chat turn'
+            : `Highlighting ${matchedCount} chat turns`;
+        slot.appendChild(
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'asum-highlight-chip',
+              title: 'Clear chat turn highlight',
+              onClick: () => {
+                this.highlightedChatKey = null;
+                this.syncTurnHighlightDom();
+                this.syncPopoverHighlightButton();
+              },
+            },
+            h('span', {}, label),
+            h('span', { 'aria-hidden': 'true' }, '✕')
+          )
+        );
+      }
+    }
+  }
+
+  private syncPopoverHighlightButton(): void {
+    if (!this.popoverEl) return;
+    const btn = this.popoverEl.querySelector<HTMLButtonElement>('[data-asum-highlight-toggle]');
+    if (!btn) return;
+    const key = btn.dataset.chatMatchKey || '';
+    const isHighlighted = Boolean(key && this.highlightedChatKey === key);
+    btn.textContent = isHighlighted ? 'Clear highlight' : "Highlight chat's turns";
+    btn.classList.toggle('asum-btn-primary', isHighlighted);
+    btn.setAttribute('aria-pressed', String(isHighlighted));
+  }
+
+  private buildStatusBadge(turn: Pick<TurnRecord, 'status' | 'note'>): HTMLElement {
+    return turn.status === 'rate_limited'
+      ? h('span', { className: 'asum-badge asum-badge-red' }, turn.note || 'limit')
+      : turn.status === 'safety_block'
+        ? h('span', { className: 'asum-badge asum-badge-amber' }, 'safety')
+        : turn.status === 'canceled'
+          ? h('span', { className: 'asum-badge asum-badge-slate' }, 'canceled')
+          : turn.status === 'crash_5xx'
+            ? h('span', { className: 'asum-badge asum-badge-red' }, turn.note || '5xx')
+            : h('span', { className: 'asum-badge asum-badge-green' }, 'ok');
+  }
+
+  private renderTurnInspectorContent(pop: HTMLDivElement, vm: TurnInspectorViewModel): void {
+    clearChildren(pop);
+
+    const isHighlighted = Boolean(this.highlightedChatKey === vm.chatMatchKey);
+    const turnCountLabel =
+      vm.todayTurnsInChat === 1
+        ? '1 turn today in this chat'
+        : `${vm.todayTurnsInChat} turns today in this chat`;
+
+    const actionsRow = h('div', { className: 'asum-turn-pop-actions' });
+    if (vm.hasChatLink && vm.chatUrl) {
+      actionsRow.appendChild(
+        h(
+          'a',
+          {
+            href: vm.chatUrl,
+            className: 'asum-btn asum-btn-sm asum-btn-primary',
+            title: 'Open chat in AI Studio (Ctrl/Middle-click for new tab)',
+          },
+          'Open Chat ↗'
+        )
+      );
+    }
+    if (vm.hasChatLink && vm.promptId && vm.inLineage && this.cb.openLineageMap) {
+      const targetPromptId = vm.promptId;
+      const targetRootId = vm.lineageRootId;
+      actionsRow.appendChild(
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'asum-btn asum-btn-sm',
+            onClick: () => {
+              this.close();
+              this.cb.openLineageMap?.(targetPromptId, targetRootId);
+            },
+          },
+          '🗺 Open in Lineage Map'
+        )
+      );
+    }
+
+    pop.append(
+      h(
+        'div',
+        { className: 'asum-turn-pop-head' },
+        h(
+          'div',
+          {
+            className: `asum-turn-pop-title ${vm.hasChatLink ? '' : 'is-muted'}`,
+            title: vm.displayTitle,
+          },
+          vm.displayTitle
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'asum-icon-btn',
+            'aria-label': 'Close turn inspector',
+            onClick: () => this.closeTurnInspector(),
+          },
+          '✕'
+        )
+      ),
+      h(
+        'div',
+        { className: 'asum-turn-pop-meta' },
+        h(
+          'div',
+          { className: 'asum-turn-pop-row' },
+          h('span', { className: 'asum-turn-pop-label' }, 'Timestamp'),
+          h('span', { className: 'asum-turn-pop-val asum-mono' }, vm.timestampText)
+        ),
+        h(
+          'div',
+          { className: 'asum-turn-pop-row' },
+          h('span', { className: 'asum-turn-pop-label' }, 'Model'),
+          h('span', { className: 'asum-turn-pop-val asum-mono' }, vm.model)
+        ),
+        h(
+          'div',
+          { className: 'asum-turn-pop-row' },
+          h('span', { className: 'asum-turn-pop-label' }, 'Est. API Cost'),
+          h(
+            'span',
+            { className: 'asum-turn-pop-val asum-mono' },
+            `${fmtUsd(vm.costUncachedUsd)} (~75% cache: ${fmtUsd(vm.costCached75Usd)})`
+          )
+        ),
+        h(
+          'div',
+          { className: 'asum-turn-pop-row' },
+          h('span', { className: 'asum-turn-pop-label' }, 'Status / Source'),
+          h(
+            'span',
+            { className: 'asum-turn-pop-val asum-flex', style: { gap: '4px', justifyContent: 'flex-end' } },
+            this.buildStatusBadge({ status: vm.status, note: vm.note }),
+            h('span', { className: 'asum-muted asum-mono' }, vm.source)
+          )
+        )
+      ),
+      h(
+        'div',
+        { className: 'asum-turn-pop-tokens asum-mono' },
+        h(
+          'div',
+          { className: 'asum-turn-pop-row' },
+          h('span', { className: 'asum-muted' }, 'In / Out / Think'),
+          h(
+            'span',
+            {},
+            `${fmtInt(vm.inTok)} / ${fmtInt(vm.outTok)} / ${fmtInt(vm.thinkTok)}`
+          )
+        ),
+        h(
+          'div',
+          { className: 'asum-turn-pop-row' },
+          h('span', { className: 'asum-muted' }, 'Raw / 5x Weighted'),
+          h('span', {}, `${fmtInt(vm.rawTok)} / ${fmtInt(vm.w5Tok)}`)
+        )
+      ),
+      h(
+        'div',
+        { className: 'asum-turn-pop-context' },
+        h('span', { className: 'asum-muted' }, turnCountLabel),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: `asum-btn asum-btn-sm ${isHighlighted ? 'asum-btn-primary' : ''}`,
+            'data-asum-highlight-toggle': '1',
+            'data-chat-match-key': vm.chatMatchKey,
+            'aria-pressed': String(isHighlighted),
+            onClick: () => {
+              this.highlightedChatKey =
+                this.highlightedChatKey === vm.chatMatchKey ? null : vm.chatMatchKey;
+              this.syncTurnHighlightDom();
+              this.syncPopoverHighlightButton();
+            },
+          },
+          isHighlighted ? 'Clear highlight' : "Highlight chat's turns"
+        )
+      )
+    );
+    if (actionsRow.childElementCount > 0) {
+      pop.appendChild(actionsRow);
+    }
+  }
+
+  private toggleTurnInspector(
+    turn: TurnRecord,
+    todayTurns: readonly TurnRecord[],
+    customPricing: UsageMeterState['settings']['customPricing'],
+    anchorBtn: HTMLButtonElement
+  ): void {
+    if (this.inspectedTurnId === turn.id && this.popoverEl) {
+      this.closeTurnInspector();
+      return;
+    }
+
+    this.closeTurnInspector();
+    if (!this.dialogEl) return;
+
+    const reqSeq = ++this.inspectorRequestSeq;
+    const promptId = normalizeInspectablePromptId(turn.promptId);
+    const pop = h('div', {
+      className: 'asum-turn-popover',
+      role: 'dialog',
+      'aria-label': 'Turn Inspector',
+    });
+
+    this.inspectedTurnId = turn.id;
+    this.popoverAnchorEl = anchorBtn;
+    this.popoverEl = pop;
+    anchorBtn.setAttribute('aria-expanded', 'true');
+
+    // Render immediate synchronous view while on-demand metadata resolves
+    const initialVm = buildTurnInspectorViewModel(
+      turn,
+      todayTurns,
+      { promptId, title: null, inLineage: false },
+      customPricing
+    );
+    this.renderTurnInspectorContent(pop, initialVm);
+    this.dialogEl.appendChild(pop);
+    this.positionTurnInspector();
+
+    const onPointerDown = (e: Event) => {
+      const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+      if (
+        (this.popoverEl && path.includes(this.popoverEl)) ||
+        (this.popoverAnchorEl && path.includes(this.popoverAnchorEl))
+      ) {
+        return;
+      }
+      this.closeTurnInspector();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && this.popoverEl) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeTurnInspector();
+      }
+    };
+    const onReposition = () => {
+      this.positionTurnInspector();
+    };
+
+    const scrollEl = this.currentContentScrollEl;
+    document.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', onReposition);
+    scrollEl?.addEventListener('scroll', onReposition, { passive: true });
+
+    this.popoverCleanup = () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', onReposition);
+      scrollEl?.removeEventListener('scroll', onReposition);
+    };
+
+    if (promptId && this.cb.resolveTurnChatMetadata) {
+      void this.cb
+        .resolveTurnChatMetadata(promptId)
+        .then((meta) => {
+          if (reqSeq !== this.inspectorRequestSeq || this.popoverEl !== pop) return;
+          const resolvedVm = buildTurnInspectorViewModel(
+            turn,
+            todayTurns,
+            meta,
+            customPricing
+          );
+          this.renderTurnInspectorContent(pop, resolvedVm);
+          this.positionTurnInspector();
+        })
+        .catch(() => {
+          // Keep fallback Chat <short-id> view cleanly on lookup failure
+        });
+    }
+  }
+
   render(): void {
     if (!this.dialogEl) return;
+    this.closeTurnInspector();
+    this.turnsTableBodyEl = null;
+    this.highlightChipSlotEl = null;
+    this.renderedTodayTurns = [];
+    this.currentContentScrollEl = null;
+
     const state = this.cb.getState();
     const an = computeAnalytics(state);
     const settings = state.settings;
@@ -233,6 +626,7 @@ export class UsageMeterDashboard {
     );
 
     const content = h('div', { className: 'asum-m-content' });
+    this.currentContentScrollEl = content;
     if (this.activeTab === 'live') this.renderTabLive(content, state, an);
     else if (this.activeTab === 'caps') this.renderTabCaps(content, state, an);
     else if (this.activeTab === 'history') this.renderTabHistory(content, state, an);
@@ -450,6 +844,9 @@ export class UsageMeterDashboard {
     }
     container.appendChild(metersCard);
 
+    const highlightChipSlot = h('span', { className: 'asum-flex', style: { gap: '6px' } });
+    this.highlightChipSlotEl = highlightChipSlot;
+
     const turnsCard = h(
       'div',
       { className: 'asum-card' },
@@ -457,13 +854,105 @@ export class UsageMeterDashboard {
         'div',
         { className: 'asum-card-title' },
         h('span', {}, `Today's Per-Turn Log (${an.todayTurns.length})`),
-        h('span', { className: 'asum-muted' }, 'Exact model captured per turn')
+        h(
+          'div',
+          { className: 'asum-flex', style: { gap: '8px' } },
+          highlightChipSlot,
+          h('span', { className: 'asum-muted' }, 'Exact model captured per turn')
+        )
       )
     );
 
     if (an.todayTurns.length === 0) {
       turnsCard.appendChild(h('div', { className: 'asum-muted' }, 'No turns recorded yet today.'));
     } else {
+      const visibleTurns = an.todayTurns.slice(0, 60);
+      this.renderedTodayTurns = visibleTurns;
+
+      const tbody = h(
+        'tbody',
+        {},
+        visibleTurns.map((t) => {
+          const raw = (t.inTok || 0) + (t.outTok || 0) + (t.thinkTok || 0);
+          const timeStr = new Date(t.ts).toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          });
+          const stBadge = this.buildStatusBadge(t);
+          const inspectBtn = h(
+            'button',
+            {
+              type: 'button',
+              className: 'asum-icon-btn asum-inspect-btn',
+              title: 'Inspect turn / jump to chat',
+              'aria-label': 'Inspect turn / jump to chat',
+              'aria-expanded': 'false',
+              onClick: () => {
+                this.toggleTurnInspector(t, an.todayTurns, settings.customPricing, inspectBtn);
+              },
+            },
+            '⋯'
+          );
+          const isHighlighted = Boolean(
+            this.highlightedChatKey && isTurnInSameChat(t, this.highlightedChatKey)
+          );
+          return h(
+            'tr',
+            {
+              className: isHighlighted ? 'asum-row-highlighted' : '',
+              'data-turn-id': t.id,
+            },
+            h('td', { className: 'asum-mono asum-muted' }, timeStr),
+            h('td', {}, t.model),
+            h('td', { className: 'asum-num asum-mono' }, fmtInt(t.inTok)),
+            h('td', { className: 'asum-num asum-mono' }, fmtInt(t.outTok)),
+            h('td', { className: 'asum-num asum-mono' }, fmtInt(t.thinkTok)),
+            h('td', { className: 'asum-num asum-mono' }, fmtInt(raw)),
+            h(
+              'td',
+              {},
+              h(
+                'div',
+                { className: 'asum-flex', style: { gap: '4px' } },
+                stBadge,
+                h('span', { className: 'asum-muted' }, t.source)
+              )
+            ),
+            h(
+              'td',
+              {},
+              h(
+                'div',
+                { className: 'asum-row-actions' },
+                inspectBtn,
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'asum-icon-btn',
+                    title: 'Delete turn',
+                    onClick: () => {
+                      if (this.inspectedTurnId === t.id) {
+                        this.closeTurnInspector();
+                      }
+                      void this.cb.mutateState(
+                        (st) => {
+                          st.turns = st.turns.filter((x) => x.id !== t.id);
+                        },
+                        { immediateRender: true }
+                      );
+                    },
+                  },
+                  '🗑'
+                )
+              )
+            )
+          );
+        })
+      );
+      this.turnsTableBodyEl = tbody;
+
       turnsCard.appendChild(
         h(
           'table',
@@ -484,71 +973,10 @@ export class UsageMeterDashboard {
               h('th', {}, '')
             )
           ),
-          h(
-            'tbody',
-            {},
-            an.todayTurns.slice(0, 60).map((t) => {
-              const raw = (t.inTok || 0) + (t.outTok || 0) + (t.thinkTok || 0);
-              const timeStr = new Date(t.ts).toLocaleTimeString([], {
-                hour: '2-digit',
-                minute: '2-digit',
-                second: '2-digit',
-              });
-              const stBadge =
-                t.status === 'rate_limited'
-                  ? h('span', { className: 'asum-badge asum-badge-red' }, t.note || 'limit')
-                  : t.status === 'safety_block'
-                    ? h('span', { className: 'asum-badge asum-badge-amber' }, 'safety')
-                    : t.status === 'canceled'
-                      ? h('span', { className: 'asum-badge asum-badge-slate' }, 'canceled')
-                      : t.status === 'crash_5xx'
-                        ? h('span', { className: 'asum-badge asum-badge-red' }, t.note || '5xx')
-                        : h('span', { className: 'asum-badge asum-badge-green' }, 'ok');
-              return h(
-                'tr',
-                {},
-                h('td', { className: 'asum-mono asum-muted' }, timeStr),
-                h('td', {}, t.model),
-                h('td', { className: 'asum-num asum-mono' }, fmtInt(t.inTok)),
-                h('td', { className: 'asum-num asum-mono' }, fmtInt(t.outTok)),
-                h('td', { className: 'asum-num asum-mono' }, fmtInt(t.thinkTok)),
-                h('td', { className: 'asum-num asum-mono' }, fmtInt(raw)),
-                h(
-                  'td',
-                  {},
-                  h(
-                    'div',
-                    { className: 'asum-flex', style: { gap: '4px' } },
-                    stBadge,
-                    h('span', { className: 'asum-muted' }, t.source)
-                  )
-                ),
-                h(
-                  'td',
-                  {},
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'asum-icon-btn',
-                      title: 'Delete turn',
-                      onClick: () => {
-                        void this.cb.mutateState(
-                          (st) => {
-                            st.turns = st.turns.filter((x) => x.id !== t.id);
-                          },
-                          { immediateRender: true }
-                        );
-                      },
-                    },
-                    '🗑'
-                  )
-                )
-              );
-            })
-          )
+          tbody
         )
       );
+      this.syncTurnHighlightDom();
     }
     container.appendChild(turnsCard);
   }
@@ -1190,12 +1618,7 @@ export class UsageMeterDashboard {
             {
               type: 'button',
               className: 'asum-btn',
-              onClick: () =>
-                downloadTextFile(
-                  `aistudio_meter_backup_${an.today}.json`,
-                  JSON.stringify(state, null, 2),
-                  'application/json'
-                ),
+              onClick: () => exportFullJsonBackup(state, an.today),
             },
             '💾 Export Full JSON Backup'
           ),

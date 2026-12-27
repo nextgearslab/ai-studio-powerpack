@@ -1,6 +1,6 @@
 import { computeAnalytics } from './analytics';
 import { fmtM, getResetCountdown } from './timezone';
-import type { UsageMeterState } from './types';
+import type { TurnRecord, UsageMeterState } from './types';
 
 export function downloadTextFile(
   filename: string,
@@ -20,7 +20,7 @@ export function downloadTextFile(
   }, 500);
 }
 
-export function exportDailyCsv(state: UsageMeterState): void {
+export function buildDailyCsv(state: UsageMeterState): string {
   const an = computeAnalytics(state);
   const rows: Array<Array<string | number | boolean>> = [
     [
@@ -55,14 +55,19 @@ export function exportDailyCsv(state: UsageMeterState): void {
     ]);
   }
 
+  return rows.map((r) => r.join(',')).join('\n');
+}
+
+export function exportDailyCsv(state: UsageMeterState): void {
+  const an = computeAnalytics(state);
   downloadTextFile(
     `aistudio_daily_usage_${an.today}.csv`,
-    rows.map((r) => r.join(',')).join('\n'),
+    buildDailyCsv(state),
     'text/csv;charset=utf-8'
   );
 }
 
-export function exportTurnsCsv(state: UsageMeterState): void {
+export function buildTurnsCsv(state: UsageMeterState): string {
   const rows: Array<Array<string | number>> = [
     [
       'id',
@@ -99,10 +104,40 @@ export function exportTurnsCsv(state: UsageMeterState): void {
     ]);
   }
 
+  return rows.map((r) => r.join(',')).join('\n');
+}
+
+export function exportTurnsCsv(state: UsageMeterState): void {
   downloadTextFile(
     `aistudio_turns_usage_${getResetCountdown(state.settings.timezoneMode).todayStr}.csv`,
-    rows.map((r) => r.join(',')).join('\n'),
+    buildTurnsCsv(state),
     'text/csv;charset=utf-8'
+  );
+}
+
+function stripTurnTitleForExport(turn: TurnRecord): Omit<TurnRecord, 'chatTitle'> {
+  const { chatTitle: _ignored, ...rest } = turn;
+  return rest;
+}
+
+/**
+ * Serializes Usage Meter state as a JSON backup with all legacy `chatTitle` fields stripped
+ * so exports never leak chat titles.
+ */
+export function buildStateJsonBackup(state: UsageMeterState): string {
+  const sanitized = {
+    ...state,
+    turns: state.turns.map(stripTurnTitleForExport),
+  };
+  return JSON.stringify(sanitized, null, 2);
+}
+
+export function exportFullJsonBackup(state: UsageMeterState, todayStr?: string): void {
+  const day = todayStr || getResetCountdown(state.settings.timezoneMode).todayStr;
+  downloadTextFile(
+    `aistudio_meter_backup_${day}.json`,
+    buildStateJsonBackup(state),
+    'application/json'
   );
 }
 

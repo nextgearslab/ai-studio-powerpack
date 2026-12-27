@@ -21,6 +21,17 @@ import {
   resolveCapForModel,
 } from '../../src/plugins/usage-meter/analytics';
 import {
+  buildStateJsonBackup,
+  buildTurnsCsv,
+} from '../../src/plugins/usage-meter/exporter';
+import {
+  NO_CHAT_LINK_LABEL,
+  buildTurnInspectorViewModel,
+  countTodayTurnsInSameChat,
+  resolveChatMetadataFromSources,
+} from '../../src/plugins/usage-meter/turn-inspector';
+import { UsageMeterDashboard } from '../../src/plugins/usage-meter/dashboard';
+import {
   extractModelFromRequest,
   extractModelFromResponse,
   extractUsageAndContentFromResponse,
@@ -3860,5 +3871,492 @@ describe('Usage Meter grace-buffer turn status classification', () => {
       status: 'rate_limited',
       note: 'quota',
     });
+  });
+});
+
+describe('Usage Meter network-drift clearing for resolved-model dom_fallback & count_tokens', () => {
+  let manager: PluginManager | null = null;
+  let storage: StorageManager;
+  let bus: EventBus;
+  let ui: ReturnType<typeof createMockUi>;
+  let health: HealthMonitor;
+
+  const COUNT_URL =
+    'https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/CountTokens';
+  const UPDATE_URL =
+    'https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/UpdatePrompt';
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.textContent = '';
+    storage = new StorageManager(createMemoryBackend());
+    bus = new EventBus();
+    ui = createMockUi();
+    health = new HealthMonitor({ retryDelayMs: 0 });
+  });
+
+  afterEach(async () => {
+    if (manager) {
+      await manager.setEnabled('usage-meter', false);
+      manager = null;
+    }
+    document.body.textContent = '';
+    vi.useRealTimers();
+  });
+
+  async function bootWithHealth(): Promise<void> {
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    manager = new PluginManager({
+      bus,
+      bridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+      health,
+    });
+    manager.register(usageMeterPlugin);
+    await manager.boot();
+  }
+
+  function hasNetworkDrift(): boolean {
+    return health.getSummary().anomalies.some((a) => a.id === 'usage-meter:network-drift');
+  }
+
+  function hasUnknownModelDrift(): boolean {
+    return health.getSummary().anomalies.some((a) => a.id === 'usage-meter:unknown-model-drift');
+  }
+
+  function setHeaderTokens(count: number): void {
+    let el = document.querySelector<HTMLElement>('.v3-token-count-value');
+    if (!el) {
+      const wrap = document.createElement('ms-token-count');
+      el = document.createElement('span');
+      el.className = 'v3-token-count-value';
+      wrap.appendChild(el);
+      document.body.appendChild(wrap);
+    }
+    el.textContent = `${count.toLocaleString()} / 1,048,576`;
+  }
+
+  async function triggerDomFallback(runBtn: HTMLButtonElement, nextTokens: number): Promise<void> {
+    await flushMutationsAndTimers(3000);
+    runBtn.click();
+    await flushMutationsAndTimers(200);
+    setHeaderTokens(nextTokens);
+    await flushMutationsAndTimers(4600);
+  }
+
+  it('clears network-drift on update_prompt and count_tokens even when dom_fallback turns already have a resolved model, while still firing on 3+ pure dom_fallback turns', async () => {
+    mountModelSelector('gemini-4-neon');
+    const runBtn = mountRunButton();
+
+    await bootWithHealth();
+    setHeaderTokens(1000);
+    await flushMutationsAndTimers(500);
+
+    // 3 consecutive resolved-model dom_fallback turns (NOT 'unknown') trigger network-drift
+    await triggerDomFallback(runBtn, 1600);
+    await triggerDomFallback(runBtn, 2200);
+    expect(hasNetworkDrift()).toBe(false);
+    await triggerDomFallback(runBtn, 2800);
+    expect(hasNetworkDrift()).toBe(true);
+
+    // Advance 65s so recent.ts exceeds the old 45s window, then send a delayed UpdatePrompt
+    await vi.advanceTimersByTimeAsync(65_000);
+    const tsSec = Math.floor(Date.now() / 1000);
+    const updatePayload = JSON.stringify([
+      'prompts/session:/',
+      null,
+      null,
+      [null, null, 'models/gemini-4-neon'],
+      ['Project Alpha'],
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      [
+        [
+          ['prompt', null, null, null, null, null, null, null, 'user', null, null, null, null, null, null, null, null, null, 2400],
+          ['reply', null, null, null, null, null, null, null, 'model', null, null, null, null, null, null, null, null, null, 400, false, null, null, null, null, null, null, null, null, null, null, null, null, [tsSec]],
+        ],
+      ],
+    ]);
+
+    bus.emit('net:rpc-complete', {
+      kind: 'update_prompt',
+      url: UPDATE_URL,
+      reqBodyText: '',
+      status: 200,
+      resText: updatePayload,
+      preDomTokens: null,
+      preModel: 'gemini-4-neon',
+      chatId: 'session:/',
+      chatTitle: 'Project Alpha',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(200);
+
+    // Drift MUST clear even though dom_fallback turns had resolved model 'gemini-4-neon'
+    expect(hasNetworkDrift()).toBe(false);
+
+    const stateAfterUpd = await storage.get<UsageMeterState>(
+      STORAGE_KEYS.dataKey('usage-meter', 'state'),
+      createEmptyMeterState()
+    );
+    const countBeforeDup = stateAfterUpd.turns.length;
+
+    // Duplicate UpdatePrompt with same turnKey must NOT double-count tokens
+    bus.emit('net:rpc-complete', {
+      kind: 'update_prompt',
+      url: UPDATE_URL,
+      reqBodyText: '',
+      status: 200,
+      resText: updatePayload,
+      preDomTokens: null,
+      preModel: 'gemini-4-neon',
+      chatId: 'session:/',
+      chatTitle: 'Project Alpha',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(200);
+
+    const stateAfterDup = await storage.get<UsageMeterState>(
+      STORAGE_KEYS.dataKey('usage-meter', 'state'),
+      createEmptyMeterState()
+    );
+    expect(stateAfterDup.turns.length).toBe(countBeforeDup);
+
+    // 3 more pure dom_fallback turns MUST re-trigger network-drift (real drift detection intact)
+    await triggerDomFallback(runBtn, 3400);
+    await triggerDomFallback(runBtn, 4000);
+    expect(hasNetworkDrift()).toBe(false);
+    await triggerDomFallback(runBtn, 4600);
+    expect(hasNetworkDrift()).toBe(true);
+
+    // A valid CountTokens RPC clears network-drift cleanly without triggering unknown-model-drift
+    bus.emit('net:rpc-complete', {
+      kind: 'count_tokens',
+      url: COUNT_URL,
+      reqBodyText: '',
+      status: 200,
+      resText: JSON.stringify({ totalTokens: 4620 }),
+      preDomTokens: null,
+      preModel: null,
+      chatId: 'session:/',
+      chatTitle: 'Project Alpha',
+      transport: 'fetch',
+    });
+    await flushMutationsAndTimers(150);
+
+    expect(hasNetworkDrift()).toBe(false);
+    expect(hasUnknownModelDrift()).toBe(false);
+  });
+});
+
+describe('Usage Meter anonymous Turn Inspector & privacy-safe exports', () => {
+  afterEach(() => {
+    document.body.textContent = '';
+  });
+
+  it('computes same-chat turn count, missing promptId fallback, fallback short ID, and decoupled title + lineage resolution', () => {
+    const today = getResetCountdown('pacific').todayStr;
+    const now = Date.now();
+
+    const alphaTurn1 = {
+      id: 't_alpha_1',
+      ts: now - 60_000,
+      pstDay: today,
+      isWeekend: false,
+      model: 'gemini-4-neon',
+      chatId: 'prompt_alpha_01',
+      promptId: 'prompt_alpha_01',
+      inTok: 100_000,
+      outTok: 5_000,
+      thinkTok: 2_000,
+      status: 'ok' as const,
+      source: 'usage_metadata',
+      note: '',
+    };
+    const alphaTurn2 = {
+      ...alphaTurn1,
+      id: 't_alpha_2',
+      ts: now - 10_000,
+    };
+    const betaTurn = {
+      ...alphaTurn1,
+      id: 't_beta_1',
+      chatId: 'prompt_beta_99',
+      promptId: 'prompt_beta_99',
+    };
+    const legacyTurn = {
+      ...alphaTurn1,
+      id: 't_legacy_1',
+      chatId: 'session:legacy',
+      promptId: undefined,
+    };
+
+    const todayTurns = [alphaTurn2, betaTurn, alphaTurn1, legacyTurn];
+
+    expect(countTodayTurnsInSameChat(alphaTurn1, todayTurns)).toBe(2);
+    expect(countTodayTurnsInSameChat(betaTurn, todayTurns)).toBe(1);
+    expect(countTodayTurnsInSameChat(legacyTurn, todayTurns)).toBe(1);
+
+    // Decoupled resolution from lineage store (with root walking)
+    const resolvedAlpha = resolveChatMetadataFromSources('prompt_alpha_01', {
+      lineageData: {
+        nodes: {
+          prompt_root_00: { id: 'prompt_root_00', title: 'Project Alpha Root' },
+          prompt_alpha_01: { id: 'prompt_alpha_01', title: 'Project Alpha' },
+        },
+        edges: [{ fromId: 'prompt_root_00', toId: 'prompt_alpha_01' }],
+      },
+    });
+    expect(resolvedAlpha).toEqual({
+      promptId: 'prompt_alpha_01',
+      title: 'Project Alpha',
+      inLineage: true,
+      lineageRootId: 'prompt_root_00',
+    });
+
+    const vmAlpha = buildTurnInspectorViewModel(alphaTurn2, todayTurns, resolvedAlpha);
+    expect(vmAlpha.displayTitle).toBe('Project Alpha');
+    expect(vmAlpha.hasChatLink).toBe(true);
+    expect(vmAlpha.chatUrl).toBe('/prompts/prompt_alpha_01');
+    expect(vmAlpha.inLineage).toBe(true);
+    expect(vmAlpha.lineageRootId).toBe('prompt_root_00');
+    expect(vmAlpha.todayTurnsInChat).toBe(2);
+    expect(vmAlpha.rawTok).toBe(107_000);
+    expect(vmAlpha.w5Tok).toBe(135_000);
+    expect(vmAlpha.costUncachedUsd).toBeGreaterThan(0);
+
+    // Unknown title falls back cleanly to `Chat <short-id>`
+    const resolvedBeta = resolveChatMetadataFromSources('prompt_beta_99', {
+      lineageData: null,
+      pinnedChats: [],
+      handoffHistory: [],
+      learnedRoutes: {},
+    });
+    const vmBeta = buildTurnInspectorViewModel(betaTurn, todayTurns, resolvedBeta);
+    expect(vmBeta.displayTitle).toBe('Chat prompt_b');
+    expect(vmBeta.hasChatLink).toBe(true);
+    expect(vmBeta.inLineage).toBe(false);
+
+    // Legacy turn without promptId shows explicit no-chat-link fallback
+    const resolvedLegacy = resolveChatMetadataFromSources(null, {});
+    const vmLegacy = buildTurnInspectorViewModel(legacyTurn, todayTurns, resolvedLegacy);
+    expect(vmLegacy.displayTitle).toBe(NO_CHAT_LINK_LABEL);
+    expect(vmLegacy.hasChatLink).toBe(false);
+    expect(vmLegacy.chatUrl).toBeNull();
+    expect(vmLegacy.inLineage).toBe(false);
+  });
+
+  it('never includes chat titles in Usage Meter CSV or JSON exports (even if legacy turns carry chatTitle)', () => {
+    const state = createEmptyMeterState();
+    const today = getResetCountdown(state.settings.timezoneMode).todayStr;
+    state.turns.push({
+      id: 't_export_1',
+      ts: Date.now(),
+      pstDay: today,
+      isWeekend: false,
+      model: 'gemini-4-neon',
+      chatId: 'prompt_alpha_01',
+      promptId: 'prompt_alpha_01',
+      chatTitle: 'Project Alpha Secret Title',
+      inTok: 1200,
+      outTok: 300,
+      thinkTok: 100,
+      status: 'ok',
+      source: 'usage_metadata',
+      note: '',
+    });
+
+    const csv = buildTurnsCsv(state);
+    expect(csv).not.toContain('Project Alpha Secret Title');
+    expect(csv).not.toContain('chat_title');
+    expect(csv).not.toContain('chatTitle');
+
+    const json = buildStateJsonBackup(state);
+    expect(json).not.toContain('Project Alpha Secret Title');
+    expect(json).not.toContain('chatTitle');
+    const parsed = JSON.parse(json) as UsageMeterState;
+    expect(parsed.turns).toHaveLength(1);
+    expect('chatTitle' in parsed.turns[0]).toBe(false);
+  });
+
+  it('keeps Today Per-Turn Log anonymous by default and opens on-demand Turn Inspector popover with highlight, Open Chat link, and Lineage Map action', async () => {
+    const state = createEmptyMeterState();
+    const today = getResetCountdown(state.settings.timezoneMode).todayStr;
+    const now = Date.now();
+    state.turns.push(
+      {
+        id: 't_ui_1',
+        ts: now - 30_000,
+        pstDay: today,
+        isWeekend: false,
+        model: 'gemini-4-neon',
+        chatId: 'prompt_alpha_01',
+        promptId: 'prompt_alpha_01',
+        inTok: 20_000,
+        outTok: 1_500,
+        thinkTok: 500,
+        status: 'ok',
+        source: 'usage_metadata',
+        note: '',
+      },
+      {
+        id: 't_ui_2',
+        ts: now - 10_000,
+        pstDay: today,
+        isWeekend: false,
+        model: 'gemini-4-neon',
+        chatId: 'prompt_alpha_01',
+        promptId: 'prompt_alpha_01',
+        inTok: 25_000,
+        outTok: 2_000,
+        thinkTok: 1_000,
+        status: 'ok',
+        source: 'usage_metadata',
+        note: '',
+      },
+      {
+        id: 't_ui_3',
+        ts: now - 5_000,
+        pstDay: today,
+        isWeekend: false,
+        model: 'gemini-helium',
+        chatId: 'prompt_beta_02',
+        promptId: 'prompt_beta_02',
+        inTok: 8_000,
+        outTok: 500,
+        thinkTok: 0,
+        status: 'ok',
+        source: 'usage_metadata',
+        note: '',
+      }
+    );
+
+    const openLineageSpy = vi.fn();
+    const resolveMetaSpy = vi.fn(async (promptId: string | null) =>
+      resolveChatMetadataFromSources(promptId, {
+        lineageData: {
+          nodes: {
+            prompt_root_00: { id: 'prompt_root_00', title: 'Project Alpha Root' },
+            prompt_alpha_01: { id: 'prompt_alpha_01', title: 'Project Alpha' },
+          },
+          edges: [{ fromId: 'prompt_root_00', toId: 'prompt_alpha_01' }],
+        },
+      })
+    );
+
+    const dashboard = new UsageMeterDashboard({
+      getState: () => state,
+      getDebugLog: () => [],
+      getHookStats: () => ({
+        fetchCalls: 0,
+        xhrCalls: 0,
+        responseStreams: 0,
+        responseMethods: 0,
+        matchedGen: 0,
+        matchedCount: 0,
+        matchedUpdate: 0,
+        domFallbacks: 0,
+        errors: 0,
+      }),
+      mutateState: async (fn) => {
+        fn(state);
+        dashboard.render();
+        return state;
+      },
+      recordManualLockout: vi.fn(),
+      syncPlanFromDom: () => null,
+      getDomDiagnostics: () => ({ plan: null, model: 'gemini-4-neon', tokens: null, chatId: '' }),
+      requestMainStats: vi.fn(),
+      toast: vi.fn(),
+      resolveTurnChatMetadata: resolveMetaSpy,
+      openLineageMap: openLineageSpy,
+    });
+
+    const dlg = dashboard.getDialog();
+    // jsdom <dialog> showModal polyfill
+    if (typeof dlg.showModal !== 'function') {
+      dlg.showModal = () => {
+        dlg.setAttribute('open', '');
+      };
+    }
+    if (typeof dlg.close !== 'function') {
+      dlg.close = () => {
+        dlg.removeAttribute('open');
+      };
+    }
+    document.body.appendChild(dlg);
+    dashboard.open('live');
+
+    // Table must remain 100% anonymous by default: zero chat titles, zero prompt IDs, zero metadata lookups
+    const table = dlg.querySelector('table.asum-table');
+    expect(table).toBeTruthy();
+    expect(table?.textContent).not.toContain('Project Alpha');
+    expect(table?.textContent).not.toContain('prompt_alpha_01');
+    expect(table?.textContent).not.toContain('prompt_beta_02');
+    expect(resolveMetaSpy).not.toHaveBeenCalled();
+
+    // Click ⋯ on one of Project Alpha's rows
+    const alphaRow = dlg.querySelector('tr[data-turn-id="t_ui_2"]') as HTMLTableRowElement;
+    expect(alphaRow).toBeTruthy();
+    const inspectBtn = alphaRow.querySelector<HTMLButtonElement>('button.asum-inspect-btn');
+    expect(inspectBtn?.title).toBe('Inspect turn / jump to chat');
+    inspectBtn?.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(resolveMetaSpy).toHaveBeenCalledWith('prompt_alpha_01');
+
+    const pop = dlg.querySelector<HTMLDivElement>('.asum-turn-popover');
+    expect(pop).toBeTruthy();
+    expect(pop?.textContent).toContain('Project Alpha');
+    expect(pop?.textContent).toContain('2 turns today in this chat');
+    expect(pop?.textContent).toContain('gemini-4-neon');
+
+    const openChatLink = pop?.querySelector<HTMLAnchorElement>('a[href="/prompts/prompt_alpha_01"]');
+    expect(openChatLink).toBeTruthy();
+
+    // Toggle "Highlight chat's turns"
+    const highlightBtn = pop?.querySelector<HTMLButtonElement>('[data-asum-highlight-toggle]');
+    expect(highlightBtn?.textContent).toBe("Highlight chat's turns");
+    highlightBtn?.click();
+
+    expect(dlg.querySelectorAll('tr.asum-row-highlighted')).toHaveLength(2);
+    const chip = dlg.querySelector<HTMLButtonElement>('.asum-highlight-chip');
+    expect(chip?.textContent).toContain('Highlighting 2 chat turns');
+    // Still zero chat titles inside the table or chip
+    expect(table?.textContent).not.toContain('Project Alpha');
+    expect(chip?.textContent).not.toContain('Project Alpha');
+
+    // Escape closes ONLY the popover, NOT the dashboard dialog
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    expect(dlg.querySelector('.asum-turn-popover')).toBeNull();
+    expect(dlg.hasAttribute('open')).toBe(true);
+
+    // Re-open popover and click "Open in Lineage Map"
+    inspectBtn?.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    const pop2 = dlg.querySelector<HTMLDivElement>('.asum-turn-popover');
+    const lineageBtn = Array.from(pop2?.querySelectorAll('button') ?? []).find((b) =>
+      b.textContent?.includes('Open in Lineage Map')
+    );
+    expect(lineageBtn).toBeTruthy();
+    lineageBtn?.click();
+    expect(openLineageSpy).toHaveBeenCalledWith('prompt_alpha_01', 'prompt_root_00');
+    expect(dlg.querySelector('.asum-turn-popover')).toBeNull();
+
+    dashboard.close();
   });
 });

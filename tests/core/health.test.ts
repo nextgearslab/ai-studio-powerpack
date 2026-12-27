@@ -7,6 +7,7 @@ import {
   getSanitizedRoutePattern,
   registerAiStudioHealthProbes,
 } from '../../src/adapters/aistudio';
+import { BUILD_VERSION } from '../../src/core/build-info';
 import { IsolatedBridgeClient, MainBridgeHost } from '../../src/core/bridge';
 import { EventBus } from '../../src/core/event-bus';
 import {
@@ -1038,5 +1039,61 @@ describe('Bridge ping/pong heartbeat & PluginManager/Modal integration', () => {
     await manager.disposeAll();
     storage.dispose();
     errSpy.mockRestore();
+  });
+
+  it('falls back to injected BUILD_VERSION in default HealthMonitor version provider when chrome.runtime.getManifest is unavailable or throws', async () => {
+    const origChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+    try {
+      // Case 1: chrome.runtime.getManifest returns undefined
+      (globalThis as unknown as { chrome?: unknown }).chrome = {
+        runtime: {
+          getManifest: () => undefined,
+        },
+      };
+      const healthMissing = new HealthMonitor({ retryDelayMs: 0 });
+      healthMissing.reportAnomaly({
+        id: 'test:version-missing-manifest',
+        source: 'test',
+        category: 'core',
+        severity: 'warn',
+        message: 'Sample warning',
+      });
+      const historyMissing = healthMissing.getHistory();
+      expect(historyMissing).toHaveLength(1);
+      expect(historyMissing[0].version).toBe(BUILD_VERSION);
+      expect(historyMissing[0].version).not.toBe('unknown');
+      expect(healthMissing.buildHistoryReport()).not.toContain('vunknown');
+
+      // Case 2: chrome.runtime.getManifest throws (invalidated extension context)
+      (globalThis as unknown as { chrome?: unknown }).chrome = {
+        runtime: {
+          getManifest: () => {
+            throw new Error('Extension context invalidated');
+          },
+        },
+      };
+      const healthThrowing = new HealthMonitor({ retryDelayMs: 0 });
+      healthThrowing.reportAnomaly({
+        id: 'test:version-throwing-manifest',
+        source: 'test',
+        category: 'core',
+        severity: 'warn',
+        message: 'Sample warning',
+      });
+      const historyThrowing = healthThrowing.getHistory();
+      expect(historyThrowing).toHaveLength(1);
+      expect(historyThrowing[0].version).toBe(BUILD_VERSION);
+      expect(historyThrowing[0].version).not.toBe('unknown');
+
+      const report = healthThrowing.buildDiagnosticReport({
+        version: '',
+        routePattern: '/prompts/new_chat',
+        enabledPlugins: [],
+      });
+      expect(report).toContain(`- **Version:** ${BUILD_VERSION}`);
+      expect(report).not.toContain('Version: unknown');
+    } finally {
+      (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
+    }
   });
 });

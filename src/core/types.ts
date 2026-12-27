@@ -228,6 +228,7 @@ export interface PowerpackEvents {
   'aispp:stale-net-blocked': NetStaleBlockedEvent;
   'quota:limit-hit': QuotaLimitHitEvent;
   'usage:turn-recorded': UsageTurnRecordedEvent;
+  'lineage:open-map': { promptId?: string; rootId?: string };
   'aistudio:generation-attempt': GenerationAttemptEvent;
   'ui:open-settings': { pluginId?: string };
   'ui:reset-positions': Record<string, never>;

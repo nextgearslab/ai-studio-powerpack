@@ -6,7 +6,7 @@ import {
 } from '../adapters/aistudio';
 import { getUrlModel, isNewChatPath } from '../adapters/aistudio/selectors';
 import { IsolatedBridgeClient } from '../core/bridge';
-import { BUILD_COMMIT, BUILD_TIME } from '../core/build-info';
+import { BUILD_COMMIT, BUILD_TIME, resolveExtensionVersion } from '../core/build-info';
 import { EventBus } from '../core/event-bus';
 import { HealthMonitor } from '../core/health';
 import { runMigrationIfNeeded } from '../core/migration';
@@ -75,13 +75,8 @@ async function bootstrap(): Promise<void> {
   if (win.__aisppIsoBooted) return;
   win.__aisppIsoBooted = true;
 
-  const getExtensionVersion = (): string => {
-    try {
-      return chrome.runtime?.getManifest?.().version || 'unknown';
-    } catch {
-      return 'unknown';
-    }
-  };
+  const getExtensionVersion = (): string =>
+    resolveExtensionVersion(() => chrome.runtime?.getManifest?.().version);
 
   const bus = new EventBus();
   const storage = new StorageManager();

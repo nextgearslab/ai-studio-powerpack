@@ -13,6 +13,23 @@ const isWatch = args.includes('--watch');
 const targets = parseBuildTargets(args);
 const rootDir = process.cwd();
 
+function getBuildVersion() {
+  for (const candidate of [
+    path.join(rootDir, 'public', 'manifest.json'),
+    path.join(rootDir, 'package.json'),
+  ]) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+      if (typeof parsed?.version === 'string' && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return 'unknown';
+}
+
 function getBuildMeta() {
   let commit = 'unknown';
   try {
@@ -25,6 +42,7 @@ function getBuildMeta() {
     commit = 'unknown';
   }
   return {
+    version: getBuildVersion(),
     commit,
     builtAt: new Date().toISOString(),
   };
@@ -101,6 +119,7 @@ function createViteConfig(entryTarget, buildMeta) {
     publicDir: false,
     define: {
       'process.env.NODE_ENV': JSON.stringify(isWatch ? 'development' : 'production'),
+      __AISPP_BUILD_VERSION__: JSON.stringify(buildMeta.version),
       __AISPP_BUILD_COMMIT__: JSON.stringify(buildMeta.commit),
       __AISPP_BUILD_TIME__: JSON.stringify(buildMeta.builtAt),
     },

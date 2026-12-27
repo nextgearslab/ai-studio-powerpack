@@ -1,4 +1,4 @@
-import { BUILD_COMMIT, BUILD_TIME } from './build-info';
+import { BUILD_COMMIT, BUILD_TIME, BUILD_VERSION, resolveExtensionVersion } from './build-info';
 import {
   HEALTH_HISTORY_DEDUPE_WINDOW_MS,
   buildHealthFingerprint,
@@ -144,16 +144,7 @@ export class HealthMonitor implements HealthMonitorApi {
     this.now = opts.now ?? (() => Date.now());
     this.delay = opts.delay ?? defaultDelay;
     this.storage = opts.storage ?? null;
-    this.getVersion =
-      opts.getVersion ??
-      (() => {
-        try {
-          const v = globalThis.chrome?.runtime?.getManifest?.()?.version;
-          return typeof v === 'string' && v.trim() ? v.trim() : 'unknown';
-        } catch {
-          return 'unknown';
-        }
-      });
+    this.getVersion = opts.getVersion ?? (() => resolveExtensionVersion());
     this.getRoute =
       opts.getRoute ??
       (() => {
@@ -656,10 +647,11 @@ export class HealthMonitor implements HealthMonitorApi {
       ? `- **Build:** \`${buildCommit}\` (${buildTime})`
       : `- **Build:** \`${buildCommit}\``;
 
+    const version = (meta.version || '').trim() || BUILD_VERSION || 'unknown';
     const lines: string[] = [
       '# AI Studio Powerpack Diagnostic Report',
       '',
-      `- **Version:** ${meta.version || 'unknown'}`,
+      `- **Version:** ${version}`,
       buildLine,
       `- **Timestamp:** ${timestamp}`,
       `- **Route:** \`${routePattern}\``,
@@ -788,10 +780,13 @@ export class HealthMonitor implements HealthMonitorApi {
   private safeGetVersion(): string {
     try {
       const v = this.getVersion();
-      return typeof v === 'string' && v.trim() ? v.trim() : 'unknown';
+      if (typeof v === 'string' && v.trim() && v.trim().toLowerCase() !== 'unknown') {
+        return v.trim();
+      }
     } catch {
-      return 'unknown';
+      // Fall through to build-time version
     }
+    return BUILD_VERSION || 'unknown';
   }
 
   private safeGetRoute(): string {
