@@ -353,6 +353,7 @@ export interface AiStudioActions {
   hydrateAndReadAllTurns(opts?: HydrateTurnsOptions): Promise<TranscriptTurn[]>;
   scrollToTurnIndex(index: number, doc?: Document): boolean;
   navigateToNewChat(opts?: NavigateNewChatOptions): Promise<boolean>;
+  navigateToLibrary(): boolean;
   navigateToPrompt(chatId: string): boolean;
   scrubPromptBoxOverlays(killClass: string): number;
   listAvailableModels(opts?: { signal?: AbortSignal }): Promise<AvailableModelOption[]>;
@@ -372,6 +373,11 @@ export interface AiStudioActions {
   mountLibraryToolbar(doc: Document, hostEl: HTMLElement): boolean;
   unmountLibraryToolbar(doc?: Document): void;
   openLibraryRow(row: LibraryRowInfo, navigateFn?: (url: string) => void): boolean;
+  scrollToLibraryBucket(
+    bucketHeader: string,
+    doc?: Document,
+    fallbackRowIndex?: number
+  ): boolean;
   setLibraryRowHidden(rowEl: HTMLElement, hidden: boolean): void;
   setLibraryCompactMode(doc: Document, compact: boolean): void;
   syncLibraryRowUpdatedCell(row: LibraryRowInfo, spec: LibraryRowUpdatedSpec | null): void;

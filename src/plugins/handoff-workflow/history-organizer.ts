@@ -1,11 +1,12 @@
 import type { PluginContext } from '../../core/types';
-import { h } from '../../core/ui/dom';
+import { clearChildren, h } from '../../core/ui/dom';
 import { getViewportSize, listenViewportResize } from '../../core/ui/position';
 import { normalizePinnedChats, type PinnedChat } from '../real-links/pins';
 import type { ChatStatsMap } from './chat-stats';
 import {
   buildHistoryChainPopoverModel,
   organizeHistoryRows,
+  type HistoryBucketJumpTarget,
   type HistoryChainPopoverModel,
   type HistoryFilter,
   type HistoryFilterCounts,
@@ -18,6 +19,7 @@ import type { HandoffHistoryEntry, HandoffWorkflowSettings } from './state';
 const REAL_LINKS_PLUGIN_ID = 'real-links';
 const REAL_LINKS_PINS_KEY = 'pins';
 const CHAIN_POPOVER_PANEL_ID = 'history-chain-popover';
+const NEW_CHAT_HREF = '/prompts/new_chat';
 const MUTATION_DEBOUNCE_MS = 150;
 const MOUNT_RETRY_DELAYS_MS = [120, 350, 800, 1600] as const;
 
@@ -42,6 +44,7 @@ const HISTORY_TOOLBAR_SHADOW_CSS = `
 }
 
 .aispp-ho-bar {
+  color-scheme: dark;
   --ho-bg: #1e1f24;
   --ho-surface: #282a30;
   --ho-surface-hover: #32353d;
@@ -51,6 +54,9 @@ const HISTORY_TOOLBAR_SHADOW_CSS = `
   --ho-accent: #8ab4f8;
   --ho-accent-bg: rgba(138, 180, 248, 0.16);
   --ho-accent-border: rgba(138, 180, 248, 0.55);
+  --ho-primary-bg: #8ab4f8;
+  --ho-primary-hover: #a8c7fa;
+  --ho-primary-text: #0b1b34;
   --ho-amber: #fdd663;
   --ho-amber-bg: rgba(253, 214, 99, 0.14);
   --ho-amber-border: rgba(253, 214, 99, 0.42);
@@ -67,6 +73,7 @@ const HISTORY_TOOLBAR_SHADOW_CSS = `
 }
 
 .aispp-ho-bar[data-theme="light"] {
+  color-scheme: light;
   --ho-bg: #f8f9fa;
   --ho-surface: #ffffff;
   --ho-surface-hover: #eef2f6;
@@ -76,6 +83,9 @@ const HISTORY_TOOLBAR_SHADOW_CSS = `
   --ho-accent: #1a73e8;
   --ho-accent-bg: rgba(26, 115, 232, 0.12);
   --ho-accent-border: rgba(26, 115, 232, 0.45);
+  --ho-primary-bg: #1a73e8;
+  --ho-primary-hover: #1765cc;
+  --ho-primary-text: #ffffff;
   --ho-amber: #b06000;
   --ho-amber-bg: rgba(249, 171, 0, 0.14);
   --ho-amber-border: rgba(249, 171, 0, 0.45);
@@ -156,6 +166,71 @@ const HISTORY_TOOLBAR_SHADOW_CSS = `
   background: rgba(138, 180, 248, 0.2);
   color: var(--ho-accent);
 }
+
+.aispp-ho-jump-select {
+  height: 26px;
+  max-width: 152px;
+  padding: 0 8px 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ho-border);
+  background-color: var(--ho-surface);
+  color: var(--ho-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  transition: background-color 0.13s ease, border-color 0.13s ease, color 0.13s ease;
+}
+
+.aispp-ho-jump-select:hover {
+  background-color: var(--ho-surface-hover);
+  color: var(--ho-text);
+}
+
+.aispp-ho-jump-select:focus-visible {
+  outline: 2px solid var(--ho-accent);
+  outline-offset: 2px;
+}
+
+.aispp-ho-jump-select[hidden] {
+  display: none;
+}
+
+.aispp-ho-jump-select option {
+  background-color: var(--ho-surface);
+  color: var(--ho-text);
+}
+
+.aispp-ho-new-chat {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--ho-primary-bg);
+  color: var(--ho-primary-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.13s ease, filter 0.13s ease;
+}
+
+.aispp-ho-new-chat:hover {
+  background: var(--ho-primary-hover);
+}
+
+.aispp-ho-new-chat:focus-visible {
+  outline: 2px solid var(--ho-accent);
+  outline-offset: 2px;
+}
 `;
 
 export interface HistoryOrganizerCallbacks {
@@ -189,9 +264,12 @@ export class HistoryPageOrganizer {
   private toolbarBarEl: HTMLDivElement | null = null;
   private filterButtons = new Map<HistoryFilter, { btn: HTMLButtonElement; countEl: HTMLSpanElement }>();
   private searchPillEl: HTMLSpanElement | null = null;
+  private jumpSelectEl: HTMLSelectElement | null = null;
   private compactToggleBtn: HTMLButtonElement | null = null;
   private groupToggleBtn: HTMLButtonElement | null = null;
   private groupFoldBadgeEl: HTMLSpanElement | null = null;
+  private lastBucketTargets: HistoryBucketJumpTarget[] = [];
+  private lastBucketJumpSig = '';
 
   private observedTarget: HTMLElement | null = null;
   private observer: MutationObserver | null = null;
@@ -498,6 +576,20 @@ export class HistoryPageOrganizer {
         'Search active — showing all matches'
       );
 
+      this.jumpSelectEl = h(
+        'select',
+        {
+          className: 'aispp-ho-jump-select',
+          'aria-label': 'Jump to date section',
+          title: 'Jump straight to a visible date section',
+          hidden: true,
+          onChange: () => {
+            this.handleJumpSelectChange();
+          },
+        },
+        h('option', { value: '' }, 'Jump to…')
+      );
+
       this.groupFoldBadgeEl = h('span', { className: 'aispp-ho-fold-badge', hidden: true });
       const groupActive = this.cb.isGroupChainsEnabled();
       this.groupToggleBtn = h(
@@ -547,6 +639,16 @@ export class HistoryPageOrganizer {
         '🗺 Lineage Map'
       );
 
+      const newChatLink = h(
+        'a',
+        {
+          href: NEW_CHAT_HREF,
+          className: 'aispp-ho-new-chat',
+          title: 'Start a new chat (middle-click for new tab)',
+        },
+        '+ New Chat'
+      );
+
       this.toolbarBarEl = h(
         'div',
         {
@@ -555,7 +657,15 @@ export class HistoryPageOrganizer {
           'aria-label': 'History organizer controls',
         },
         h('div', { className: 'aispp-ho-left', role: 'group', 'aria-label': 'Filter history' }, ...filterEls, this.searchPillEl),
-        h('div', { className: 'aispp-ho-right' }, this.compactToggleBtn, this.groupToggleBtn, mapBtn)
+        h(
+          'div',
+          { className: 'aispp-ho-right' },
+          this.jumpSelectEl,
+          this.compactToggleBtn,
+          this.groupToggleBtn,
+          mapBtn,
+          newChatLink
+        )
       );
 
       shadow.appendChild(this.toolbarBarEl);
@@ -580,9 +690,12 @@ export class HistoryPageOrganizer {
     this.toolbarBarEl = null;
     this.filterButtons.clear();
     this.searchPillEl = null;
+    this.jumpSelectEl = null;
     this.compactToggleBtn = null;
     this.groupToggleBtn = null;
     this.groupFoldBadgeEl = null;
+    this.lastBucketTargets = [];
+    this.lastBucketJumpSig = '';
   }
 
   private organizeNow(): void {
@@ -623,7 +736,13 @@ export class HistoryPageOrganizer {
       promptId: result.viewModels[idx]?.resolvedPromptId ?? input.promptId,
     }));
 
-    this.updateToolbarUI(result.counts, result.searchBypassActive, groupChains, compactView);
+    this.updateToolbarUI(
+      result.counts,
+      result.searchBypassActive,
+      groupChains,
+      compactView,
+      result.bucketTargets
+    );
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
@@ -696,7 +815,8 @@ export class HistoryPageOrganizer {
     counts: HistoryFilterCounts,
     searchBypassActive: boolean,
     groupChains: boolean,
-    compactView: boolean
+    compactView: boolean,
+    bucketTargets: HistoryBucketJumpTarget[]
   ): void {
     for (const def of FILTER_DEFS) {
       const entry = this.filterButtons.get(def.id);
@@ -736,6 +856,56 @@ export class HistoryPageOrganizer {
       } else {
         this.groupFoldBadgeEl.hidden = true;
       }
+    }
+
+    this.syncJumpSelect(bucketTargets);
+  }
+
+  private syncJumpSelect(bucketTargets: HistoryBucketJumpTarget[]): void {
+    this.lastBucketTargets = bucketTargets;
+    const select = this.jumpSelectEl;
+    if (!select) return;
+
+    if (bucketTargets.length < 2) {
+      select.hidden = true;
+      if (this.lastBucketJumpSig !== '') {
+        this.lastBucketJumpSig = '';
+        clearChildren(select);
+        select.appendChild(h('option', { value: '' }, 'Jump to…'));
+      }
+      select.value = '';
+      select.selectedIndex = 0;
+      return;
+    }
+
+    select.hidden = false;
+    const sig = bucketTargets.map((t) => `${t.bucketKey}:${t.label}`).join('|');
+    if (sig !== this.lastBucketJumpSig) {
+      this.lastBucketJumpSig = sig;
+      clearChildren(select);
+      select.appendChild(h('option', { value: '' }, 'Jump to…'));
+      for (const target of bucketTargets) {
+        select.appendChild(h('option', { value: target.bucketKey }, target.label));
+      }
+      select.value = '';
+      select.selectedIndex = 0;
+    }
+  }
+
+  private handleJumpSelectChange(): void {
+    const select = this.jumpSelectEl;
+    if (!select) return;
+    const selectedKey = select.value;
+    select.value = '';
+    select.selectedIndex = 0;
+    if (!selectedKey) return;
+
+    const target = this.lastBucketTargets.find((t) => t.bucketKey === selectedKey);
+    if (!target) return;
+
+    this.closePopover();
+    if (typeof this.ctx.adapter.actions.scrollToLibraryBucket === 'function') {
+      this.ctx.adapter.actions.scrollToLibraryBucket(target.label, document, target.rowIndex);
     }
   }
 

@@ -79,6 +79,13 @@ export interface HistoryTimeBucket {
   label: string;
 }
 
+export interface HistoryBucketJumpTarget {
+  bucketKey: string;
+  label: string;
+  rowIndex: number;
+  promptId: string | null;
+}
+
 export interface HistoryRowMetaItem {
   kind: 'turns' | 'size' | 'model' | 'note';
   text: string;
@@ -205,6 +212,39 @@ export interface OrganizeHistoryResult {
   viewModels: HistoryRowViewModel[];
   counts: HistoryFilterCounts;
   searchBypassActive: boolean;
+  bucketTargets: HistoryBucketJumpTarget[];
+}
+
+/**
+ * Extracts the ordered, deduplicated list of visible time-bucket jump targets
+ * from organized history row view models. Hidden/filtered rows are excluded,
+ * and each bucket maps to its first visible row index & resolved prompt ID.
+ */
+export function extractVisibleBucketJumpTargets(
+  viewModels: readonly Pick<
+    HistoryRowViewModel,
+    'rowIndex' | 'visible' | 'bucketKey' | 'bucketHeader' | 'resolvedPromptId'
+  >[]
+): HistoryBucketJumpTarget[] {
+  const targets: HistoryBucketJumpTarget[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const vm of viewModels) {
+    if (!vm.visible) continue;
+    const label = vm.bucketHeader?.trim() ?? '';
+    if (!label) continue;
+    const key = vm.bucketKey?.trim() || label.toLowerCase();
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    targets.push({
+      bucketKey: key,
+      label,
+      rowIndex: vm.rowIndex,
+      promptId: vm.resolvedPromptId ?? null,
+    });
+  }
+
+  return targets;
 }
 
 export function normalizeHistoryTitle(raw: string): string {
@@ -1584,6 +1624,8 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
     }
   }
 
+  const bucketTargets = extractVisibleBucketJumpTargets(viewModels);
+
   return {
     viewModels,
     counts: {
@@ -1595,6 +1637,7 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
       foldedCount,
     },
     searchBypassActive,
+    bucketTargets,
   };
 }
 

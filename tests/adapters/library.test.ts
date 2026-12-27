@@ -16,7 +16,9 @@ import {
   getLibrarySearchQuery,
   isLibraryRoute,
   mountLibraryToolbar,
+  navigateToLibrary,
   openLibraryRow,
+  scrollToLibraryBucket,
   setLibraryCompactMode,
   setLibraryRowHidden,
   syncLibraryRowBadges,
@@ -638,6 +640,103 @@ describe('AI Studio /library adapter', () => {
     expect(document.querySelector(`[${LIBRARY_UPDATED_DISPLAY_ATTR}]`)).toBeNull();
     expect(document.querySelector(`[${LIBRARY_ROW_META_ATTR}]`)).toBeNull();
     expect(document.querySelector(`[${LIBRARY_COMPACT_ATTR}]`)).toBeNull();
+
+    await manager.disposeAll();
+    storage.dispose();
+  });
+
+  it('renders native + New Chat link, dynamic Jump to… bucket selector, smooth-scrolls to picked bucket, and resets placeholder', async () => {
+    history.replaceState({}, '', '/library');
+    mountSampleLibraryDom([
+      { title: 'Today Chat One', promptId: 'prompt_t1', updated: '15 minutes ago' },
+      { title: 'Today Chat Two', promptId: 'prompt_t2', updated: '2 hours ago' },
+      { title: '[TRANSFERRED] Older Nov Chat', promptId: 'prompt_nov1', updated: 'Nov 15, 2026' },
+    ]);
+
+    const trs = Array.from(document.querySelectorAll<HTMLElement>('tbody tr'));
+    const scrollSpies = trs.map((tr) => {
+      const spy = vi.fn();
+      tr.scrollIntoView = spy;
+      return spy;
+    });
+
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const ui = new ShadowHostManager(storage);
+    await ui.mount();
+
+    const manager = new PluginManager({
+      bus,
+      bridge: mockBridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+    });
+    manager.register(handoffPlugin);
+    await manager.boot();
+
+    const toolbarHost = document.querySelector<HTMLElement>(`[${LIBRARY_TOOLBAR_ATTR}="1"]`);
+    const toolbarShadow = toolbarHost?.shadowRoot;
+    expect(toolbarShadow).toBeTruthy();
+
+    // 1. Prominent native <a href="/prompts/new_chat"> + New Chat button
+    const newChatLink = toolbarShadow?.querySelector<HTMLAnchorElement>('a.aispp-ho-new-chat');
+    expect(newChatLink).toBeTruthy();
+    expect(newChatLink?.getAttribute('href')).toBe('/prompts/new_chat');
+    expect(newChatLink?.textContent).toBe('+ New Chat');
+    expect(newChatLink?.title).toBe('Start a new chat (middle-click for new tab)');
+
+    // 2. Dynamic Jump to… selector lists visible buckets in order
+    const jumpSelect = toolbarShadow?.querySelector<HTMLSelectElement>('select.aispp-ho-jump-select');
+    expect(jumpSelect).toBeTruthy();
+    expect(jumpSelect?.hidden).toBe(false);
+    const optionTexts = Array.from(jumpSelect?.options ?? []).map((o) => o.textContent);
+    expect(optionTexts).toEqual(['Jump to…', 'Today', 'November 2026']);
+
+    // Selecting "November 2026" smooth-scrolls to row 2 and resets back to placeholder
+    if (jumpSelect) {
+      jumpSelect.value = 'month:2026-11';
+      jumpSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    expect(scrollSpies[2]).toHaveBeenCalledTimes(1);
+    expect(scrollSpies[2]).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
+    expect(jumpSelect?.value).toBe('');
+
+    // Selecting the same bucket again works because placeholder was reset
+    if (jumpSelect) {
+      jumpSelect.value = 'month:2026-11';
+      jumpSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    expect(scrollSpies[2]).toHaveBeenCalledTimes(2);
+    expect(jumpSelect?.value).toBe('');
+
+    // Switching filter to Active leaves only 1 visible bucket (Today) -> Jump selector hides cleanly
+    const activeFilterBtn = Array.from(
+      toolbarShadow?.querySelectorAll<HTMLButtonElement>('.aispp-ho-left button') ?? []
+    ).find((b) => b.textContent?.startsWith('Active'));
+    expect(activeFilterBtn).toBeDefined();
+    activeFilterBtn?.click();
+
+    expect(jumpSelect?.hidden).toBe(true);
+
+    // Direct helper check: hidden bucket row is skipped; visible bucket row scrolls
+    expect(scrollToLibraryBucket('November 2026', document)).toBe(false);
+    expect(scrollToLibraryBucket('Today', document)).toBe(true);
+    expect(scrollSpies[0]).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
+
+    // Injected CSS sets scroll-margin-top on bucket start rows
+    const libStyle = document.querySelector('style[data-aispp-history-style="1"]')?.textContent ?? '';
+    expect(libStyle).toContain('scroll-margin-top:');
+
+    // navigateToLibrary clicks native /library link when off /library
+    history.replaceState({}, '', '/prompts/new_chat');
+    const navLink = document.createElement('a');
+    navLink.href = '/library';
+    const navClickSpy = vi.fn((e: Event) => e.preventDefault());
+    navLink.addEventListener('click', navClickSpy);
+    document.body.appendChild(navLink);
+    expect(navigateToLibrary()).toBe(true);
+    expect(navClickSpy).toHaveBeenCalledTimes(1);
 
     await manager.disposeAll();
     storage.dispose();

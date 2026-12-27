@@ -3,6 +3,7 @@ import type { ChatStatsMap, ChatTelemetryStats } from '../../src/plugins/handoff
 import {
   buildHistoryChainPopoverModel,
   buildSingleChatMetaItems,
+  extractVisibleBucketJumpTargets,
   formatFlatChainPillLabel,
   formatGroupedChainPillLabel,
   formatHistoryStepTitle,
@@ -1159,5 +1160,68 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
       { kind: 'note', text: '📝 Follow up on migration script', tooltip: 'Follow up on migration script' },
     ]);
     expect(buildSingleChatMetaItems(null, null)).toEqual([]);
+  });
+
+  it('extracts ordered, deduplicated visible bucket jump targets while excluding hidden and filtered rows', () => {
+    const fixedNow = new Date(2026, 11, 27, 15, 0, 0).getTime(); // Sun Dec 27, 2026
+
+    const rows: HistoryRowInput[] = [
+      { index: 0, promptId: 'p_today_1', title: 'Alpha Today', updatedText: '10 minutes ago' },
+      { index: 1, promptId: 'p_today_2', title: 'Beta Today', updatedText: '2 hours ago' },
+      { index: 2, promptId: 'p_yest_1', title: '[TRANSFERRED] Gamma Yesterday', updatedText: 'Yesterday' },
+      { index: 3, promptId: 'p_p7_1', title: 'Delta Past Week', updatedText: '3 days ago' },
+      { index: 4, promptId: 'p_dec_1', title: 'Epsilon Early Dec', updatedText: 'Dec 10, 2026' },
+      { index: 5, promptId: 'p_nov_1', title: 'Zeta Nov', updatedText: 'Nov 15, 2026' },
+      { index: 6, promptId: 'p_nov_2', title: 'Eta Nov Older', updatedText: 'Nov 2, 2026' },
+    ];
+
+    const allRes = organizeHistoryRows({
+      rows,
+      lineage: createEmptyLineageStore(),
+      pins: [],
+      filter: 'all',
+      groupChains: true,
+      searchQuery: '',
+      now: fixedNow,
+    });
+
+    expect(allRes.bucketTargets).toEqual([
+      { bucketKey: 'today', label: 'Today', rowIndex: 0, promptId: 'p_today_1' },
+      { bucketKey: 'yesterday', label: 'Yesterday', rowIndex: 2, promptId: 'p_yest_1' },
+      { bucketKey: 'past-7-days', label: 'Past 7 Days', rowIndex: 3, promptId: 'p_p7_1' },
+      { bucketKey: 'month:2026-12', label: 'December 2026', rowIndex: 4, promptId: 'p_dec_1' },
+      { bucketKey: 'month:2026-11', label: 'November 2026', rowIndex: 5, promptId: 'p_nov_1' },
+    ]);
+
+    // Switching to Active excludes the transferred Yesterday row's bucket completely
+    const activeRes = organizeHistoryRows({
+      rows,
+      lineage: createEmptyLineageStore(),
+      pins: [],
+      filter: 'active',
+      groupChains: true,
+      searchQuery: '',
+      now: fixedNow,
+    });
+
+    expect(activeRes.bucketTargets.map((t) => t.label)).toEqual([
+      'Today',
+      'Past 7 Days',
+      'December 2026',
+      'November 2026',
+    ]);
+
+    // Direct helper deduplicates repeated bucket keys and ignores hidden / empty-header rows
+    const synthetic = extractVisibleBucketJumpTargets([
+      { rowIndex: 0, visible: false, bucketKey: 'today', bucketHeader: 'Today', resolvedPromptId: 'p0' },
+      { rowIndex: 1, visible: true, bucketKey: 'today', bucketHeader: 'Today', resolvedPromptId: 'p1' },
+      { rowIndex: 2, visible: true, bucketKey: 'today', bucketHeader: 'Today', resolvedPromptId: 'p2' },
+      { rowIndex: 3, visible: true, bucketKey: 'yesterday', bucketHeader: null, resolvedPromptId: 'p3' },
+      { rowIndex: 4, visible: true, bucketKey: 'month:2026-11', bucketHeader: 'November 2026', resolvedPromptId: null },
+    ]);
+    expect(synthetic).toEqual([
+      { bucketKey: 'today', label: 'Today', rowIndex: 1, promptId: 'p1' },
+      { bucketKey: 'month:2026-11', label: 'November 2026', rowIndex: 4, promptId: null },
+    ]);
   });
 });

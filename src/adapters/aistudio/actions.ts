@@ -12,8 +12,10 @@ import {
 } from './layout';
 import {
   clearLibraryRowEnhancements,
+  isLibraryRoute,
   mountLibraryToolbar,
   openLibraryRow,
+  scrollToLibraryBucket,
   setLibraryCompactMode,
   setLibraryRowHidden,
   syncLibraryRowBadges,
@@ -955,6 +957,43 @@ export async function navigateToNewChat(opts: NavigateNewChatOptions = {}): Prom
   return Boolean(findPromptTextarea());
 }
 
+export function navigateToLibrary(): boolean {
+  if (isLibraryRoute(location.pathname)) {
+    return true;
+  }
+
+  const sidebar = findLeftSidebar();
+  if (sidebar) {
+    const items = getSidebarItemCandidates(sidebar);
+    const historyBtn = items.find((el) => {
+      const label = getCleanSidebarLabel(el);
+      return label === 'history' || label === 'my library' || label === 'library';
+    });
+    if (historyBtn) {
+      historyBtn.click();
+      return true;
+    }
+  }
+
+  const nativeLinks = Array.from(
+    document.querySelectorAll<HTMLAnchorElement>(
+      'a[href="/library"], a[href$="/library"], a[href="/app/library"]'
+    )
+  );
+  for (const link of nativeLinks) {
+    if (link.closest('#aispp-shadow-host, [data-aispp-root="1"]')) continue;
+    link.click();
+    return true;
+  }
+
+  try {
+    location.assign('/library');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function navigateToPrompt(chatId: string): boolean {
   const id = (chatId ?? '').trim();
   if (!id) return false;
@@ -1836,6 +1875,7 @@ export const aistudioActions: AiStudioActions = {
   hydrateAndReadAllTurns,
   scrollToTurnIndex,
   navigateToNewChat,
+  navigateToLibrary,
   navigateToPrompt,
   scrubPromptBoxOverlays,
   listAvailableModels,
@@ -1851,6 +1891,7 @@ export const aistudioActions: AiStudioActions = {
   mountLibraryToolbar,
   unmountLibraryToolbar,
   openLibraryRow,
+  scrollToLibraryBucket,
   setLibraryRowHidden,
   setLibraryCompactMode,
   syncLibraryRowUpdatedCell,

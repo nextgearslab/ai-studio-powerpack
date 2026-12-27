@@ -233,6 +233,12 @@ async function bootstrap(): Promise<void> {
     ui,
     onOpenHealth: () => healthModal.open(),
     onOpenBackup: () => drawer.openBackupModal('export'),
+    onOpenHistory: () => {
+      aistudioAdapter.actions.navigateToLibrary();
+    },
+    onNewChat: () => {
+      void aistudioAdapter.actions.navigateToNewChat({ waitForReadyMs: 0 });
+    },
   });
   commandPalette.mount();
   await ui.mount();

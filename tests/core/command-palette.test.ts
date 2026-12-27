@@ -262,4 +262,62 @@ describe('CommandPalette UI & keyboard behavior', () => {
     await manager.disposeAll();
     storage.dispose();
   });
+
+  it('registers New Chat and Open History (/library) quick navigation commands and invokes their callbacks', async () => {
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const ui = new ShadowHostManager(storage);
+    const manager = new PluginManager({
+      bus,
+      bridge: mockBridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+    });
+
+    const openHistorySpy = vi.fn();
+    const newChatSpy = vi.fn();
+
+    await ui.mount();
+    await manager.boot();
+
+    const palette = new CommandPalette({
+      manager,
+      ui,
+      onOpenHistory: openHistorySpy,
+      onNewChat: newChatSpy,
+    });
+    palette.mount();
+
+    const shadow = document.getElementById('aispp-shadow-host')?.shadowRoot;
+    palette.open();
+
+    const input = shadow?.querySelector<HTMLInputElement>('.aispp-cmd-input');
+    const labels = Array.from(shadow?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? []).map(
+      (el) => el.textContent ?? ''
+    );
+    expect(labels.some((t) => t.includes('New Chat'))).toBe(true);
+    expect(labels.some((t) => t.includes('Open History (/library)'))).toBe(true);
+
+    // Filter by "library" and execute Open History
+    if (input) {
+      input.value = 'library';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    }
+    expect(openHistorySpy).toHaveBeenCalledTimes(1);
+
+    // Re-open, filter by "new chat", and execute New Chat
+    palette.open();
+    if (input) {
+      input.value = 'new chat';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    }
+    expect(newChatSpy).toHaveBeenCalledTimes(1);
+
+    palette.dispose();
+    await manager.disposeAll();
+    storage.dispose();
+  });
 });

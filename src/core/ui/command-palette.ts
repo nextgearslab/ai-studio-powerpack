@@ -29,6 +29,8 @@ export interface CommandPaletteOptions {
   ui: ShadowHostManager;
   onOpenHealth?: () => void;
   onOpenBackup?: () => void;
+  onOpenHistory?: () => void | Promise<void>;
+  onNewChat?: () => void | Promise<void>;
 }
 
 const CATEGORY_ORDER: Record<CommandCategory, number> = {
@@ -247,6 +249,8 @@ export class CommandPalette {
   private readonly ui: ShadowHostManager;
   private readonly onOpenHealth?: () => void;
   private readonly onOpenBackup?: () => void;
+  private readonly onOpenHistory?: () => void | Promise<void>;
+  private readonly onNewChat?: () => void | Promise<void>;
 
   private dialogEl: HTMLDialogElement | null = null;
   private inputEl: HTMLInputElement | null = null;
@@ -271,6 +275,8 @@ export class CommandPalette {
     this.ui = opts.ui;
     this.onOpenHealth = opts.onOpenHealth;
     this.onOpenBackup = opts.onOpenBackup;
+    this.onOpenHistory = opts.onOpenHistory;
+    this.onNewChat = opts.onNewChat;
   }
 
   mount(): void {
@@ -391,6 +397,42 @@ export class CommandPalette {
         shortcut: qa.shortcut,
         keywords: qa.label !== displayLabel ? [qa.label] : undefined,
         execute: () => qa.onClick(),
+      });
+    }
+
+    // 1b. Quick navigation actions (if not already registered by a plugin)
+    if (
+      this.onNewChat &&
+      !items.some((item) => item.label.trim().toLowerCase() === 'new chat')
+    ) {
+      const openNewChat = this.onNewChat;
+      items.push({
+        id: 'nav:new-chat',
+        label: 'New Chat',
+        category: 'action',
+        pluginName: 'Navigation',
+        icon: '➕',
+        keywords: ['new', 'chat', 'prompt', 'playground', 'start', 'create'],
+        execute: () => openNewChat(),
+      });
+    }
+
+    if (
+      this.onOpenHistory &&
+      !items.some((item) => {
+        const lower = item.label.trim().toLowerCase();
+        return lower === 'open history' || lower === 'open history (/library)';
+      })
+    ) {
+      const openHistory = this.onOpenHistory;
+      items.push({
+        id: 'nav:open-history',
+        label: 'Open History (/library)',
+        category: 'action',
+        pluginName: 'Navigation',
+        icon: '🕘',
+        keywords: ['history', 'library', 'chats', 'prompts', 'home', 'all chats'],
+        execute: () => openHistory(),
       });
     }
 

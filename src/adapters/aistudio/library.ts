@@ -193,6 +193,11 @@ const LIBRARY_PAGE_CSS = `
 }
 
 /* Time-bucket section dividers (zero <tr> reparenting, zero column shift) */
+tr.aispp-lib-bucket-start,
+tr.aispp-lib-bucket-start > td {
+  scroll-margin-top: 72px;
+}
+
 tr.aispp-lib-bucket-start > td {
   border-top: 1px solid rgba(138, 180, 248, 0.28) !important;
   padding-top: 26px !important;
@@ -862,6 +867,50 @@ export function openLibraryRow(row: LibraryRowInfo, navigateFn?: (url: string) =
 
   if (target && typeof target.click === 'function') {
     target.click();
+    return true;
+  }
+  return false;
+}
+
+export function scrollToLibraryBucket(
+  bucketHeader: string,
+  doc: Document = document,
+  fallbackRowIndex?: number
+): boolean {
+  const targetLabel = (bucketHeader ?? '').trim();
+  const { tableEl } = getLibraryElements(doc);
+  if (!tableEl) return false;
+
+  ensureLibraryPageStyles(doc);
+
+  let targetRow: HTMLElement | null = null;
+
+  if (targetLabel) {
+    const candidates = Array.from(
+      tableEl.querySelectorAll<HTMLElement>(
+        `tr.aispp-lib-bucket-start[${LIBRARY_BUCKET_HEADER_ATTR}]`
+      )
+    );
+    targetRow =
+      candidates.find(
+        (tr) =>
+          tr.getAttribute(LIBRARY_ROW_HIDDEN_ATTR) !== 'true' &&
+          tr.getAttribute(LIBRARY_BUCKET_HEADER_ATTR) === targetLabel
+      ) ?? null;
+  }
+
+  if (!targetRow && typeof fallbackRowIndex === 'number' && fallbackRowIndex >= 0) {
+    const rows = getLibraryRows(doc);
+    const match = rows[fallbackRowIndex];
+    if (match && match.rowEl.getAttribute(LIBRARY_ROW_HIDDEN_ATTR) !== 'true') {
+      targetRow = match.rowEl;
+    }
+  }
+
+  if (!targetRow) return false;
+
+  if (typeof targetRow.scrollIntoView === 'function') {
+    targetRow.scrollIntoView({ behavior: 'smooth', block: 'start' });
     return true;
   }
   return false;
