@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { buildReleaseNotes } from './release-notes.mjs';
 
 const rootDir = process.cwd();
 const distDir = path.join(rootDir, 'dist');
@@ -102,68 +103,12 @@ function getCommitSubjectsSince(prevTag) {
     .filter(Boolean);
 }
 
-function buildChangelogSection(version, prevTag, commits) {
-  if (!prevTag && version === '1.0.0') {
-    const lines = [
-      '## Highlights',
-      '',
-      '- **8 Modular Plugins (live-toggleable, zero page reload):**',
-      '  - **Config Save** — Auto-saves & restores model, thinking level, and tool toggles with zero-flash `document_start` model redirect.',
-      '  - **Draft Guard** — Auto-saves unsent drafts per chat and across new Playground tabs.',
-      '  - **Real Sidebar Links** — Native `<a>` overlays for middle-click, Ctrl/Cmd+click, and right-click with route learning.',
-      '  - **No Idle FX** — Disables seasonal frost/diorama and idle prompt-box animations.',
-      '  - **Handoff Workflow** — Full-Chat Memory Transfer briefs (`Universal`, `Coding / Repo`, `Custom`) with mid-run quota-limit fallback model picker and autosave wait.',
-      '  - **Usage Meter** — Live per-turn token tracker, Midnight Pacific reset countdown, 5-tab analytics dashboard, learned weekday/weekend daily caps, lockout detection, and CSV/JSON import & export.',
-      '  - **Read Aloud** — On-demand speech playback per model reply with floating mini-player, ranked voice picker, and live voice preview.',
-      '  - **Voice Chat** *(OFF by default)* — Hands-free voice loop with auto-read, auto-mic, and silence auto-send.',
-      '- **Privacy & Security:** `storage`-only manifest permission, scoped strictly to `https://aistudio.google.com/*`, zero external network calls, zero telemetry, zero `innerHTML`, and Shadow DOM UI isolation.',
-    ];
-
-    if (commits.length > 0) {
-      lines.push('', '## Included Commits', '');
-      for (const c of commits) {
-        lines.push(`- ${c}`);
-      }
-    }
-    return lines.join('\n');
+function readChangelogIfPresent() {
+  const changelogPath = path.join(rootDir, 'CHANGELOG.md');
+  if (!fs.existsSync(changelogPath)) {
+    return null;
   }
-
-  const features = [];
-  const fixes = [];
-  const other = [];
-
-  for (const line of commits) {
-    const match = line.match(/^([0-9a-f]+)\s+(.+)$/i);
-    if (!match) continue;
-    const [, hash, subject] = match;
-    if (/^feat(\([^)]+\))?:/i.test(subject)) {
-      features.push(`- ${subject} (\`${hash}\`)`);
-    } else if (/^fix(\([^)]+\))?:/i.test(subject)) {
-      fixes.push(`- ${subject} (\`${hash}\`)`);
-    } else {
-      other.push(`- ${subject} (\`${hash}\`)`);
-    }
-  }
-
-  const sections = [
-    prevTag ? `## Changes Since ${prevTag}` : '## Changelog',
-    '',
-  ];
-
-  if (features.length > 0) {
-    sections.push('### Features', '', ...features, '');
-  }
-  if (fixes.length > 0) {
-    sections.push('### Fixes', '', ...fixes, '');
-  }
-  if (other.length > 0) {
-    sections.push('### Maintenance & Other', '', ...other, '');
-  }
-  if (features.length === 0 && fixes.length === 0 && other.length === 0) {
-    sections.push('- No commits recorded.', '');
-  }
-
-  return sections.join('\n').trimEnd();
+  return fs.readFileSync(changelogPath, 'utf8');
 }
 
 function main() {
@@ -187,6 +132,12 @@ function main() {
   }
   if (!fs.existsSync(distManifestPath)) {
     throw new Error('dist/manifest.json not found after build.');
+  }
+  const distManifest = readJson(distManifestPath);
+  if (distManifest.version !== manifest.version) {
+    throw new Error(
+      `Version mismatch: dist/manifest.json has "${distManifest.version}" but public/manifest.json has "${manifest.version}".`
+    );
   }
 
   const version = manifest.version;
@@ -215,26 +166,17 @@ function main() {
   // 5. Generate release/v<version>/RELEASE_NOTES.md
   const prevTag = getPreviousVersionTag(version);
   const commits = getCommitSubjectsSince(prevTag);
-  const changelog = buildChangelogSection(version, prevTag, commits);
+  const changelogMarkdown = readChangelogIfPresent();
 
-  const releaseNotes = `# AI Studio Powerpack ${versionTag}
-
-${changelog}
-
-## Quick Install (Chrome / Chromium)
-
-1. Download **\`${zipFileName}\`** from the release assets below and unzip it to a local folder.
-2. Open \`chrome://extensions\` and enable **Developer mode** (top-right).
-3. Click **Load unpacked** and select the unzipped folder containing \`manifest.json\`.
-
-## Verification & Checksum
-
-- \`npm run typecheck\` — Passed
-- \`npm run test\` — Passed
-- \`npm run build\` — Passed (Manifest V3, \`storage\`-only permission, zero external network calls)
-- **Archive:** \`${zipFileName}\` (${zipSizeKb} KB)
-- **SHA-256:** \`${zipSha256}\`
-`;
+  const releaseNotes = buildReleaseNotes({
+    version,
+    prevTag,
+    commits,
+    changelogMarkdown,
+    zipFileName,
+    zipSizeKb,
+    zipSha256,
+  });
 
   fs.writeFileSync(notesPath, releaseNotes, 'utf8');
 
