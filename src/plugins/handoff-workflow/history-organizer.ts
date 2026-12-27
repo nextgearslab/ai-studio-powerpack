@@ -63,13 +63,15 @@ const HISTORY_TOOLBAR_SHADOW_CSS = `
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-  padding: 8px 12px;
+  flex-wrap: nowrap;
+  gap: 6px 10px;
+  min-height: 42px;
+  padding: 6px 10px;
   border-radius: 12px;
   background: var(--ho-bg);
   border: 1px solid var(--ho-border);
   color: var(--ho-text);
+  white-space: nowrap;
 }
 
 .aispp-ho-bar[data-theme="light"] {
@@ -95,25 +97,28 @@ const HISTORY_TOOLBAR_SHADOW_CSS = `
 .aispp-ho-right {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  gap: 4px;
 }
 
 .aispp-ho-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 10px;
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
   border-radius: 999px;
   border: 1px solid var(--ho-border);
   background: var(--ho-surface);
   color: var(--ho-muted);
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
-  line-height: 1.2;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: background 0.13s ease, border-color 0.13s ease, color 0.13s ease;
 }
 
@@ -143,15 +148,18 @@ const HISTORY_TOOLBAR_SHADOW_CSS = `
 .aispp-ho-search-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
+  gap: 4px;
+  height: 28px;
+  padding: 0 9px;
   border-radius: 999px;
   background: var(--ho-amber-bg);
   border: 1px solid var(--ho-amber-border);
   color: var(--ho-amber);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
+  line-height: 1;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .aispp-ho-search-pill[hidden] {
@@ -159,28 +167,31 @@ const HISTORY_TOOLBAR_SHADOW_CSS = `
 }
 
 .aispp-ho-fold-badge {
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 600;
-  padding: 0 5px;
+  line-height: 1;
+  padding: 2px 5px;
   border-radius: 999px;
   background: rgba(138, 180, 248, 0.2);
   color: var(--ho-accent);
+  white-space: nowrap;
 }
 
 .aispp-ho-jump-select {
-  height: 26px;
-  max-width: 152px;
-  padding: 0 8px 0 10px;
+  height: 28px;
+  max-width: 128px;
+  padding: 0 6px 0 8px;
   border-radius: 999px;
   border: 1px solid var(--ho-border);
   background-color: var(--ho-surface);
   color: var(--ho-muted);
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
-  line-height: 1.2;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   text-overflow: ellipsis;
   transition: background-color 0.13s ease, border-color 0.13s ease, color 0.13s ease;
 }
@@ -208,18 +219,20 @@ const HISTORY_TOOLBAR_SHADOW_CSS = `
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 5px 12px;
+  height: 28px;
+  padding: 0 10px;
   border-radius: 999px;
   border: 1px solid transparent;
   background: var(--ho-primary-bg);
   color: var(--ho-primary-text);
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
-  line-height: 1.2;
+  line-height: 1;
   text-decoration: none;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: background 0.13s ease, filter 0.13s ease;
 }
 
@@ -230,6 +243,19 @@ const HISTORY_TOOLBAR_SHADOW_CSS = `
 .aispp-ho-new-chat:focus-visible {
   outline: 2px solid var(--ho-accent);
   outline-offset: 2px;
+}
+
+@media (max-width: 960px) {
+  .aispp-ho-bar {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+
+  .aispp-ho-left,
+  .aispp-ho-right {
+    flex-wrap: wrap;
+    flex-shrink: 1;
+  }
 }
 `;
 

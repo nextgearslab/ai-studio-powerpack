@@ -39,6 +39,31 @@ const DATE_OR_TIME_RE =
   /\b(?:just now|today|yesterday|\d+\s*(?:sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years)\s+ago|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)\b|\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\s*(?:am|pm)?\b/i;
 
 const LIBRARY_PAGE_CSS = `
+[${LIBRARY_TOOLBAR_ATTR}="1"] {
+  display: block;
+  position: relative;
+  left: 50%;
+  transform: translateX(-50%);
+  align-self: flex-start;
+  width: max-content;
+  min-width: 100%;
+  max-width: min(1160px, calc(100vw - 64px));
+  margin: 0 0 12px 0;
+  box-sizing: border-box;
+}
+
+@media (max-width: 960px) {
+  [${LIBRARY_TOOLBAR_ATTR}="1"] {
+    position: static;
+    left: auto;
+    transform: none;
+    align-self: stretch;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
 [${LIBRARY_ROW_HIDDEN_ATTR}="true"] {
   display: none !important;
 }
