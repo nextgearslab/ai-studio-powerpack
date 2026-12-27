@@ -376,4 +376,86 @@ describe('real-links pinned chats plugin integration', () => {
 
     await manager.disposeAll();
   });
+
+  it('announces pin handler availability and handles decoupled pins:toggle events via EventBus', async () => {
+    window.history.replaceState({}, '', '/library');
+
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const uiHarness = createMockUiHarness();
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+
+    const availabilityChanges: boolean[] = [];
+    bus.on('pins:availability', ({ available }) => availabilityChanges.push(available));
+
+    const manager = new PluginManager({
+      bus,
+      bridge,
+      storage,
+      ui: uiHarness.ui,
+      adapter: aistudioAdapter,
+    });
+
+    manager.register(realLinksPlugin);
+    await manager.boot();
+
+    let responded = false;
+    bus.emit('pins:query-availability', {
+      onRespond: (ok) => {
+        responded = ok;
+      },
+    });
+    expect(responded).toBe(true);
+    expect(availabilityChanges).toContain(true);
+
+    // Toggle pin on via bus event (strips transfer prefix & invokes onHandled)
+    const pinResult = await new Promise<{ pinned: boolean; count: number }>((resolve) => {
+      bus.emit('pins:toggle', {
+        id: 'prompt_alpha_01',
+        title: '[TRANSFERRED] Project Alpha',
+        followLineage: true,
+        onHandled: resolve,
+      });
+    });
+    expect(pinResult).toEqual({ pinned: true, count: 1 });
+
+    const savedAfterPin = await storage.get<PinnedChat[]>(
+      STORAGE_KEYS.dataKey('real-links', PINS_DATA_KEY),
+      []
+    );
+    expect(savedAfterPin).toHaveLength(1);
+    expect(savedAfterPin[0]).toMatchObject({
+      id: 'prompt_alpha_01',
+      title: 'Project Alpha',
+      followLineage: true,
+    });
+
+    // Toggle pin off via bus event
+    const unpinResult = await new Promise<{ pinned: boolean; count: number }>((resolve) => {
+      bus.emit('pins:toggle', {
+        id: 'prompt_alpha_01',
+        title: 'Project Alpha',
+        onHandled: resolve,
+      });
+    });
+    expect(unpinResult).toEqual({ pinned: false, count: 0 });
+
+    // Disabling emits pins:availability false and stops answering queries
+    await manager.setEnabled('real-links', false);
+    expect(availabilityChanges[availabilityChanges.length - 1]).toBe(false);
+
+    let respondedAfterDisable = false;
+    bus.emit('pins:query-availability', {
+      onRespond: (ok) => {
+        respondedAfterDisable = ok;
+      },
+    });
+    expect(respondedAfterDisable).toBe(false);
+
+    await manager.disposeAll();
+  });
 });

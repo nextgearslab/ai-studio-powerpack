@@ -1,6 +1,6 @@
 import { OVERLAY_LINK_CLASS } from '../../adapters/aistudio/selectors';
 import type { SidebarPinnedItem } from '../../adapters/aistudio/types';
-import type { PluginContext, PowerpackPlugin } from '../../core/types';
+import type { PinsToggleEvent, PluginContext, PowerpackPlugin } from '../../core/types';
 import type { SavedRunConfig } from '../config-save';
 import type { LineageStore } from '../handoff-workflow/lineage';
 import {
@@ -125,6 +125,16 @@ class RealLinksController {
       void this.onUrlChanged();
     });
 
+    ctx.bus.on('pins:toggle', (ev) => {
+      void this.handleTogglePinEvent(ev);
+    });
+
+    ctx.bus.on('pins:query-availability', ({ onRespond }) => {
+      onRespond(true);
+    });
+
+    ctx.bus.emit('pins:availability', { available: true });
+
     ctx.storage.onDataChange<Record<string, string>>(ROUTES_DATA_KEY, (next) => {
       this.learnedRoutes = next && typeof next === 'object' ? next : {};
       this.scheduleScan();
@@ -193,6 +203,7 @@ class RealLinksController {
       this.registeredPinJumpIds.clear();
       this.ctx.ui.unmountDialog(PINS_DIALOG_ID);
       this.ctx.ui.removeStyleSheet(PINS_STYLE_ID);
+      this.ctx.bus.emit('pins:availability', { available: false });
     }
     this.pinsDialog = null;
 
@@ -277,6 +288,31 @@ class RealLinksController {
       pinnedNow ? `Pinned "${title || chatId}"` : 'Removed chat from Pinned Chats',
       { level: 'info', durationMs: 2200 }
     );
+  }
+
+  private async handleTogglePinEvent(ev: PinsToggleEvent): Promise<void> {
+    const ctx = this.ctx;
+    const id = (ev.id ?? '').trim();
+    if (!ctx || !id) return;
+
+    const title = (ev.title ?? '').trim() || undefined;
+    let pinnedNow = false;
+    const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) => {
+      const normalized = normalizePinnedChats(cur);
+      const res = togglePin(normalized, {
+        id,
+        title,
+        followLineage: ev.followLineage,
+      });
+      pinnedNow = res.pinned;
+      return res.pins;
+    });
+
+    this.pins = normalizePinnedChats(nextPins);
+    this.syncPinQuickActions();
+    this.renderSidebarPins();
+    this.pinsDialog?.render();
+    ev.onHandled?.({ pinned: pinnedNow, count: this.pins.length });
   }
 
   private async handleRenamePin(id: string, customLabel: string): Promise<void> {

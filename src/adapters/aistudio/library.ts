@@ -5,6 +5,8 @@ import type {
   LibraryRowBadgeSpec,
   LibraryRowInfo,
   LibraryRowMetaItem,
+  LibraryRowPinCallbacks,
+  LibraryRowPinSpec,
   LibraryRowUpdatedSpec,
 } from './types';
 
@@ -17,6 +19,8 @@ export const LIBRARY_COMPACT_ATTR = 'data-aispp-library-compact';
 export const LIBRARY_UPDATED_ENHANCED_ATTR = 'data-aispp-updated-enhanced';
 export const LIBRARY_UPDATED_DISPLAY_ATTR = 'data-aispp-updated-display';
 export const LIBRARY_ROW_META_ATTR = 'data-aispp-row-meta';
+export const LIBRARY_PIN_BTN_ATTR = 'data-aispp-pin-btn';
+export const LIBRARY_PIN_CELL_ATTR = 'data-aispp-pin-cell';
 
 const LIBRARY_ROUTE_RE = /^\/(?:u\/\d+\/)?(?:app\/)?library\/?$/i;
 
@@ -280,17 +284,83 @@ td:has([${LIBRARY_UPDATED_ENHANCED_ATTR}="1"]),
   box-sizing: border-box;
 }
 
-/* Keep trailing options menu column compact and aligned cleanly */
+/* Keep trailing options menu column compact and aligned cleanly with optional 1-click pin button */
 th.mat-column-options,
 td.mat-column-options,
 th.mat-column-actions,
 td.mat-column-actions,
 th.mat-column-menu,
-td.mat-column-menu {
-  width: 48px;
-  min-width: 48px;
+td.mat-column-menu,
+td[${LIBRARY_PIN_CELL_ATTR}="1"] {
+  width: 82px;
+  min-width: 82px;
   text-align: right;
   white-space: nowrap;
+}
+
+td[${LIBRARY_PIN_CELL_ATTR}="1"] ms-prompt-options-menu {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+}
+
+.aispp-lib-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin-right: 4px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: rgba(154, 160, 166, 0.9);
+  opacity: 0.24;
+  vertical-align: middle;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 0.14s ease, color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+.aispp-lib-pin-btn svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+  pointer-events: none;
+}
+
+tr:hover .aispp-lib-pin-btn,
+tr:focus-within .aispp-lib-pin-btn,
+[role="row"]:hover .aispp-lib-pin-btn,
+[role="row"]:focus-within .aispp-lib-pin-btn {
+  opacity: 0.78;
+}
+
+.aispp-lib-pin-btn:hover {
+  opacity: 1 !important;
+  color: #e8eaed;
+  background: rgba(138, 180, 248, 0.16);
+  border-color: rgba(138, 180, 248, 0.36);
+}
+
+.aispp-lib-pin-btn:focus-visible {
+  opacity: 1 !important;
+  outline: 2px solid #8ab4f8;
+  outline-offset: 2px;
+}
+
+.aispp-lib-pin-btn.is-pinned {
+  opacity: 1 !important;
+  color: #fdd663;
+  background: rgba(253, 214, 99, 0.14);
+  border-color: rgba(253, 214, 99, 0.42);
+}
+
+.aispp-lib-pin-btn.is-pinned:hover {
+  background: rgba(253, 214, 99, 0.24);
+  border-color: rgba(253, 214, 99, 0.72);
+  color: #fde293;
 }
 
 /* Enhanced Updated cell display (hides native text node cleanly without mutating Angular nodes) */
@@ -408,6 +478,11 @@ td.mat-column-menu {
   display: none;
 }
 
+[${LIBRARY_COMPACT_ATTR}="true"] .aispp-lib-pin-btn {
+  width: 24px;
+  height: 24px;
+}
+
 @media (prefers-color-scheme: light) {
   .aispp-lib-chain-btn {
     color: #1a73e8;
@@ -460,10 +535,29 @@ td.mat-column-menu {
   tr.aispp-lib-bucket-start > td[${LIBRARY_BUCKET_HEADER_ATTR}]::before {
     color: #1a73e8;
   }
+  .aispp-lib-pin-btn {
+    color: #5f6368;
+  }
+  .aispp-lib-pin-btn:hover {
+    color: #1a73e8;
+    background: rgba(26, 115, 232, 0.12);
+    border-color: rgba(26, 115, 232, 0.35);
+  }
+  .aispp-lib-pin-btn.is-pinned {
+    color: #b06000;
+    background: rgba(249, 171, 0, 0.14);
+    border-color: rgba(249, 171, 0, 0.45);
+  }
+  .aispp-lib-pin-btn.is-pinned:hover {
+    color: #8d4d00;
+    background: rgba(249, 171, 0, 0.24);
+    border-color: rgba(249, 171, 0, 0.7);
+  }
 }
 `;
 
 const badgeCallbacksMap = new WeakMap<HTMLElement, LibraryRowBadgeCallbacks>();
+const pinCallbacksMap = new WeakMap<HTMLElement, LibraryRowPinCallbacks>();
 
 function isOwnUiElement(el: Element | null): boolean {
   if (!el) return false;
@@ -522,6 +616,7 @@ function readCleanTextExcludingBadges(root: Element): string {
       el.hasAttribute(LIBRARY_BADGES_ATTR) ||
       el.hasAttribute(LIBRARY_UPDATED_DISPLAY_ATTR) ||
       el.hasAttribute(LIBRARY_ROW_META_ATTR) ||
+      el.hasAttribute(LIBRARY_PIN_BTN_ATTR) ||
       el.getAttribute('data-aispp-root') === '1'
     ) {
       return;
@@ -1307,6 +1402,120 @@ export function syncLibraryRowBadges(
   syncLibraryRowMeta(row, spec.metaItems);
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const PIN_ICON_PATH_OUTLINE =
+  'M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3zm-7.5 3c1.13-.83 1.5-2.08 1.5-3V4h4v5c0 .92.37 2.17 1.5 3h-7z';
+const PIN_ICON_PATH_FILLED =
+  'M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z';
+
+function buildPinSvgIcon(doc: Document, pinned: boolean): SVGSVGElement {
+  const svg = doc.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'currentColor');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const path = doc.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', pinned ? PIN_ICON_PATH_FILLED : PIN_ICON_PATH_OUTLINE);
+  svg.appendChild(path);
+  return svg;
+}
+
+function findRowOptionsSlot(row: LibraryRowInfo): {
+  cell: HTMLElement | null;
+  menuEl: HTMLElement | null;
+} {
+  const menuEl = row.rowEl.querySelector<HTMLElement>('ms-prompt-options-menu');
+  if (menuEl) {
+    const cell = menuEl.closest<HTMLElement>('td, [role="cell"]');
+    if (cell && row.rowEl.contains(cell)) {
+      return { cell, menuEl };
+    }
+    if (menuEl.parentElement && row.rowEl.contains(menuEl.parentElement)) {
+      return { cell: menuEl.parentElement, menuEl };
+    }
+  }
+
+  const cells = Array.from(row.rowEl.querySelectorAll<HTMLElement>('td, [role="cell"]'));
+  if (cells.length >= 2) {
+    const lastCell = cells[cells.length - 1];
+    if (lastCell !== row.titleEl && lastCell !== row.updatedEl && !lastCell.contains(row.titleEl)) {
+      return { cell: lastCell, menuEl: null };
+    }
+  }
+
+  return { cell: null, menuEl: null };
+}
+
+/**
+ * Mounts or updates a compact 1-click Pin / Unpin icon button right next to the trailing
+ * `⋮` options menu on a `/library` row without reparenting Angular nodes.
+ */
+export function syncLibraryRowPinButton(
+  row: LibraryRowInfo,
+  spec: LibraryRowPinSpec | null,
+  callbacks: LibraryRowPinCallbacks = {}
+): void {
+  const { cell, menuEl } = findRowOptionsSlot(row);
+  if (!cell) return;
+
+  const existing = cell.querySelector<HTMLButtonElement>(
+    `:scope > button[${LIBRARY_PIN_BTN_ATTR}="1"]`
+  );
+
+  if (!spec) {
+    if (existing) {
+      pinCallbacksMap.delete(existing);
+      existing.remove();
+    }
+    cell.removeAttribute(LIBRARY_PIN_CELL_ATTR);
+    return;
+  }
+
+  const doc = cell.ownerDocument || document;
+  ensureLibraryPageStyles(doc);
+
+  const label = spec.isPinned ? 'Unpin chat' : 'Pin chat';
+  const title = spec.title?.trim() || label;
+  const sig = `${spec.isPinned ? 1 : 0}|${title}`;
+
+  const btn = existing ?? doc.createElement('button');
+  if (!existing) {
+    btn.type = 'button';
+    btn.className = 'aispp-lib-pin-btn';
+    btn.setAttribute(LIBRARY_PIN_BTN_ATTR, '1');
+    btn.setAttribute('data-aispp-root', '1');
+    btn.addEventListener('click', (e: MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      pinCallbacksMap.get(btn)?.onToggle?.();
+    });
+  }
+
+  pinCallbacksMap.set(btn, callbacks);
+
+  if (btn.getAttribute('data-aispp-pin-sig') !== sig) {
+    btn.setAttribute('data-aispp-pin-sig', sig);
+    btn.classList.toggle('is-pinned', spec.isPinned);
+    btn.setAttribute('aria-pressed', String(spec.isPinned));
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('title', title);
+    while (btn.firstChild) {
+      btn.removeChild(btn.firstChild);
+    }
+    btn.appendChild(buildPinSvgIcon(doc, spec.isPinned));
+  }
+
+  if (menuEl && menuEl.parentElement === cell) {
+    if (btn.nextSibling !== menuEl) {
+      cell.insertBefore(btn, menuEl);
+    }
+  } else if (!existing) {
+    cell.appendChild(btn);
+  }
+
+  cell.setAttribute(LIBRARY_PIN_CELL_ATTR, '1');
+}
+
 export function clearLibraryRowEnhancements(doc: Document = document): void {
   doc.querySelectorAll(`[${LIBRARY_ROW_HIDDEN_ATTR}]`).forEach((el) => {
     el.removeAttribute(LIBRARY_ROW_HIDDEN_ATTR);
@@ -1332,6 +1541,12 @@ export function clearLibraryRowEnhancements(doc: Document = document): void {
   });
   doc.querySelectorAll(`[${LIBRARY_BADGES_ATTR}="1"]`).forEach((el) => {
     el.remove();
+  });
+  doc.querySelectorAll(`[${LIBRARY_PIN_BTN_ATTR}="1"]`).forEach((el) => {
+    el.remove();
+  });
+  doc.querySelectorAll(`[${LIBRARY_PIN_CELL_ATTR}]`).forEach((el) => {
+    el.removeAttribute(LIBRARY_PIN_CELL_ATTR);
   });
   unmountLibraryToolbar(doc);
   doc.querySelectorAll(`style[${LIBRARY_STYLE_ATTR}="1"]`).forEach((el) => {

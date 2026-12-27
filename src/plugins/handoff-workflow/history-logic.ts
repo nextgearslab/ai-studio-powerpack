@@ -123,6 +123,12 @@ export interface HistoryRowViewModel {
   visible: boolean;
   isTransferred: boolean;
   isPinned: boolean;
+  /** True when this row or (for a grouped chain head) a follow-lineage member of its chain is pinned. */
+  isChainPinned: boolean;
+  /** Exact promptId to toggle when clicking the row's 1-click Pin/Unpin button, or null if unavailable. */
+  pinTargetId: string | null;
+  /** Display title to pass when pinning `pinTargetId`. */
+  pinTargetTitle: string | null;
   chainId: string | null;
   chainRole: 'head' | 'member' | 'none';
   foldedIntoRowIndex: number | null;
@@ -1128,6 +1134,88 @@ interface MatchedRowState {
   matchedNodeId: string | null;
 }
 
+export interface LibraryRowPinTarget {
+  targetId: string;
+  title: string;
+  isPinned: boolean;
+}
+
+/**
+ * Resolves the exact target promptId, title, and effective pin state for a `/library` row's
+ * 1-click Pin / Unpin button. For grouped chain head rows, pins target the chain's active/latest
+ * promptId (matching `real-links` lineage-aware pins), and unpinning targets the active pin record
+ * (including a folded `followLineage: true` ancestor pin so duplicate pins are never created).
+ */
+export function resolveLibraryRowPinTarget(
+  row: Pick<HistoryRowInput, 'promptId' | 'title'>,
+  vm: Pick<
+    HistoryRowViewModel,
+    'resolvedPromptId' | 'chainId' | 'chainRole' | 'foldedMembers' | 'isPinned' | 'pinTargetId' | 'pinTargetTitle' | 'isChainPinned'
+  >,
+  lineage: LineageStore,
+  pins: readonly PinnedChat[]
+): LibraryRowPinTarget | null {
+  if (vm.pinTargetId) {
+    return {
+      targetId: vm.pinTargetId,
+      title: vm.pinTargetTitle ?? row.title,
+      isPinned: Boolean(vm.isChainPinned ?? vm.isPinned),
+    };
+  }
+
+  const normalizedLineage = normalizeLineageStore(lineage);
+  const normalizedPins = normalizePinnedChats(pins);
+  const effectiveId = vm.resolvedPromptId ?? row.promptId ?? null;
+  const isGroupedHead = vm.chainId !== null && vm.chainRole === 'head' && vm.foldedMembers.length > 0;
+
+  if (vm.isPinned && effectiveId) {
+    return {
+      targetId: effectiveId,
+      title: row.title,
+      isPinned: true,
+    };
+  }
+
+  if (isGroupedHead && vm.chainId !== null) {
+    const pinsById = new Map<string, PinnedChat>();
+    for (const p of normalizedPins) pinsById.set(p.id, p);
+
+    for (const member of vm.foldedMembers) {
+      if (!member.promptId) continue;
+      const memberPin = pinsById.get(member.promptId);
+      if (memberPin && memberPin.followLineage) {
+        return {
+          targetId: memberPin.id,
+          title: memberPin.title || member.title || row.title,
+          isPinned: true,
+        };
+      }
+    }
+
+    const chains = getLineageChains(normalizedLineage);
+    const chain = chains.find((c) => c.rootNode.id === vm.chainId);
+    const targetId = chain?.latestNodeId ?? effectiveId;
+    if (!targetId) return null;
+    const nodeTitle = normalizedLineage.nodes[targetId]?.title;
+    const title =
+      targetId !== effectiveId && nodeTitle && !isPlaceholderTitle(nodeTitle, targetId)
+        ? nodeTitle
+        : row.title;
+    return {
+      targetId,
+      title,
+      isPinned: Boolean(pinsById.has(targetId)),
+    };
+  }
+
+  if (!effectiveId) return null;
+  return {
+    targetId: effectiveId,
+    title: row.title,
+    isPinned: Boolean(vm.isPinned),
+  };
+}
+
 /**
  * Pure O(N) history organizer & chain consolidation engine for AI Studio's `/library` table.
  * Zero DOM dependencies — safe for 500+ rows in < 5ms.
@@ -1147,6 +1235,7 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
   const chatStats = options.chatStats ?? {};
   const nodeToChainId = new Map<string, string>();
   const chainLatestNodeId = new Map<string, string>();
+  const chainNodeIdsById = new Map<string, string[]>();
   const chainTotalStepsById = new Map<string, number>();
   const chainTotalTurnsById = new Map<string, number>();
   const chainMaxLastActiveById = new Map<string, number>();
@@ -1172,6 +1261,7 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
   for (const chain of chains) {
     const cid = chain.rootNode.id;
     chainLatestNodeId.set(cid, chain.latestNodeId);
+    chainNodeIdsById.set(cid, chain.nodeIds);
     const orderedSteps = flattenChainSteps(chain);
     chainTotalStepsById.set(cid, orderedSteps.length);
     for (const step of orderedSteps) {
@@ -1206,18 +1296,28 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
 
   // 2. Index pins in O(P)
   const pinnedIds = new Set<string>();
+  const pinnedById = new Map<string, PinnedChat>();
+  const pinnedByTitle = new Map<string, PinnedChat>();
   const pinnedTitles = new Set<string>();
   for (const pin of pins) {
-    if (pin.id) pinnedIds.add(pin.id);
+    if (pin.id) {
+      pinnedIds.add(pin.id);
+      pinnedById.set(pin.id, pin);
+    }
     if (pin.title && !isPlaceholderTitle(pin.title, pin.id)) {
-      pinnedTitles.add(normalizeHistoryTitle(pin.title));
+      const fullNorm = normalizeHistoryTitle(pin.title);
+      pinnedTitles.add(fullNorm);
+      if (!pinnedByTitle.has(fullNorm)) pinnedByTitle.set(fullNorm, pin);
       const base = getNormalizedBaseTitle(pin.title, renamePrefix);
       if (base && !isPlaceholderTitle(base, pin.id)) {
         pinnedTitles.add(base);
+        if (!pinnedByTitle.has(base)) pinnedByTitle.set(base, pin);
       }
     }
     if (pin.customLabel && !isPlaceholderTitle(pin.customLabel, pin.id)) {
-      pinnedTitles.add(normalizeHistoryTitle(pin.customLabel));
+      const customNorm = normalizeHistoryTitle(pin.customLabel);
+      pinnedTitles.add(customNorm);
+      if (!pinnedByTitle.has(customNorm)) pinnedByTitle.set(customNorm, pin);
     }
   }
 
@@ -1470,6 +1570,65 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
     const resolvedPromptId = st.input.promptId ?? st.matchedNodeId;
     const isGroupedHead = st.chainId !== null && chainRole === 'head' && foldedMembers.length > 0;
 
+    // Resolve lineage-aware pin target & visual pin state without double-counting `counts.pinned`
+    let isChainPinned = st.isPinned;
+    let pinTargetId: string | null = resolvedPromptId;
+    let pinTargetTitle: string | null = resolvedPromptId ? st.input.title : null;
+
+    if (st.isPinned) {
+      if (resolvedPromptId && pinnedById.has(resolvedPromptId)) {
+        pinTargetId = resolvedPromptId;
+        pinTargetTitle = pinnedById.get(resolvedPromptId)?.title || st.input.title;
+      } else {
+        const fullKey = normalizeHistoryTitle(st.input.title);
+        const baseKey = getNormalizedBaseTitle(st.input.title, renamePrefix);
+        const matchedPin = pinnedByTitle.get(fullKey) ?? (baseKey ? pinnedByTitle.get(baseKey) : undefined);
+        if (matchedPin) {
+          pinTargetId = matchedPin.id;
+          pinTargetTitle = matchedPin.title || st.input.title;
+        }
+      }
+    } else if (isGroupedHead && st.chainId !== null) {
+      let lineagePin: PinnedChat | null = null;
+      for (const member of foldedMembers) {
+        if (!member.promptId) continue;
+        const candidate = pinnedById.get(member.promptId);
+        if (candidate && candidate.followLineage) {
+          lineagePin = candidate;
+          break;
+        }
+      }
+      if (!lineagePin) {
+        const chainNodes = chainNodeIdsById.get(st.chainId) ?? [];
+        for (const nodeId of chainNodes) {
+          const candidate = pinnedById.get(nodeId);
+          if (candidate && candidate.followLineage) {
+            lineagePin = candidate;
+            break;
+          }
+        }
+      }
+      if (lineagePin) {
+        isChainPinned = true;
+        pinTargetId = lineagePin.id;
+        pinTargetTitle = lineagePin.title || st.input.title;
+      } else {
+        const latestId = chainLatestNodeId.get(st.chainId) ?? resolvedPromptId;
+        pinTargetId = latestId ?? null;
+        if (latestId) {
+          const latestTitle = lineage.nodes[latestId]?.title;
+          pinTargetTitle =
+            latestId !== resolvedPromptId &&
+            latestTitle &&
+            !isPlaceholderTitle(latestTitle, latestId)
+              ? latestTitle
+              : st.input.title;
+        } else {
+          pinTargetTitle = null;
+        }
+      }
+    }
+
     // Resolve exact or estimated row timestamp (chatStats.lastActiveAt / chain max > DOM attr > fuzzy text)
     const rowMergedStats = resolvedPromptId
       ? mergeChatTelemetryStats(lineage.nodes[resolvedPromptId]?.stats, chatStats[resolvedPromptId])
@@ -1500,6 +1659,9 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
       visible,
       isTransferred: st.isTransferred,
       isPinned: st.isPinned,
+      isChainPinned,
+      pinTargetId,
+      pinTargetTitle,
       chainId: st.chainId,
       chainRole,
       foldedIntoRowIndex,

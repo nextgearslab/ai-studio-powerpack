@@ -15,6 +15,7 @@ import {
   parseFuzzyRelativeUpdatedText,
   resolveHistoryRowTimestamp,
   resolveHistoryTimeBucket,
+  resolveLibraryRowPinTarget,
   resolveStepTimestampMs,
   type HistoryRowInput,
 } from '../../src/plugins/handoff-workflow/history-logic';
@@ -1230,5 +1231,98 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
       { bucketKey: 'today', label: 'Today', rowIndex: 1, promptId: 'p1' },
       { bucketKey: 'month:2026-11', label: 'November 2026', rowIndex: 4, promptId: null },
     ]);
+  });
+
+  it('resolves lineage-aware 1-click pin targets for standalone, grouped chain, and folded ancestor pins without double-counting', () => {
+    const lineage = buildMultiStepLineage();
+    const rows: HistoryRowInput[] = [
+      { index: 0, promptId: 'prompt_alpha_03', title: 'Project Alpha Part 3', updatedText: '10m ago' },
+      { index: 1, promptId: 'prompt_alpha_01', title: '[TRANSFERRED] Project Alpha', updatedText: '2d ago' },
+      { index: 2, promptId: 'prompt_solo_01', title: 'Project Gamma', updatedText: '1h ago' },
+      { index: 3, promptId: null, title: 'Unlinked Local Row', updatedText: '3h ago' },
+    ];
+
+    // 1. Unpinned grouped head targets chain latest nodeId; unlinked null-id row returns null
+    const unpinnedRes = organizeHistoryRows({
+      rows,
+      lineage,
+      pins: [],
+      filter: 'all',
+      groupChains: true,
+      searchQuery: '',
+    });
+    expect(unpinnedRes.counts.pinned).toBe(0);
+    expect(unpinnedRes.viewModels[0]).toMatchObject({
+      isPinned: false,
+      isChainPinned: false,
+      pinTargetId: 'prompt_alpha_03',
+      pinTargetTitle: 'Project Alpha Part 3',
+    });
+    expect(unpinnedRes.viewModels[2]).toMatchObject({
+      isPinned: false,
+      isChainPinned: false,
+      pinTargetId: 'prompt_solo_01',
+      pinTargetTitle: 'Project Gamma',
+    });
+    expect(unpinnedRes.viewModels[3]).toMatchObject({
+      isPinned: false,
+      isChainPinned: false,
+      pinTargetId: null,
+      pinTargetTitle: null,
+    });
+    expect(
+      resolveLibraryRowPinTarget(rows[0], unpinnedRes.viewModels[0], lineage, [])
+    ).toEqual({
+      targetId: 'prompt_alpha_03',
+      title: 'Project Alpha Part 3',
+      isPinned: false,
+    });
+    expect(
+      resolveLibraryRowPinTarget(rows[3], unpinnedRes.viewModels[3], lineage, [])
+    ).toBeNull();
+
+    // 2. Follow-lineage ancestor pin marks grouped head as isChainPinned and targets ancestor id (no duplicate pin, no double count)
+    const ancestorPins: PinnedChat[] = [
+      { id: 'prompt_alpha_01', title: 'Project Alpha', pinnedAt: 1000, followLineage: true },
+    ];
+    const ancestorPinnedRes = organizeHistoryRows({
+      rows,
+      lineage,
+      pins: ancestorPins,
+      filter: 'all',
+      groupChains: true,
+      searchQuery: '',
+    });
+    expect(ancestorPinnedRes.counts.pinned).toBe(1);
+    expect(ancestorPinnedRes.viewModels[0]).toMatchObject({
+      isPinned: false,
+      isChainPinned: true,
+      pinTargetId: 'prompt_alpha_01',
+      pinTargetTitle: 'Project Alpha',
+    });
+
+    // 3. With followLineage: false on a flat/ungrouped view, head row stays unpinned and targets itself
+    const nonFollowPins: PinnedChat[] = [
+      { id: 'prompt_alpha_01', title: 'Project Alpha', pinnedAt: 1000, followLineage: false },
+    ];
+    const ungroupedRes = organizeHistoryRows({
+      rows,
+      lineage,
+      pins: nonFollowPins,
+      filter: 'all',
+      groupChains: false,
+      searchQuery: '',
+    });
+    expect(ungroupedRes.counts.pinned).toBe(1);
+    expect(ungroupedRes.viewModels[0]).toMatchObject({
+      isPinned: false,
+      isChainPinned: false,
+      pinTargetId: 'prompt_alpha_03',
+    });
+    expect(ungroupedRes.viewModels[1]).toMatchObject({
+      isPinned: true,
+      isChainPinned: true,
+      pinTargetId: 'prompt_alpha_01',
+    });
   });
 });

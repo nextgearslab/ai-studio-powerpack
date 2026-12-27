@@ -3,6 +3,8 @@ import {
   LIBRARY_BADGES_ATTR,
   LIBRARY_BUCKET_HEADER_ATTR,
   LIBRARY_COMPACT_ATTR,
+  LIBRARY_PIN_BTN_ATTR,
+  LIBRARY_PIN_CELL_ATTR,
   LIBRARY_ROW_HIDDEN_ATTR,
   LIBRARY_ROW_META_ATTR,
   LIBRARY_STYLE_ATTR,
@@ -23,6 +25,7 @@ import {
   setLibraryRowHidden,
   syncLibraryRowBadges,
   syncLibraryRowBucket,
+  syncLibraryRowPinButton,
   syncLibraryRowUpdatedCell,
 } from '../../src/adapters/aistudio';
 import { EventBus } from '../../src/core/event-bus';
@@ -31,6 +34,7 @@ import { StorageManager, type StorageBackend } from '../../src/core/storage';
 import type { MainBridgeClient } from '../../src/core/types';
 import { ShadowHostManager } from '../../src/core/ui/shadow-host';
 import { plugin as handoffPlugin } from '../../src/plugins/handoff-workflow';
+import { plugin as realLinksPlugin } from '../../src/plugins/real-links';
 import {
   CHAT_STATS_DATA_KEY,
   type ChatStatsMap,
@@ -737,6 +741,131 @@ describe('AI Studio /library adapter', () => {
     document.body.appendChild(navLink);
     expect(navigateToLibrary()).toBe(true);
     expect(navClickSpy).toHaveBeenCalledTimes(1);
+
+    await manager.disposeAll();
+    storage.dispose();
+  });
+
+  it('mounts 1-click Pin / Unpin button next to ⋮ without reparenting, syncs with real-links, updates Pinned filter live, and hides when real-links is disabled', async () => {
+    history.replaceState({}, '', '/library');
+    mountSampleLibraryDom([
+      { title: 'Project Alpha Latest', promptId: 'prompt_alpha_02', updated: '5m ago' },
+      { title: '[TRANSFERRED] Project Alpha OG', promptId: 'prompt_alpha_01', updated: '1h ago' },
+      { title: 'Project Beta Solo', promptId: 'prompt_beta_01', updated: '2h ago' },
+    ]);
+
+    const trs = Array.from(document.querySelectorAll<HTMLElement>('tbody tr'));
+    const tbody = document.querySelector('tbody');
+    const menuEl0 = trs[0].querySelector('ms-prompt-options-menu');
+    const menuClickSpy = vi.fn();
+    menuEl0?.addEventListener('click', menuClickSpy);
+    const rowClickSpy = vi.fn();
+    trs[0].addEventListener('click', rowClickSpy);
+
+    const storage = new StorageManager(createMemoryBackend());
+    let lineage = createEmptyLineageStore();
+    lineage = addLineageLink(lineage, {
+      fromId: 'prompt_alpha_01',
+      toId: 'prompt_alpha_02',
+      fromTitle: 'Project Alpha OG',
+      toTitle: 'Project Alpha Latest',
+      createdAt: 1000,
+    }).store;
+    await storage.set(`aispp:data:handoff-workflow:${LINEAGE_DATA_KEY}`, lineage);
+
+    const bus = new EventBus();
+    const ui = new ShadowHostManager(storage);
+    await ui.mount();
+
+    const manager = new PluginManager({
+      bus,
+      bridge: mockBridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+    });
+    manager.register(realLinksPlugin);
+    manager.register(handoffPlugin);
+    await manager.boot();
+
+    const toolbarHost = document.querySelector<HTMLElement>(`[${LIBRARY_TOOLBAR_ATTR}="1"]`);
+    const toolbarShadow = toolbarHost?.shadowRoot;
+    const getPinnedFilterBtn = () =>
+      Array.from(toolbarShadow?.querySelectorAll<HTMLButtonElement>('.aispp-ho-left button') ?? []).find(
+        (b) => b.textContent?.startsWith('Pinned')
+      );
+
+    // Zero reparenting of Angular <tr> rows or ms-prompt-options-menu
+    expect(Array.from(tbody?.children ?? [])).toEqual(trs);
+    const pinBtn0 = trs[0].querySelector<HTMLButtonElement>(`button[${LIBRARY_PIN_BTN_ATTR}="1"]`);
+    const pinBtn2 = trs[2].querySelector<HTMLButtonElement>(`button[${LIBRARY_PIN_BTN_ATTR}="1"]`);
+    expect(pinBtn0).not.toBeNull();
+    expect(pinBtn2).not.toBeNull();
+    expect(pinBtn0?.nextSibling).toBe(menuEl0);
+    expect(pinBtn0?.closest('td')?.getAttribute(LIBRARY_PIN_CELL_ATTR)).toBe('1');
+    expect(pinBtn0?.getAttribute('aria-label')).toBe('Pin chat');
+    expect(pinBtn0?.getAttribute('aria-pressed')).toBe('false');
+    expect(getPinnedFilterBtn()?.textContent).toBe('Pinned(0)');
+
+    // Calm UX: no duplicate emoji 📌 badge when interactive pin button is mounted
+    expect(trs[0].querySelector('.aispp-lib-pin-badge')).toBeNull();
+
+    // Clicking Pin on grouped chain row pins the chain's latest/active promptId without bubbling
+    pinBtn0?.click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(rowClickSpy).not.toHaveBeenCalled();
+    expect(menuClickSpy).not.toHaveBeenCalled();
+    expect(pinBtn0?.getAttribute('aria-label')).toBe('Unpin chat');
+    expect(pinBtn0?.getAttribute('aria-pressed')).toBe('true');
+    expect(pinBtn0?.classList.contains('is-pinned')).toBe(true);
+    expect(getPinnedFilterBtn()?.textContent).toBe('Pinned(1)');
+
+    const storedPins = await storage.get<Array<{ id: string; title: string }>>(
+      'aispp:data:real-links:pins',
+      []
+    );
+    expect(storedPins.map((p) => p.id)).toEqual(['prompt_alpha_02']);
+
+    // Pin standalone row too -> Pinned (2)
+    pinBtn2?.click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(getPinnedFilterBtn()?.textContent).toBe('Pinned(2)');
+
+    // Switch to Pinned filter -> only rows 0 and 2 visible
+    getPinnedFilterBtn()?.click();
+    expect(trs[0].hasAttribute(LIBRARY_ROW_HIDDEN_ATTR)).toBe(false);
+    expect(trs[1].getAttribute(LIBRARY_ROW_HIDDEN_ATTR)).toBe('true');
+    expect(trs[2].hasAttribute(LIBRARY_ROW_HIDDEN_ATTR)).toBe(false);
+
+    // Unpinning while on the Pinned filter removes the row cleanly and decrements Pinned (N)
+    pinBtn2?.click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(getPinnedFilterBtn()?.textContent).toBe('Pinned(1)');
+    expect(trs[2].getAttribute(LIBRARY_ROW_HIDDEN_ATTR)).toBe('true');
+    expect(trs[0].hasAttribute(LIBRARY_ROW_HIDDEN_ATTR)).toBe(false);
+
+    // Disabling real-links live removes /library pin buttons cleanly (zero dead buttons)
+    await manager.setEnabled('real-links', false);
+    expect(document.querySelectorAll(`button[${LIBRARY_PIN_BTN_ATTR}="1"]`)).toHaveLength(0);
+    expect(document.querySelectorAll(`[${LIBRARY_PIN_CELL_ATTR}]`)).toHaveLength(0);
+    // Passive pin badge stays visible for still-pinned row 0
+    expect(trs[0].querySelector('.aispp-lib-pin-badge')?.textContent).toBe('📌');
+
+    // Re-enabling real-links live restores /library pin buttons with current pin state
+    await manager.setEnabled('real-links', true);
+    const restoredBtn0 = trs[0].querySelector<HTMLButtonElement>(`button[${LIBRARY_PIN_BTN_ATTR}="1"]`);
+    expect(restoredBtn0).not.toBeNull();
+    expect(restoredBtn0?.getAttribute('aria-pressed')).toBe('true');
+    expect(restoredBtn0?.classList.contains('is-pinned')).toBe(true);
+
+    // Adapter direct helper safety: re-reading rows ignores pin button & cleanup removes everything
+    const parsedRows = getLibraryRows(document);
+    expect(parsedRows[0].title).toBe('Project Alpha Latest');
+    syncLibraryRowPinButton(parsedRows[0], null);
+    expect(trs[0].querySelector(`button[${LIBRARY_PIN_BTN_ATTR}="1"]`)).toBeNull();
+
+    clearLibraryRowEnhancements(document);
+    expect(document.querySelector(`button[${LIBRARY_PIN_BTN_ATTR}="1"]`)).toBeNull();
 
     await manager.disposeAll();
     storage.dispose();

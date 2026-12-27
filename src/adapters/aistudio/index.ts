@@ -40,6 +40,8 @@ export {
   LIBRARY_BADGES_ATTR,
   LIBRARY_BUCKET_HEADER_ATTR,
   LIBRARY_COMPACT_ATTR,
+  LIBRARY_PIN_BTN_ATTR,
+  LIBRARY_PIN_CELL_ATTR,
   LIBRARY_ROW_HIDDEN_ATTR,
   LIBRARY_ROW_META_ATTR,
   LIBRARY_STYLE_ATTR,
@@ -60,6 +62,7 @@ export {
   setLibraryRowHidden,
   syncLibraryRowBadges,
   syncLibraryRowBucket,
+  syncLibraryRowPinButton,
   syncLibraryRowUpdatedCell,
   unmountLibraryToolbar,
 } from './library';

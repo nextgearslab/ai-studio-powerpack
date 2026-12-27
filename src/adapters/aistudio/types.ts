@@ -227,6 +227,15 @@ export interface LibraryRowBadgeCallbacks {
   onLinkClick?: (anchorEl: HTMLElement) => void;
 }
 
+export interface LibraryRowPinSpec {
+  isPinned: boolean;
+  title?: string;
+}
+
+export interface LibraryRowPinCallbacks {
+  onToggle?: () => void;
+}
+
 export interface HydrateTurnsOptions {
   onProgress?: (loaded: number, total: number) => void;
   signal?: AbortSignal;
@@ -390,6 +399,11 @@ export interface AiStudioActions {
     row: LibraryRowInfo,
     spec: LibraryRowBadgeSpec,
     callbacks?: LibraryRowBadgeCallbacks
+  ): void;
+  syncLibraryRowPinButton(
+    row: LibraryRowInfo,
+    spec: LibraryRowPinSpec | null,
+    callbacks?: LibraryRowPinCallbacks
   ): void;
   clearLibraryRowEnhancements(doc?: Document): void;
 }

@@ -283,7 +283,9 @@ export class HistoryPageOrganizer {
   private active = false;
   private filter: HistoryFilter = 'all';
   private pins: PinnedChat[] = [];
+  private pinsHandlerAvailable = false;
   private unsubPins: (() => void) | null = null;
+  private unsubPinsAvailability: (() => void) | null = null;
 
   private toolbarHostEl: HTMLDivElement | null = null;
   private toolbarShadow: ShadowRoot | null = null;
@@ -327,10 +329,26 @@ export class HistoryPageOrganizer {
       (next) => {
         this.pins = normalizePinnedChats(next);
         if (this.active) {
-          this.scheduleOrganize(50);
+          this.organizeNow();
         }
       }
     );
+
+    let available = false;
+    this.ctx.bus.emit('pins:query-availability', {
+      onRespond: (ok) => {
+        if (ok) available = true;
+      },
+    });
+    this.pinsHandlerAvailable = available;
+    this.unsubPinsAvailability = this.ctx.bus.on('pins:availability', ({ available: nextAvail }) => {
+      if (this.pinsHandlerAvailable === nextAvail) return;
+      this.pinsHandlerAvailable = nextAvail;
+      if (this.active) {
+        this.organizeNow();
+      }
+    });
+
     this.syncRouteState(typeof location !== 'undefined' ? location.pathname : '');
   }
 
@@ -385,6 +403,8 @@ export class HistoryPageOrganizer {
     this.deactivate();
     this.unsubPins?.();
     this.unsubPins = null;
+    this.unsubPinsAvailability?.();
+    this.unsubPinsAvailability = null;
   }
 
   private async loadPins(): Promise<void> {
@@ -800,11 +820,38 @@ export class HistoryPageOrganizer {
 
       const pill = vm.chainPill;
       const isUnlinkedTransferred = vm.isTransferred && vm.chainId === null;
+      const showRowPinButton = this.pinsHandlerAvailable && Boolean(vm.pinTargetId);
+
+      if (typeof this.ctx.adapter.actions.syncLibraryRowPinButton === 'function') {
+        if (showRowPinButton && vm.pinTargetId) {
+          const targetId = vm.pinTargetId;
+          const targetTitle = vm.pinTargetTitle ?? row.title;
+          const isPinnedVisual = vm.isChainPinned;
+          this.ctx.adapter.actions.syncLibraryRowPinButton(
+            row,
+            {
+              isPinned: isPinnedVisual,
+              title: isPinnedVisual ? 'Unpin chat' : 'Pin chat',
+            },
+            {
+              onToggle: () => {
+                this.ctx.bus.emit('pins:toggle', {
+                  id: targetId,
+                  title: targetTitle,
+                  followLineage: true,
+                });
+              },
+            }
+          );
+        } else {
+          this.ctx.adapter.actions.syncLibraryRowPinButton(row, null);
+        }
+      }
 
       this.ctx.adapter.actions.syncLibraryRowBadges(
         row,
         {
-          isPinned: vm.isPinned,
+          isPinned: showRowPinButton ? false : vm.isPinned || vm.isChainPinned,
           chainCount: pill ? pill.stepCount : 0,
           chainLabel: pill?.label,
           chainTitle: pill?.tooltip,

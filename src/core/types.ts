@@ -215,6 +215,21 @@ export interface HealthMonitorApi {
   buildHistoryReport(): string;
 }
 
+export interface PinsToggleEvent {
+  id: string;
+  title?: string;
+  followLineage?: boolean;
+  onHandled?: (result: { pinned: boolean; count: number }) => void;
+}
+
+export interface PinsAvailabilityEvent {
+  available: boolean;
+}
+
+export interface PinsQueryAvailabilityEvent {
+  onRespond: (available: boolean) => void;
+}
+
 export interface PowerpackEvents {
   'route:change': RouteChangeEvent;
   'config:model-changed': { model: string | null };
@@ -229,6 +244,9 @@ export interface PowerpackEvents {
   'quota:limit-hit': QuotaLimitHitEvent;
   'usage:turn-recorded': UsageTurnRecordedEvent;
   'lineage:open-map': { promptId?: string; rootId?: string };
+  'pins:toggle': PinsToggleEvent;
+  'pins:availability': PinsAvailabilityEvent;
+  'pins:query-availability': PinsQueryAvailabilityEvent;
   'aistudio:generation-attempt': GenerationAttemptEvent;
   'ui:open-settings': { pluginId?: string };
   'ui:reset-positions': Record<string, never>;
