@@ -665,8 +665,43 @@ export function resolveHistoryRowTimestamp(options: {
   };
 }
 
+function formatCompactAge(dayDiff: number): string {
+  if (dayDiff < 14) return `${Math.max(1, dayDiff)}d ago`;
+  if (dayDiff < 30) return `${Math.floor(dayDiff / 7)}w ago`;
+  if (dayDiff < 365) return `${Math.max(1, Math.floor(dayDiff / 30))}mo ago`;
+  return `${Math.max(1, Math.floor(dayDiff / 365))}y ago`;
+}
+
+function formatClampedEstimatedDisplay(
+  clampedTs: number,
+  rawUpdatedText: string,
+  bucketLabel: string,
+  now: number
+): HistoryRowUpdatedDisplay {
+  const d = new Date(clampedTs);
+  const nowDate = new Date(now);
+  const sameYear = d.getFullYear() === nowDate.getFullYear();
+  const shortMonth = SHORT_MONTHS[d.getMonth()];
+  const dayNum = d.getDate();
+  const year = d.getFullYear();
+  const primaryText = sameYear ? `~${shortMonth} ${dayNum}` : `~${shortMonth} ${dayNum}, ${year}`;
+  const rawTrimmed = (rawUpdatedText ?? '').trim();
+  const tooltip = rawTrimmed
+    ? `Estimated from AI Studio: "${rawTrimmed}" · Positioned in ${bucketLabel}`
+    : `Estimated date positioned in ${bucketLabel}`;
+
+  return {
+    primaryText,
+    subText: null,
+    tooltip,
+    isEstimated: true,
+    timestampMs: clampedTs,
+    source: 'fuzzy',
+  };
+}
+
 /**
- * Formats a resolved `/library` row timestamp for the `Updated` column,
+ * Formats a resolved `/library` row timestamp for the concise 2-line `Updated` column,
  * preserving the original DOM text in the tooltip.
  */
 export function formatHistoryUpdatedDisplay(
@@ -698,48 +733,60 @@ export function formatHistoryUpdatedDisplay(
     if (resolved.hasTime) {
       const timeStr = formatTime12h(ts);
       const timeToken = resolved.isEstimated ? `~${timeStr}` : timeStr;
-      if (diffMs < 3_600_000) {
+      if (diffMs < 60_000) {
+        primaryText = 'Just now';
+      } else if (diffMs < 3_600_000) {
         const mins = Math.floor(diffMs / 60_000);
-        const rel = mins < 1 ? 'Just now' : `${mins}m ago`;
-        primaryText = `${rel} · ${timeToken}`;
+        primaryText = `${mins}m ago`;
       } else {
-        primaryText = `Today · ${timeToken}`;
+        primaryText = 'Today';
       }
+      subText = timeToken;
     } else {
       primaryText = 'Today';
     }
   } else if (dayDiff === 1) {
-    primaryText = `Yesterday · ${shortMonth} ${dayNum}`;
-    if (!resolved.isEstimated && resolved.hasTime) {
-      subText = formatTime12h(ts);
+    if (!resolved.isEstimated) {
+      primaryText = `${shortDay}, ${shortMonth} ${dayNum}`;
+      subText = resolved.hasTime ? formatTime12h(ts) : '1d ago';
+    } else {
+      primaryText = 'Yesterday';
+      subText = `~${shortMonth} ${dayNum}`;
     }
   } else if (dayDiff <= 6) {
     const label = `${shortDay}, ${shortMonth} ${dayNum}`;
     primaryText = resolved.isEstimated ? `~${label}` : label;
-    subText = rawTrimmed && rawTrimmed.toLowerCase() !== primaryText.toLowerCase()
-      ? rawTrimmed
-      : `${dayDiff}d ago`;
+    // Always compute age from exact calendar days so fuzzy AI Studio "Yesterday" never contradicts the date
+    subText = `${dayDiff}d ago`;
   } else if (sameYear) {
     if (!resolved.isEstimated) {
-      primaryText = `${shortDay}, ${shortMonth} ${dayNum}`;
+      primaryText = `${shortMonth} ${dayNum}`;
+      subText = formatCompactAge(dayDiff);
     } else if (resolved.granularity === 'month' || resolved.granularity === 'year') {
       primaryText = `~${shortMonth} ${year}`;
+      subText = rawTrimmed && rawTrimmed.toLowerCase() !== primaryText.toLowerCase()
+        ? rawTrimmed
+        : formatCompactAge(dayDiff);
     } else {
       primaryText = `~${shortMonth} ${dayNum}`;
-    }
-    if (rawTrimmed && rawTrimmed.toLowerCase() !== primaryText.toLowerCase()) {
-      subText = rawTrimmed;
+      subText = rawTrimmed && rawTrimmed.toLowerCase() !== primaryText.toLowerCase()
+        ? rawTrimmed
+        : formatCompactAge(dayDiff);
     }
   } else {
     if (!resolved.isEstimated) {
       primaryText = `${shortMonth} ${dayNum}, ${year}`;
+      subText = formatCompactAge(dayDiff);
     } else if (resolved.granularity === 'month' || resolved.granularity === 'year') {
       primaryText = `~${shortMonth} ${year}`;
+      subText = rawTrimmed && rawTrimmed.toLowerCase() !== primaryText.toLowerCase()
+        ? rawTrimmed
+        : formatCompactAge(dayDiff);
     } else {
       primaryText = `~${shortMonth} ${dayNum}, ${year}`;
-    }
-    if (rawTrimmed && rawTrimmed.toLowerCase() !== primaryText.toLowerCase()) {
-      subText = rawTrimmed;
+      subText = rawTrimmed && rawTrimmed.toLowerCase() !== primaryText.toLowerCase()
+        ? rawTrimmed
+        : formatCompactAge(dayDiff);
     }
   }
 
@@ -766,7 +813,8 @@ export function formatHistoryUpdatedDisplay(
 }
 
 /**
- * Classifies a resolved timestamp into a sequential `/library` time bucket.
+ * Classifies a resolved timestamp into a rolling `/library` time bucket:
+ * 0 -> Today, 1 -> Yesterday, 2..6 -> Past 7 Days, 7..13 -> Last Week, >=14 -> Month Year.
  */
 export function resolveHistoryTimeBucket(
   resolved: ResolvedHistoryTimestamp,
@@ -776,7 +824,6 @@ export function resolveHistoryTimeBucket(
 
   const ts = resolved.timestampMs;
   const d = new Date(ts);
-  const nowDate = new Date(now);
   const todayStart = startOfLocalDay(now);
   const tsDayStart = startOfLocalDay(ts);
   const dayDiff = Math.round((todayStart - tsDayStart) / DAY_MS);
@@ -787,30 +834,10 @@ export function resolveHistoryTimeBucket(
   if (dayDiff === 1) {
     return { key: 'yesterday', label: 'Yesterday' };
   }
-
-  // Fuzzy multi-week buckets ("2 weeks ago · ~Dec 12") prevent older relative rows from collapsing into one wall
-  if (resolved.isEstimated && resolved.granularity === 'week' && resolved.approxCount !== null) {
-    if (resolved.approxCount <= 1) {
-      return { key: 'last-week', label: 'Last Week' };
-    }
-    const shortMonth = SHORT_MONTHS[d.getMonth()];
-    const sameYear = d.getFullYear() === nowDate.getFullYear();
-    const approxDate = sameYear
-      ? `~${shortMonth} ${d.getDate()}`
-      : `~${shortMonth} ${d.getDate()}, ${d.getFullYear()}`;
-    return {
-      key: `relweek:${resolved.approxCount}`,
-      label: `${resolved.approxCount} weeks ago · ${approxDate}`,
-    };
+  if (dayDiff <= 6) {
+    return { key: 'past-7-days', label: 'Past 7 Days' };
   }
-
-  const weekStartMs = todayStart - nowDate.getDay() * DAY_MS;
-  const lastWeekStartMs = weekStartMs - 7 * DAY_MS;
-
-  if (tsDayStart >= weekStartMs) {
-    return { key: 'earlier-this-week', label: 'Earlier This Week' };
-  }
-  if (tsDayStart >= lastWeekStartMs) {
+  if (dayDiff <= 13) {
     return { key: 'last-week', label: 'Last Week' };
   }
 
@@ -819,6 +846,32 @@ export function resolveHistoryTimeBucket(
     key: `month:${monthKey}`,
     label: `${FULL_MONTHS[d.getMonth()]} ${d.getFullYear()}`,
   };
+}
+
+/**
+ * Returns a strictly increasing rank from newest bucket (0 = Today) to oldest bucket
+ * (`Today` < `Yesterday` < `Past 7 Days` < `Last Week` < `month:2026-12` < `month:2026-11` < ...).
+ */
+export function getHistoryBucketRank(bucketKey: string | null | undefined): number | null {
+  if (!bucketKey) return null;
+  switch (bucketKey) {
+    case 'today':
+      return 0;
+    case 'yesterday':
+      return 1;
+    case 'past-7-days':
+      return 2;
+    case 'last-week':
+      return 3;
+    default: {
+      const m = bucketKey.match(/^month:(\d{4})-(\d{2})$/);
+      if (!m) return null;
+      const year = Number(m[1]);
+      const monthIdx = Number(m[2]) - 1;
+      if (!Number.isFinite(year) || monthIdx < 0 || monthIdx > 11) return null;
+      return 10 + (3000 - year) * 12 + (11 - monthIdx);
+    }
+  }
 }
 
 /**
@@ -1480,17 +1533,54 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
     };
   }
 
-  // 7. Assign sequential time-bucket section dividers on visible rows only
-  let lastBucketKey: string | null = null;
+  // 7. Assign strictly monotonic time-bucket section dividers on visible rows only
+  let highestSeenRank = -1;
+  let currentBucketKey: string | null = null;
+  let currentBucketLabel: string | null = null;
+  let lastVisibleTimestampMs: number | null = null;
   let assignedAnyBucket = false;
   for (let i = 0; i < viewModels.length; i++) {
     const vm = viewModels[i];
     if (!vm.visible || !vm.bucketKey || !bucketLabels[i]) continue;
-    if (vm.bucketKey !== lastBucketKey) {
+    const rank = getHistoryBucketRank(vm.bucketKey);
+
+    if (rank !== null && highestSeenRank !== -1 && rank < highestSeenRank && currentBucketKey && currentBucketLabel) {
+      // Clamp backwards row to the active bucket so headers never bounce backwards or repeat
+      vm.bucketKey = currentBucketKey;
+      vm.bucketHeader = null;
+      if (vm.updatedDisplay?.isEstimated) {
+        const rawTs = vm.updatedDisplay.timestampMs;
+        const clampedTs =
+          lastVisibleTimestampMs !== null && rawTs !== null
+            ? Math.min(rawTs, lastVisibleTimestampMs)
+            : (lastVisibleTimestampMs ?? rawTs);
+        if (clampedTs !== null) {
+          vm.updatedDisplay = formatClampedEstimatedDisplay(
+            clampedTs,
+            rows[i].updatedText,
+            currentBucketLabel,
+            now
+          );
+        }
+      }
+      continue;
+    }
+
+    if (vm.bucketKey !== currentBucketKey) {
       vm.bucketHeader = bucketLabels[i];
       vm.isFirstVisibleBucket = !assignedAnyBucket;
       assignedAnyBucket = true;
-      lastBucketKey = vm.bucketKey;
+      currentBucketKey = vm.bucketKey;
+      currentBucketLabel = bucketLabels[i];
+      if (rank !== null && rank > highestSeenRank) {
+        highestSeenRank = rank;
+      }
+    }
+
+    const ts = vm.updatedDisplay?.timestampMs ?? null;
+    if (ts !== null) {
+      lastVisibleTimestampMs =
+        lastVisibleTimestampMs === null ? ts : Math.min(lastVisibleTimestampMs, ts);
     }
   }
 

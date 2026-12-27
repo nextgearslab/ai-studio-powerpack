@@ -225,10 +225,52 @@ tr.aispp-lib-bucket-start > td[${LIBRARY_BUCKET_HEADER_ATTR}]::before {
   user-select: none;
 }
 
+/* Unclip Updated column header and cells so 2-line dates never truncate mid-character */
+th.mat-column-updated,
+td.mat-column-updated,
+th.mat-column-lastModified,
+td.mat-column-lastModified,
+th.mat-column-last_modified,
+td.mat-column-last_modified,
+th.mat-column-modified,
+td.mat-column-modified,
+th.mat-column-date,
+td.mat-column-date,
+td[${LIBRARY_UPDATED_ENHANCED_ATTR}="1"],
+td:has([${LIBRARY_UPDATED_ENHANCED_ATTR}="1"]),
+[role="cell"][${LIBRARY_UPDATED_ENHANCED_ATTR}="1"],
+[role="cell"]:has([${LIBRARY_UPDATED_ENHANCED_ATTR}="1"]) {
+  min-width: 112px !important;
+  width: auto !important;
+  max-width: none !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  white-space: nowrap !important;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+
+/* Keep trailing options menu column compact and aligned cleanly */
+th.mat-column-options,
+td.mat-column-options,
+th.mat-column-actions,
+td.mat-column-actions,
+th.mat-column-menu,
+td.mat-column-menu {
+  width: 48px;
+  min-width: 48px;
+  text-align: right;
+  white-space: nowrap;
+}
+
 /* Enhanced Updated cell display (hides native text node cleanly without mutating Angular nodes) */
 [${LIBRARY_UPDATED_ENHANCED_ATTR}="1"] {
   font-size: 0 !important;
   line-height: 0 !important;
+  max-width: none !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  white-space: nowrap !important;
 }
 
 [${LIBRARY_UPDATED_ENHANCED_ATTR}="1"] > :not([${LIBRARY_UPDATED_DISPLAY_ATTR}="1"]) {
@@ -239,12 +281,22 @@ tr.aispp-lib-bucket-start > td[${LIBRARY_BUCKET_HEADER_ATTR}]::before {
   display: inline-flex;
   flex-direction: column;
   align-items: flex-start;
+  justify-content: center;
   gap: 1px;
+  min-width: max-content;
+  max-width: none;
+  overflow: visible;
   font-family: 'Google Sans', Roboto, system-ui, -apple-system, sans-serif;
   font-size: 12.5px;
   line-height: 1.3;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.aispp-lib-updated-primary,
+.aispp-lib-updated-sub {
+  white-space: nowrap;
+  overflow: visible;
 }
 
 .aispp-lib-updated-primary {

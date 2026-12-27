@@ -585,10 +585,16 @@ describe('AI Studio /library adapter', () => {
       trs[0].querySelector('td')?.getAttribute(LIBRARY_BUCKET_HEADER_ATTR)
     ).toBe('Today');
 
-    // Row 1: exact date from DOM timestamp attribute, preserving original text in tooltip
+    // Row 1: exact concise date from DOM timestamp attribute, preserving original text in tooltip
     const disp1 = trs[1].querySelector<HTMLElement>(`[${LIBRARY_UPDATED_DISPLAY_ATTR}="1"]`);
-    expect(disp1?.querySelector('.aispp-lib-updated-primary')?.textContent).toBe('Sat, Dec 12');
+    expect(disp1?.querySelector('.aispp-lib-updated-primary')?.textContent).toBe('Dec 12');
     expect(disp1?.getAttribute('title')).toContain('AI Studio: 2 weeks ago');
+
+    // Injected library CSS unclips Updated column with comfortable min-width and nowrap
+    const libStyle = document.querySelector('style[data-aispp-history-style="1"]')?.textContent ?? '';
+    expect(libStyle).toContain('min-width: 112px !important;');
+    expect(libStyle).toContain('overflow: visible !important;');
+    expect(libStyle).toContain('white-space: nowrap !important;');
 
     // Row 2: estimated ~ date from fuzzy text
     const disp2 = trs[2].querySelector<HTMLElement>(`[${LIBRARY_UPDATED_DISPLAY_ATTR}="1"]`);

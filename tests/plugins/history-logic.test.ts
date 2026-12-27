@@ -7,6 +7,7 @@ import {
   formatGroupedChainPillLabel,
   formatHistoryStepTitle,
   formatHistoryUpdatedDisplay,
+  getHistoryBucketRank,
   isTransferredTitle,
   organizeHistoryRows,
   parseDomTimestampAttribute,
@@ -805,7 +806,20 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
     expect(new Date(parsedMonth!.timestampMs!).getMonth()).toBe(10); // Nov 2026
   });
 
-  it('formats Today, Yesterday, within-7-days, older same year (exact vs estimated), and prior year while preserving raw DOM tooltip', () => {
+  it('formats concise 2-line Today, Yesterday, within-7-days, older same year, and prior year while preserving raw DOM tooltip', () => {
+    // Today < 1 min ago (exact)
+    const todayJustNow = formatHistoryUpdatedDisplay(
+      resolveHistoryRowTimestamp({
+        lastActiveAt: new Date(2026, 11, 26, 16, 44, 40).getTime(),
+        updatedText: 'Just now',
+        now: NOW,
+      }),
+      'Just now',
+      NOW
+    );
+    expect(todayJustNow?.primaryText).toBe('Just now');
+    expect(todayJustNow?.subText).toBe('4:44 PM');
+
     // Today < 1h ago (exact)
     const todayRecent = formatHistoryUpdatedDisplay(
       resolveHistoryRowTimestamp({
@@ -816,7 +830,8 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
       '12 minutes ago',
       NOW
     );
-    expect(todayRecent?.primaryText).toBe('12m ago · 4:33 PM');
+    expect(todayRecent?.primaryText).toBe('12m ago');
+    expect(todayRecent?.subText).toBe('4:33 PM');
     expect(todayRecent?.tooltip).toContain('AI Studio: 12 minutes ago');
 
     // Today >= 1h ago (exact)
@@ -829,7 +844,8 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
       '2 hours ago',
       NOW
     );
-    expect(todayEarlier?.primaryText).toBe('Today · 2:15 PM');
+    expect(todayEarlier?.primaryText).toBe('Today');
+    expect(todayEarlier?.subText).toBe('2:15 PM');
 
     // Today (estimated from fuzzy text)
     const todayFuzzy = formatHistoryUpdatedDisplay(
@@ -837,19 +853,35 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
       '2 hours ago',
       NOW
     );
-    expect(todayFuzzy?.primaryText).toBe('Today · ~2:45 PM');
+    expect(todayFuzzy?.primaryText).toBe('Today');
+    expect(todayFuzzy?.subText).toBe('~2:45 PM');
     expect(todayFuzzy?.isEstimated).toBe(true);
 
-    // Yesterday
+    // Yesterday (exact with time)
+    const yesterdayExact = formatHistoryUpdatedDisplay(
+      resolveHistoryRowTimestamp({
+        lastActiveAt: new Date(2026, 11, 25, 20, 43, 0).getTime(),
+        updatedText: 'Yesterday',
+        now: NOW,
+      }),
+      'Yesterday',
+      NOW
+    );
+    expect(yesterdayExact?.primaryText).toBe('Fri, Dec 25');
+    expect(yesterdayExact?.subText).toBe('8:43 PM');
+    expect(yesterdayExact?.tooltip).toContain('AI Studio: Yesterday');
+
+    // Yesterday (estimated / no exact time)
     const yesterdayDisp = formatHistoryUpdatedDisplay(
       resolveHistoryRowTimestamp({ updatedText: 'Yesterday', now: NOW }),
       'Yesterday',
       NOW
     );
-    expect(yesterdayDisp?.primaryText).toBe('Yesterday · Dec 25');
+    expect(yesterdayDisp?.primaryText).toBe('Yesterday');
+    expect(yesterdayDisp?.subText).toBe('~Dec 25');
     expect(yesterdayDisp?.tooltip).toContain('Yesterday');
 
-    // Within 7 days (exact Mon Dec 21)
+    // Within 7 days (exact Mon Dec 21) -> concise calendar age, never echoes fuzzy text
     const withinWeek = formatHistoryUpdatedDisplay(
       resolveHistoryRowTimestamp({
         lastActiveAt: new Date(2026, 11, 21, 11, 0, 0).getTime(),
@@ -860,7 +892,22 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
       NOW
     );
     expect(withinWeek?.primaryText).toBe('Mon, Dec 21');
-    expect(withinWeek?.subText).toBe('5 days ago');
+    expect(withinWeek?.subText).toBe('5d ago');
+
+    // 2..6 days ago exact MUST NEVER echo contradictory AI Studio "Yesterday" string
+    const sunNow = new Date(2026, 11, 27, 9, 31, 0).getTime();
+    const friContradictory = formatHistoryUpdatedDisplay(
+      resolveHistoryRowTimestamp({
+        lastActiveAt: new Date(2026, 11, 25, 21, 0, 0).getTime(),
+        updatedText: 'Yesterday',
+        now: sunNow,
+      }),
+      'Yesterday',
+      sunNow
+    );
+    expect(friContradictory?.primaryText).toBe('Fri, Dec 25');
+    expect(friContradictory?.subText).toBe('2d ago');
+    expect(friContradictory?.tooltip).toContain('AI Studio: Yesterday');
 
     // Older same year: exact vs estimated
     const exactOlder = formatHistoryUpdatedDisplay(
@@ -872,8 +919,8 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
       '2 weeks ago',
       NOW
     );
-    expect(exactOlder?.primaryText).toBe('Sat, Dec 12');
-    expect(exactOlder?.subText).toBe('2 weeks ago');
+    expect(exactOlder?.primaryText).toBe('Dec 12');
+    expect(exactOlder?.subText).toBe('2w ago');
 
     const estTwoWeeks = formatHistoryUpdatedDisplay(
       resolveHistoryRowTimestamp({ updatedText: '2 weeks ago', now: NOW }),
@@ -902,6 +949,7 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
       NOW
     );
     expect(exactPriorYear?.primaryText).toBe('Dec 12, 2025');
+    expect(exactPriorYear?.subText).toBe('1y ago');
 
     const estPriorYear = formatHistoryUpdatedDisplay(
       resolveHistoryRowTimestamp({ updatedText: '1 year ago', now: NOW }),
@@ -909,15 +957,23 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
       NOW
     );
     expect(estPriorYear?.primaryText).toBe('~Dec 2025');
+    expect(estPriorYear?.subText).toBe('1 year ago');
   });
 
-  it('assigns sequential time-bucket headers on visible rows and recomputes cleanly when rows are filtered or folded', () => {
+  it('assigns rolling time-bucket headers on visible rows and recomputes cleanly when rows are filtered or folded', () => {
     expect(
       resolveHistoryTimeBucket(
         resolveHistoryRowTimestamp({ updatedText: '2 weeks ago', now: NOW }),
         NOW
       )?.label
-    ).toBe('2 weeks ago · ~Dec 12');
+    ).toBe('December 2026');
+
+    expect(getHistoryBucketRank('today')!).toBeLessThan(getHistoryBucketRank('yesterday')!);
+    expect(getHistoryBucketRank('yesterday')!).toBeLessThan(getHistoryBucketRank('past-7-days')!);
+    expect(getHistoryBucketRank('past-7-days')!).toBeLessThan(getHistoryBucketRank('last-week')!);
+    expect(getHistoryBucketRank('last-week')!).toBeLessThan(getHistoryBucketRank('month:2026-12')!);
+    expect(getHistoryBucketRank('month:2026-12')!).toBeLessThan(getHistoryBucketRank('month:2026-11')!);
+    expect(getHistoryBucketRank('month:2026-11')!).toBeLessThan(getHistoryBucketRank('month:2025-12')!);
 
     let lineage = createEmptyLineageStore();
     lineage = addLineageLink(lineage, {
@@ -951,7 +1007,7 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
       { index: 1, promptId: 'prompt_chain_01', title: '[TRANSFERRED] Project Alpha Old', updatedText: 'Yesterday' },
       { index: 2, promptId: 'prompt_yest_transferred', title: '[TRANSFERRED] Old Spec', updatedText: 'Yesterday' },
       { index: 3, promptId: 'prompt_solo_01', title: 'Standalone Tracked Chat', updatedText: 'Yesterday' },
-      { index: 4, promptId: 'prompt_week_01', title: 'Earlier Week Chat', updatedText: '3 days ago' },
+      { index: 4, promptId: 'prompt_week_01', title: 'Past Seven Days Chat', updatedText: '3 days ago' },
       { index: 5, promptId: 'prompt_lastwk_01', title: 'Last Week Chat', updatedText: '1 week ago' },
       { index: 6, promptId: 'prompt_2w_01', title: 'Two Weeks Chat', updatedText: '2 weeks ago' },
       { index: 7, promptId: 'prompt_nov_01', title: 'November Chat', updatedText: '1 month ago' },
@@ -969,8 +1025,9 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
       now: NOW,
     });
 
-    // Row 0 (grouped head) uses max lastActiveAt (16:20 -> 25m ago · 4:20 PM) and gets Today header
-    expect(allRes.viewModels[0].updatedDisplay?.primaryText).toBe('25m ago · 4:20 PM');
+    // Row 0 (grouped head) uses max lastActiveAt (16:20 -> 25m ago / 4:20 PM) and gets Today header
+    expect(allRes.viewModels[0].updatedDisplay?.primaryText).toBe('25m ago');
+    expect(allRes.viewModels[0].updatedDisplay?.subText).toBe('4:20 PM');
     expect(allRes.viewModels[0].bucketHeader).toBe('Today');
     expect(allRes.viewModels[0].isFirstVisibleBucket).toBe(true);
     // Row 1 is folded/hidden so it never steals a bucket header
@@ -981,10 +1038,10 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
     expect(allRes.viewModels[2].isFirstVisibleBucket).toBe(false);
     // Row 3 is second Yesterday row -> no duplicate header
     expect(allRes.viewModels[3].bucketHeader).toBeNull();
-    // Subsequent buckets
-    expect(allRes.viewModels[4].bucketHeader).toBe('Earlier This Week');
+    // Subsequent rolling buckets
+    expect(allRes.viewModels[4].bucketHeader).toBe('Past 7 Days');
     expect(allRes.viewModels[5].bucketHeader).toBe('Last Week');
-    expect(allRes.viewModels[6].bucketHeader).toBe('2 weeks ago · ~Dec 12');
+    expect(allRes.viewModels[6].bucketHeader).toBe('December 2026');
     expect(allRes.viewModels[7].bucketHeader).toBe('November 2026');
 
     // Tracked non-chain single row gets inline metadata; chain rows do not
@@ -1011,6 +1068,85 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
     expect(activeRes.viewModels[2].bucketHeader).toBeNull();
     expect(activeRes.viewModels[3].visible).toBe(true);
     expect(activeRes.viewModels[3].bucketHeader).toBe('Yesterday');
+  });
+
+  it('uses Past 7 Days on Sunday morning for Friday rows (never Last Week)', () => {
+    // Sunday, Dec 27, 2026 09:30 AM local time
+    const sundayNow = new Date(2026, 11, 27, 9, 30, 0).getTime();
+    const friTs = new Date(2026, 11, 25, 19, 15, 0).getTime();
+    const satTs = new Date(2026, 11, 26, 20, 43, 0).getTime();
+
+    const satBucket = resolveHistoryTimeBucket(
+      resolveHistoryRowTimestamp({ lastActiveAt: satTs, now: sundayNow }),
+      sundayNow
+    );
+    const friBucket = resolveHistoryTimeBucket(
+      resolveHistoryRowTimestamp({ lastActiveAt: friTs, now: sundayNow }),
+      sundayNow
+    );
+    const friDisplay = formatHistoryUpdatedDisplay(
+      resolveHistoryRowTimestamp({ lastActiveAt: friTs, updatedText: 'Yesterday', now: sundayNow }),
+      'Yesterday',
+      sundayNow
+    );
+
+    expect(satBucket?.label).toBe('Yesterday');
+    expect(friBucket?.label).toBe('Past 7 Days');
+    expect(friDisplay?.primaryText).toBe('Fri, Dec 25');
+    expect(friDisplay?.subText).toBe('2d ago');
+  });
+
+  it('clamps out-of-order fuzzy rows monotonically so bucket headers never bounce backwards or contradict', () => {
+    // Sunday, Dec 27, 2026 09:30 AM local time
+    const sundayNow = new Date(2026, 11, 27, 9, 30, 0).getTime();
+    const chatStats: ChatStatsMap = {
+      prompt_alpha_01: makeStepStats('prompt_alpha_01', {
+        lastActiveAt: new Date(2026, 11, 25, 22, 0, 0).getTime(),
+        turns: 3,
+      }),
+      prompt_alpha_03: makeStepStats('prompt_alpha_03', {
+        lastActiveAt: new Date(2026, 11, 25, 14, 30, 0).getTime(),
+        turns: 5,
+      }),
+    };
+
+    const rows: HistoryRowInput[] = [
+      { index: 0, promptId: 'prompt_alpha_01', title: 'Project Alpha Newest Fri', updatedText: 'Yesterday' },
+      { index: 1, promptId: 'prompt_alpha_02', title: 'Project Alpha Untracked Fuzzy', updatedText: 'Yesterday' },
+      { index: 2, promptId: 'prompt_alpha_03', title: 'Project Alpha Older Fri', updatedText: 'Yesterday' },
+    ];
+
+    const res = organizeHistoryRows({
+      rows,
+      lineage: createEmptyLineageStore(),
+      pins: [],
+      filter: 'all',
+      groupChains: true,
+      searchQuery: '',
+      chatStats,
+      now: sundayNow,
+    });
+
+    // Exactly ONE Past 7 Days header, zero Yesterday bounce-back headers
+    expect(res.viewModels.map((vm) => vm.bucketHeader)).toEqual(['Past 7 Days', null, null]);
+    expect(res.viewModels.map((vm) => vm.bucketKey)).toEqual([
+      'past-7-days',
+      'past-7-days',
+      'past-7-days',
+    ]);
+
+    // Row 0 & Row 2 (exact) keep exact date + calendar age
+    expect(res.viewModels[0].updatedDisplay?.primaryText).toBe('Fri, Dec 25');
+    expect(res.viewModels[0].updatedDisplay?.subText).toBe('2d ago');
+    expect(res.viewModels[2].updatedDisplay?.primaryText).toBe('Fri, Dec 25');
+    expect(res.viewModels[2].updatedDisplay?.subText).toBe('2d ago');
+
+    // Row 1 (clamped fuzzy) does NOT contradict Past 7 Days with "Yesterday"
+    expect(res.viewModels[1].updatedDisplay?.primaryText).toBe('~Dec 25');
+    expect(res.viewModels[1].updatedDisplay?.subText).toBeNull();
+    expect(res.viewModels[1].updatedDisplay?.isEstimated).toBe(true);
+    expect(res.viewModels[1].updatedDisplay?.tooltip).toContain('Yesterday');
+    expect(res.viewModels[1].updatedDisplay?.tooltip).toContain('Past 7 Days');
   });
 
   it('builds single-chat inline metadata only for existing fields plus optional saved note', () => {
