@@ -37,6 +37,8 @@ import {
 import {
   LineageMapModal,
   LineageQuickJumpPopover,
+  formatDateWithAge,
+  formatTooltipDateTime,
 } from '../../src/plugins/handoff-workflow/lineage-ui';
 import type { HandoffHistoryEntry } from '../../src/plugins/handoff-workflow/state';
 
@@ -1448,6 +1450,175 @@ describe('handoff-workflow lineage-ui DOM behavior', () => {
     } finally {
       await manager.disposeAll();
       storage.dispose();
+    }
+  });
+});
+
+describe('handoff-workflow lineage-ui: formatDateWithAge & unified surface timestamps', () => {
+  it('formats same-day, different-day, prior-year, and invalid timestamps concisely', () => {
+    // Sun, Dec 27, 2026 11:31:00 AM local time
+    const now = new Date(2026, 11, 27, 11, 31, 0).getTime();
+
+    // Same calendar day < 1m
+    const justNowTs = new Date(2026, 11, 27, 11, 30, 40).getTime();
+    expect(formatDateWithAge(justNowTs, now)).toBe('11:30 AM · just now');
+
+    // Same calendar day 2m ago
+    const twoMinTs = new Date(2026, 11, 27, 11, 29, 0).getTime();
+    expect(formatDateWithAge(twoMinTs, now)).toBe('11:29 AM · 2m ago');
+
+    // Yesterday 21h ago (different calendar day, same year)
+    const twentyOneHrTs = new Date(2026, 11, 26, 14, 31, 0).getTime();
+    expect(formatDateWithAge(twentyOneHrTs, now)).toBe('Dec 26 · 21h ago');
+
+    // Multi-day 2d ago (same year)
+    const twoDaysTs = new Date(2026, 11, 25, 11, 31, 0).getTime();
+    expect(formatDateWithAge(twoDaysTs, now)).toBe('Dec 25 · 2d ago');
+
+    // Prior year
+    const priorYearTs = new Date(2025, 11, 25, 10, 0, 0).getTime();
+    expect(formatDateWithAge(priorYearTs, now)).toBe('Dec 25, 2025 · 1y ago');
+
+    // Invalid / missing timestamps omit cleanly
+    expect(formatDateWithAge(0, now)).toBe('');
+    expect(formatDateWithAge(-1000, now)).toBe('');
+    expect(formatDateWithAge(Number.NaN, now)).toBe('');
+    expect(formatDateWithAge(Number.POSITIVE_INFINITY, now)).toBe('');
+    expect(formatDateWithAge(undefined as unknown as number, now)).toBe('');
+  });
+
+  it('renders date + age with full localized tooltip and lastActiveAt preference in popover and map', async () => {
+    const now = Date.now();
+    const MIN = 60_000;
+    const HR = 60 * MIN;
+    const DAY = 24 * HR;
+
+    const step1ActiveTs = now - 2 * DAY;
+    const step2ActiveTs = now - 2 * MIN;
+    const edgeTs = now - 10 * MIN;
+
+    let store = createEmptyLineageStore();
+    store = addLineageLink(store, {
+      fromId: 'prompt_alpha_01',
+      toId: 'prompt_alpha_02',
+      fromTitle: 'Project Alpha',
+      toTitle: 'Project Alpha v2',
+      createdAt: edgeTs,
+    }).store;
+
+    const chatStats: ChatStatsMap = {
+      prompt_alpha_01: {
+        promptId: 'prompt_alpha_01',
+        firstSeenAt: step1ActiveTs - HR,
+        lastActiveAt: step1ActiveTs,
+        activeDurationMs: 600_000,
+        turns: 3,
+        peakContextTokens: 12_000,
+        totalTokens: 20_000,
+        totalInputTokens: 16_000,
+        totalOutputTokens: 3_000,
+        totalThinkingTokens: 1_000,
+        estimatedCostUsd: 0.05,
+        modelsUsed: ['gemini-4-neon'],
+        canceledTurns: 0,
+        safetyTurns: 0,
+      },
+      prompt_alpha_02: {
+        promptId: 'prompt_alpha_02',
+        firstSeenAt: step2ActiveTs - HR,
+        lastActiveAt: step2ActiveTs,
+        activeDurationMs: 300_000,
+        turns: 2,
+        peakContextTokens: 18_000,
+        totalTokens: 25_000,
+        totalInputTokens: 20_000,
+        totalOutputTokens: 4_000,
+        totalThinkingTokens: 1_000,
+        estimatedCostUsd: 0.06,
+        modelsUsed: ['gemini-4-neon'],
+        canceledTurns: 0,
+        safetyTurns: 0,
+      },
+    };
+
+    const timers = new PluginDisposables();
+    let mountedPopover: HTMLElement | null = null;
+    let mountedDialog: HTMLDialogElement | null = null;
+
+    const popover = new LineageQuickJumpPopover({
+      getStore: () => store,
+      getChatStats: () => chatStats,
+      getCurrentChatId: () => 'prompt_alpha_02',
+      getRenamePrefix: () => '[TRANSFERRED] ',
+      onOpenFullMap: vi.fn(),
+      mountFloatingPanel: (_id, el) => {
+        mountedPopover = el;
+      },
+      unmountFloatingPanel: () => {
+        mountedPopover = null;
+      },
+      timers,
+    });
+
+    const anchor = document.createElement('button');
+    document.body.appendChild(anchor);
+    popover.open(anchor);
+
+    try {
+      expect(mountedPopover).not.toBeNull();
+      const popTimes = mountedPopover!.querySelectorAll('.aispp-lineage-pop-row-meta');
+      expect(popTimes.length).toBe(2);
+      expect(popTimes[0].textContent).toBe(formatDateWithAge(step1ActiveTs, now));
+      expect(popTimes[0].getAttribute('title')).toBe(formatTooltipDateTime(step1ActiveTs));
+      expect(popTimes[1].textContent).toBe(formatDateWithAge(step2ActiveTs, now));
+      expect(popTimes[1].getAttribute('title')).toBe(formatTooltipDateTime(step2ActiveTs));
+      // Timestamp lives in the pills/meta row, not squeezing the title row
+      expect(mountedPopover!.querySelector('.aispp-lineage-tl-top .aispp-lineage-pop-row-meta')).toBeNull();
+    } finally {
+      popover.close();
+      anchor.remove();
+    }
+
+    const modal = new LineageMapModal({
+      getStore: () => store,
+      getChatStats: () => chatStats,
+      getHistory: async () => [],
+      getCurrentChatId: () => 'prompt_alpha_02',
+      getCurrentChatTitle: () => 'Project Alpha v2',
+      getRenamePrefix: () => '[TRANSFERRED] ',
+      onManualLink: async () => ({ ok: true }),
+      onRemoveEdge: async () => {},
+      onRemoveNode: async () => {},
+      onCopyBrief: async () => {},
+      mountDialog: (_id, el) => {
+        Object.assign(el, {
+          showModal: () => el.setAttribute('open', ''),
+          close: () => el.removeAttribute('open'),
+        });
+        mountedDialog = el;
+      },
+      unmountDialog: () => {
+        mountedDialog = null;
+      },
+      timers,
+    });
+
+    await modal.open('prompt_alpha_01');
+    try {
+      expect(mountedDialog).not.toBeNull();
+      const sidebarTime = mountedDialog!.querySelector('.aispp-lineage-chain-time');
+      expect(sidebarTime?.textContent).toBe(formatDateWithAge(step2ActiveTs, now));
+      expect(sidebarTime?.getAttribute('title')).toBe(formatTooltipDateTime(step2ActiveTs));
+
+      const cardDates = mountedDialog!.querySelectorAll('.aispp-lineage-node-date');
+      expect(cardDates.length).toBe(2);
+      expect(cardDates[0].textContent).toBe(formatDateWithAge(step1ActiveTs, now));
+      expect(cardDates[0].getAttribute('title')).toBe(formatTooltipDateTime(step1ActiveTs));
+      expect(cardDates[1].textContent).toBe(formatDateWithAge(step2ActiveTs, now));
+      expect(cardDates[1].getAttribute('title')).toBe(formatTooltipDateTime(step2ActiveTs));
+    } finally {
+      modal.dispose();
+      timers.disposeAll();
     }
   });
 });

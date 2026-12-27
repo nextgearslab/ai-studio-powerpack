@@ -25,13 +25,20 @@ import {
 import {
   CHAIN_MAX_SIZE_TOOLTIP,
   CONTEXT_SIZE_TOOLTIP,
+  DAY_MS,
+  SHORT_MONTHS,
   buildChainSpanTitle,
   buildPromptHref,
   buildTokenBreakdownTitle,
   findHistoryBrief,
-  formatRelativeTime,
+  formatCompactAge,
+  formatDateWithAge,
+  formatTime12h,
   formatTooltipDateTime,
+  resolveStepTimestampMs,
+  startOfLocalDay,
 } from './lineage-ui';
+export { resolveStepTimestampMs };
 import { DEFAULT_RENAME_PREFIX, type HandoffHistoryEntry } from './state';
 
 export type HistoryFilter = 'all' | 'active' | 'chains' | 'pinned' | 'transferred';
@@ -330,11 +337,6 @@ export function formatHistoryStepTitle(
   };
 }
 
-const SHORT_MONTHS = [
-  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
-] as const;
-
 const FULL_MONTHS = [
   'January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December',
@@ -342,7 +344,6 @@ const FULL_MONTHS = [
 
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
-const DAY_MS = 86_400_000;
 const MIN_PLAUSIBLE_YEAR = 2020;
 const MAX_PLAUSIBLE_YEAR = 2100;
 
@@ -369,24 +370,10 @@ const MONTH_INDEX_BY_ABBR: Record<string, number> = {
   dec: 11,
 };
 
-function startOfLocalDay(ts: number): number {
-  const d = new Date(ts);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-}
-
 function isPlausibleTimestamp(ts: number): boolean {
   if (!Number.isFinite(ts) || ts <= 0) return false;
   const year = new Date(ts).getFullYear();
   return year >= MIN_PLAUSIBLE_YEAR && year <= MAX_PLAUSIBLE_YEAR;
-}
-
-function formatTime12h(ts: number): string {
-  const d = new Date(ts);
-  const rawHours = d.getHours();
-  const suffix = rawHours >= 12 ? 'PM' : 'AM';
-  const hours = rawHours % 12 || 12;
-  const mins = String(d.getMinutes()).padStart(2, '0');
-  return `${hours}:${mins} ${suffix}`;
 }
 
 function formatFullExactTooltip(ts: number, hasTime: boolean): string {
@@ -705,13 +692,6 @@ export function resolveHistoryRowTimestamp(options: {
   };
 }
 
-function formatCompactAge(dayDiff: number): string {
-  if (dayDiff < 14) return `${Math.max(1, dayDiff)}d ago`;
-  if (dayDiff < 30) return `${Math.floor(dayDiff / 7)}w ago`;
-  if (dayDiff < 365) return `${Math.max(1, Math.floor(dayDiff / 30))}mo ago`;
-  return `${Math.max(1, Math.floor(dayDiff / 365))}y ago`;
-}
-
 function formatClampedEstimatedDisplay(
   clampedTs: number,
   rawUpdatedText: string,
@@ -960,40 +940,6 @@ export function buildSingleChatMetaItems(
   return items;
 }
 
-/**
- * Resolves the best display timestamp (epoch ms) for a chain step, preferring
- * `chatStats.lastActiveAt` and falling back to lineage edge/node timestamps.
- */
-export function resolveStepTimestampMs(
-  stats: ChatTelemetryStats | null | undefined,
-  edgeFromParent: { createdAt?: number } | null | undefined,
-  node: { updatedAt?: number; createdAt?: number }
-): number | null {
-  if (
-    stats &&
-    typeof stats.lastActiveAt === 'number' &&
-    Number.isFinite(stats.lastActiveAt) &&
-    stats.lastActiveAt > 0
-  ) {
-    return stats.lastActiveAt;
-  }
-  if (
-    edgeFromParent &&
-    typeof edgeFromParent.createdAt === 'number' &&
-    Number.isFinite(edgeFromParent.createdAt) &&
-    edgeFromParent.createdAt > 0
-  ) {
-    return edgeFromParent.createdAt;
-  }
-  if (typeof node.updatedAt === 'number' && Number.isFinite(node.updatedAt) && node.updatedAt > 0) {
-    return node.updatedAt;
-  }
-  if (typeof node.createdAt === 'number' && Number.isFinite(node.createdAt) && node.createdAt > 0) {
-    return node.createdAt;
-  }
-  return null;
-}
-
 export function buildHistoryChainPopoverModel(
   options: BuildHistoryPopoverOptions
 ): HistoryChainPopoverModel | null {
@@ -1125,7 +1071,7 @@ export function buildHistoryChainPopoverModel(
     const timestampMs = resolveStepTimestampMs(stepStats, step.edgeFromParent, step.node);
     const relativeTime =
       timestampMs !== null
-        ? formatRelativeTime(timestampMs, now)
+        ? formatDateWithAge(timestampMs, now)
         : (row?.updatedText?.trim() ?? '');
     const timeTooltip =
       timestampMs !== null ? formatTooltipDateTime(timestampMs) || undefined : undefined;

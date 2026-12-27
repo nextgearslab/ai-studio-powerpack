@@ -1052,6 +1052,7 @@ dialog.aispp-handoff-dialog[open] {
   font-size: 10.5px;
   color: var(--aispp-muted);
   font-family: var(--aispp-mono);
+  white-space: nowrap;
   flex-shrink: 0;
 }
 
@@ -1396,6 +1397,7 @@ dialog.aispp-lineage-dialog[open] {
   font-size: 10.5px;
   color: var(--aispp-muted);
   font-family: var(--aispp-mono);
+  white-space: nowrap;
 }
 
 .aispp-lineage-canvas {
@@ -1637,6 +1639,7 @@ dialog.aispp-lineage-dialog[open] {
 .aispp-lineage-node-date,
 .aispp-lineage-node-size {
   font-family: var(--aispp-mono);
+  white-space: nowrap;
 }
 
 .aispp-lineage-node-tag {

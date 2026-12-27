@@ -25,6 +25,10 @@ import {
   setNodeNote,
   type LineageStore,
 } from '../../src/plugins/handoff-workflow/lineage';
+import {
+  formatDateWithAge,
+  formatTooltipDateTime,
+} from '../../src/plugins/handoff-workflow/lineage-ui';
 import type { HandoffHistoryEntry } from '../../src/plugins/handoff-workflow/state';
 import type { PinnedChat } from '../../src/plugins/real-links/pins';
 
@@ -538,7 +542,8 @@ describe('handoff-workflow history-logic: popover model, title stripping, teleme
       isTransferred: true,
       isPinned: false,
       statsSummary: '6 turns · 64.2K size',
-      relativeTime: '4h ago',
+      relativeTime: formatDateWithAge(NOW - 4 * HR, NOW),
+      timeTooltip: formatTooltipDateTime(NOW - 4 * HR),
       briefText: null,
     });
 
@@ -553,7 +558,8 @@ describe('handoff-workflow history-logic: popover model, title stripping, teleme
       isTransferred: true,
       note: 'Finished API schema review',
       statsSummary: '8 turns · 145.5K size',
-      relativeTime: '3h ago',
+      relativeTime: formatDateWithAge(NOW - 3 * HR, NOW),
+      timeTooltip: formatTooltipDateTime(NOW - 3 * HR),
       briefText: 'Brief from Alpha Root to Phase 2',
     });
 
@@ -568,7 +574,8 @@ describe('handoff-workflow history-logic: popover model, title stripping, teleme
       isTransferred: false,
       isPinned: true,
       statsSummary: '4 turns · 82.0K size',
-      relativeTime: '15m ago',
+      relativeTime: formatDateWithAge(NOW - 15 * MIN, NOW),
+      timeTooltip: formatTooltipDateTime(NOW - 15 * MIN),
       briefText: null,
     });
   });

@@ -56,10 +56,73 @@ export function formatBriefSize(charCount?: number): string | null {
   return formatBriefTokensEstimate(charCount) || null;
 }
 
+export const SHORT_MONTHS = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+] as const;
+
+export const DAY_MS = 86_400_000;
+
+export function startOfLocalDay(ts: number): number {
+  const d = new Date(ts);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+export function formatTime12h(ts: number): string {
+  const d = new Date(ts);
+  const rawHours = d.getHours();
+  const suffix = rawHours >= 12 ? 'PM' : 'AM';
+  const hours = rawHours % 12 || 12;
+  const mins = String(d.getMinutes()).padStart(2, '0');
+  return `${hours}:${mins} ${suffix}`;
+}
+
+export function formatCompactAge(dayDiff: number): string {
+  if (dayDiff < 14) return `${Math.max(1, dayDiff)}d ago`;
+  if (dayDiff < 30) return `${Math.floor(dayDiff / 7)}w ago`;
+  if (dayDiff < 365) return `${Math.max(1, Math.floor(dayDiff / 30))}mo ago`;
+  return `${Math.max(1, Math.floor(dayDiff / 365))}y ago`;
+}
+
+/**
+ * Resolves the best display timestamp (epoch ms) for a chain step, preferring
+ * `chatStats.lastActiveAt` and falling back to lineage edge/node timestamps.
+ */
+export function resolveStepTimestampMs(
+  stats: { lastActiveAt?: number } | null | undefined,
+  edgeFromParent: { createdAt?: number } | null | undefined,
+  node: { updatedAt?: number; createdAt?: number }
+): number | null {
+  if (
+    stats &&
+    typeof stats.lastActiveAt === 'number' &&
+    Number.isFinite(stats.lastActiveAt) &&
+    stats.lastActiveAt > 0
+  ) {
+    return stats.lastActiveAt;
+  }
+  if (
+    edgeFromParent &&
+    typeof edgeFromParent.createdAt === 'number' &&
+    Number.isFinite(edgeFromParent.createdAt) &&
+    edgeFromParent.createdAt > 0
+  ) {
+    return edgeFromParent.createdAt;
+  }
+  if (typeof node.updatedAt === 'number' && Number.isFinite(node.updatedAt) && node.updatedAt > 0) {
+    return node.updatedAt;
+  }
+  if (typeof node.createdAt === 'number' && Number.isFinite(node.createdAt) && node.createdAt > 0) {
+    return node.createdAt;
+  }
+  return null;
+}
+
 export function formatTooltipDateTime(ts?: number): string {
-  if (!ts || !Number.isFinite(ts) || ts <= 0) return '';
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return '';
   try {
     return new Date(ts).toLocaleString(undefined, {
+      year: 'numeric',
       month: 'short',
       day: 'numeric',
       hour: 'numeric',
@@ -115,20 +178,50 @@ export function buildChainSpanTitle(rollup: {
 }
 
 export function formatRelativeTime(ts: number, now: number = Date.now()): string {
-  if (!ts || !Number.isFinite(ts)) return '';
-  const diffSec = Math.max(0, Math.round((now - ts) / 1000));
-  if (diffSec < 60) return 'just now';
-  const diffMin = Math.round(diffSec / 60);
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return '';
+  const diffMs = Math.max(0, now - ts);
+  if (diffMs < 60_000) return 'just now';
+  const diffMin = Math.floor(diffMs / 60_000);
   if (diffMin < 60) return `${diffMin}m ago`;
-  const diffHr = Math.round(diffMin / 60);
+  const diffHr = Math.floor(diffMin / 60);
   if (diffHr < 24) return `${diffHr}h ago`;
-  const diffDay = Math.round(diffHr / 24);
-  if (diffDay < 7) return `${diffDay}d ago`;
-  try {
-    return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  } catch {
-    return new Date(ts).toLocaleDateString();
+  const dayDiff = Math.round((startOfLocalDay(now) - startOfLocalDay(ts)) / DAY_MS);
+  return formatCompactAge(Math.max(1, dayDiff));
+}
+
+/**
+ * Formats a timestamp as concise `<date/time> · <age>` for lineage popovers and map surfaces:
+ * - Same calendar day: `<time> · <age>` (e.g. `11:29 AM · 2m ago`, `11:29 AM · just now`)
+ * - Different day, same year: `<Mon Day> · <age>` (e.g. `Dec 26 · 21h ago`, `Dec 25 · 2d ago`)
+ * - Prior year: `<Mon Day, YYYY> · <age>` (e.g. `Dec 25, 2025 · 1y ago`)
+ */
+export function formatDateWithAge(timestampMs: number, nowMs: number = Date.now()): string {
+  if (typeof timestampMs !== 'number' || !Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return '';
   }
+  const d = new Date(timestampMs);
+  const nowDate = new Date(nowMs);
+  if (Number.isNaN(d.getTime()) || Number.isNaN(nowDate.getTime())) {
+    return '';
+  }
+
+  const age = formatRelativeTime(timestampMs, nowMs);
+  if (!age) return '';
+
+  const sameYear = d.getFullYear() === nowDate.getFullYear();
+  const sameDay =
+    sameYear &&
+    d.getMonth() === nowDate.getMonth() &&
+    d.getDate() === nowDate.getDate();
+
+  if (sameDay) {
+    return `${formatTime12h(timestampMs)} · ${age}`;
+  }
+
+  const datePart = sameYear
+    ? `${SHORT_MONTHS[d.getMonth()]} ${d.getDate()}`
+    : `${SHORT_MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
+  return `${datePart} · ${age}`;
 }
 
 function getDisplayTitle(rawTitle: string, chatId: string, renamePrefix?: string): string {
@@ -444,10 +537,11 @@ export class LineageQuickJumpPopover {
         const isCurrent = step.node.id === currentChatId;
         const displayTitle = getDisplayTitle(step.node.title, step.node.id, renamePrefix);
         const savedBrief = findHistoryBrief(this.historyCache, step.edgeFromParent);
-        const relTime = formatRelativeTime(
-          step.edgeFromParent?.createdAt ?? step.node.updatedAt
-        );
         const stepStats = mergeChatTelemetryStats(step.node.stats, statsMap[step.node.id]);
+        const stepTs = resolveStepTimestampMs(stepStats, step.edgeFromParent, step.node);
+        const dateWithAge = stepTs !== null ? formatDateWithAge(stepTs) : '';
+        const timeTooltip =
+          stepTs !== null ? formatTooltipDateTime(stepTs) || undefined : undefined;
         const microStatParts: string[] = [];
         if (stepStats && stepStats.turns > 0) {
           microStatParts.push(`${stepStats.turns} ${stepStats.turns === 1 ? 'turn' : 'turns'}`);
@@ -521,16 +615,11 @@ export class LineageQuickJumpPopover {
                   navigate,
                   displayTitle
                 ),
-                h(
-                  'span',
-                  { className: 'aispp-lineage-tl-right' },
-                  relTime
-                    ? h('span', { className: 'aispp-lineage-pop-row-meta' }, relTime)
-                    : null,
-                  copyBtn
-                )
+                copyBtn
+                  ? h('span', { className: 'aispp-lineage-tl-right' }, copyBtn)
+                  : null
               ),
-              microPills.length > 0 || microStatParts.length > 0
+              microPills.length > 0 || microStatParts.length > 0 || dateWithAge
                 ? h(
                     'div',
                     { className: 'aispp-lineage-tl-pills' },
@@ -540,6 +629,16 @@ export class LineageQuickJumpPopover {
                           'span',
                           { className: 'aispp-lineage-tl-stats' },
                           microStatParts.join(' · ')
+                        )
+                      : null,
+                    microStatParts.length > 0 && dateWithAge
+                      ? h('span', { className: 'aispp-ho-pop-meta-sep', 'aria-hidden': 'true' }, '·')
+                      : null,
+                    dateWithAge
+                      ? h(
+                          'span',
+                          { className: 'aispp-lineage-pop-row-meta', title: timeTooltip },
+                          dateWithAge
                         )
                       : null
                   )
@@ -1195,6 +1294,13 @@ export class LineageMapModal {
           ? `${chatLabelBase} · ${rollup.totalTurns} ${rollup.totalTurns === 1 ? 'turn' : 'turns'}`
           : chatLabelBase;
 
+      const latestTs =
+        rollup.lastActiveAt && Number.isFinite(rollup.lastActiveAt) && rollup.lastActiveAt > 0
+          ? rollup.lastActiveAt
+          : chain.latestActivity;
+      const latestDateWithAge = formatDateWithAge(latestTs);
+      const latestTooltip = formatTooltipDateTime(latestTs) || undefined;
+
       const item = h(
         'a',
         {
@@ -1252,11 +1358,13 @@ export class LineageMapModal {
                 'Brief match'
               )
             : null,
-          h(
-            'span',
-            { className: 'aispp-lineage-chain-time' },
-            formatRelativeTime(chain.latestActivity)
-          )
+          latestDateWithAge
+            ? h(
+                'span',
+                { className: 'aispp-lineage-chain-time', title: latestTooltip },
+                latestDateWithAge
+              )
+            : null
         )
       );
       this.sidebarListEl.appendChild(item);
@@ -1545,12 +1653,20 @@ export class LineageMapModal {
       pills.push(h('span', { className: 'aispp-lineage-pill is-brief-match' }, 'Brief match'));
     }
 
+    const stepStats = mergeChatTelemetryStats(node.stats, statsMap[node.id]);
+    const stepTs = resolveStepTimestampMs(stepStats, edgeFromParent, node);
+    const stepDateWithAge = stepTs !== null ? formatDateWithAge(stepTs) : '';
+    const stepTimeTooltip =
+      stepTs !== null ? formatTooltipDateTime(stepTs) || undefined : undefined;
+
     const metaParts: Array<HTMLElement | string | null> = [
-      h(
-        'span',
-        { className: 'aispp-lineage-node-date' },
-        formatRelativeTime(edgeFromParent?.createdAt ?? node.updatedAt)
-      ),
+      stepDateWithAge
+        ? h(
+            'span',
+            { className: 'aispp-lineage-node-date', title: stepTimeTooltip },
+            stepDateWithAge
+          )
+        : null,
     ];
 
     if (edgeFromParent) {
@@ -1576,7 +1692,6 @@ export class LineageMapModal {
       }
     }
 
-    const stepStats = mergeChatTelemetryStats(node.stats, statsMap[node.id]);
     const stepStatChips: HTMLElement[] = [];
     if (stepStats && hasDisplayableStats(stepStats)) {
       if (stepStats.turns > 0) {
