@@ -36,7 +36,7 @@ dialog.aispp-handoff-dialog[open] {
 }
 
 .aispp-handoff-body {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
   padding: 14px 16px;
   display: flex;
@@ -44,6 +44,12 @@ dialog.aispp-handoff-dialog[open] {
   gap: 12px;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+
+.aispp-handoff-body > * {
+  flex-shrink: 0;
 }
 
 .aispp-handoff-label {
@@ -158,10 +164,10 @@ dialog.aispp-handoff-dialog[open] {
 }
 
 .aispp-handoff-editor {
+  flex-shrink: 0;
   border: 1px solid var(--aispp-border-soft);
   border-radius: 10px;
   background: var(--aispp-surface);
-  overflow: hidden;
 }
 
 .aispp-handoff-editor-summary {
@@ -171,12 +177,18 @@ dialog.aispp-handoff-dialog[open] {
   justify-content: space-between;
   gap: 8px;
   padding: 8px 11px;
+  border-radius: 9px;
   cursor: pointer;
   user-select: none;
   font-size: 12px;
   font-weight: 600;
+  line-height: 1.35;
   color: var(--aispp-text);
   transition: background 0.14s ease;
+}
+
+.aispp-handoff-editor[open] .aispp-handoff-editor-summary {
+  border-radius: 9px 9px 0 0;
 }
 
 .aispp-handoff-editor-summary::-webkit-details-marker {
@@ -196,10 +208,12 @@ dialog.aispp-handoff-dialog[open] {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 
 .aispp-handoff-editor-chevron {
   display: inline-block;
+  flex-shrink: 0;
   font-size: 10px;
   color: var(--aispp-muted);
   transition: transform 0.14s ease;
@@ -210,8 +224,11 @@ dialog.aispp-handoff-dialog[open] {
 }
 
 .aispp-handoff-editor-badge {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-size: 10.5px;
   font-weight: 600;
+  line-height: 1.35;
   padding: 1px 7px;
   border-radius: 999px;
   background: #2b2d33;
@@ -230,6 +247,7 @@ dialog.aispp-handoff-dialog[open] {
 
 .aispp-handoff-editor-panel {
   border-top: 1px solid var(--aispp-border-soft);
+  border-radius: 0 0 9px 9px;
   padding: 10px 11px;
   display: flex;
   flex-direction: column;
@@ -238,6 +256,7 @@ dialog.aispp-handoff-dialog[open] {
 }
 
 .aispp-handoff-prompt-editor {
+  flex-shrink: 0;
   width: 100%;
   min-height: 150px;
   height: 210px;
@@ -259,6 +278,7 @@ dialog.aispp-handoff-dialog[open] {
 }
 
 .aispp-handoff-editor-bar {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -311,6 +331,7 @@ dialog.aispp-handoff-dialog[open] {
 }
 
 .aispp-handoff-toggle-row {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -333,6 +354,7 @@ dialog.aispp-handoff-dialog[open] {
 }
 
 .aispp-handoff-rename-card {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -422,6 +444,7 @@ dialog.aispp-handoff-dialog[open] {
 }
 
 .aispp-handoff-history {
+  flex-shrink: 0;
   border-top: 1px solid var(--aispp-border-soft);
   padding-top: 10px;
   display: flex;
@@ -433,20 +456,24 @@ dialog.aispp-handoff-dialog[open] {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--aispp-muted);
+}
+
+.aispp-handoff-history-head .aispp-btn {
+  flex-shrink: 0;
 }
 
 .aispp-handoff-history-list {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  max-height: 165px;
-  overflow-y: auto;
 }
 
 .aispp-handoff-history-item {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -455,6 +482,10 @@ dialog.aispp-handoff-dialog[open] {
   border-radius: 8px;
   background: var(--aispp-surface);
   border: 1px solid var(--aispp-border-soft);
+}
+
+.aispp-handoff-history-item .aispp-btn {
+  flex-shrink: 0;
 }
 
 .aispp-handoff-history-meta {

@@ -41,6 +41,7 @@ import {
   type HandoffWorkflowSettings,
   type PendingHandoff,
 } from '../../src/plugins/handoff-workflow/state';
+import { HANDOFF_WORKFLOW_CSS } from '../../src/plugins/handoff-workflow/styles';
 import {
   CODING_HANDOFF_TEMPLATE,
   HANDOFF_CLOSING_LINE,
@@ -2803,6 +2804,193 @@ describe('handoff-workflow multi-signal stream completion, extraction & injectio
       );
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe('handoff-workflow Continue in New Chat modal layout contract', () => {
+  function extractCssRule(css: string, selector: string): string {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`, 'm');
+    const match = css.match(re);
+    expect(match, `Missing CSS rule for ${selector}`).not.toBeNull();
+    return match![1];
+  }
+
+  it('locks flex-column shell, scrollable body, and flex-shrink: 0 on all direct sections', () => {
+    const dialogRule = extractCssRule(HANDOFF_WORKFLOW_CSS, 'dialog.aispp-handoff-dialog');
+    expect(dialogRule).toMatch(/flex-direction\s*:\s*column/);
+    expect(dialogRule).toMatch(/overflow\s*:\s*hidden/);
+
+    const openDialogRule = extractCssRule(HANDOFF_WORKFLOW_CSS, 'dialog.aispp-handoff-dialog[open]');
+    expect(openDialogRule).toMatch(/display\s*:\s*flex/);
+
+    expect(extractCssRule(HANDOFF_WORKFLOW_CSS, '.aispp-handoff-head')).toMatch(
+      /flex-shrink\s*:\s*0/
+    );
+    expect(extractCssRule(HANDOFF_WORKFLOW_CSS, '.aispp-handoff-foot')).toMatch(
+      /flex-shrink\s*:\s*0/
+    );
+
+    const bodyRule = extractCssRule(HANDOFF_WORKFLOW_CSS, '.aispp-handoff-body');
+    expect(bodyRule).toMatch(/flex\s*:\s*1\s+1\s+auto/);
+    expect(bodyRule).toMatch(/min-height\s*:\s*0/);
+    expect(bodyRule).toMatch(/overflow-y\s*:\s*auto/);
+    expect(bodyRule).toMatch(/scrollbar-width\s*:\s*thin/);
+    expect(bodyRule).toMatch(/scrollbar-color\s*:/);
+
+    const bodyChildrenRule = extractCssRule(HANDOFF_WORKFLOW_CSS, '.aispp-handoff-body > *');
+    expect(bodyChildrenRule).toMatch(/flex-shrink\s*:\s*0/);
+
+    for (const sel of [
+      '.aispp-handoff-editor',
+      '.aispp-handoff-prompt-editor',
+      '.aispp-handoff-editor-bar',
+      '.aispp-handoff-toggle-row',
+      '.aispp-handoff-rename-card',
+      '.aispp-handoff-history',
+      '.aispp-handoff-history-item',
+    ]) {
+      expect(extractCssRule(HANDOFF_WORKFLOW_CSS, sel)).toMatch(/flex-shrink\s*:\s*0/);
+    }
+  });
+
+  it('prevents clipping on Prompt Preview / Edit in collapsed and expanded states and avoids nested history scroll', () => {
+    const editorRule = extractCssRule(HANDOFF_WORKFLOW_CSS, '.aispp-handoff-editor');
+    expect(editorRule).not.toMatch(/overflow\s*:\s*hidden/);
+    expect(editorRule).not.toMatch(/(?:^|;|\s)(?:max-)?height\s*:/);
+    expect(editorRule).not.toMatch(/min-height\s*:\s*0/);
+    expect(editorRule).not.toMatch(/margin[^:]*:\s*[^;]*-/);
+
+    const summaryRule = extractCssRule(HANDOFF_WORKFLOW_CSS, '.aispp-handoff-editor-summary');
+    expect(summaryRule).toMatch(/display\s*:\s*flex/);
+    expect(summaryRule).toMatch(/border-radius\s*:/);
+
+    const badgeRule = extractCssRule(HANDOFF_WORKFLOW_CSS, '.aispp-handoff-editor-badge');
+    expect(badgeRule).toMatch(/flex-shrink\s*:\s*0/);
+    expect(badgeRule).toMatch(/white-space\s*:\s*nowrap/);
+
+    const panelRule = extractCssRule(HANDOFF_WORKFLOW_CSS, '.aispp-handoff-editor-panel');
+    expect(panelRule).not.toMatch(/overflow\s*:\s*hidden/);
+    expect(panelRule).not.toMatch(/(?:^|;|\s)(?:max-)?height\s*:/);
+
+    const historyHeadRule = extractCssRule(HANDOFF_WORKFLOW_CSS, '.aispp-handoff-history-head');
+    expect(historyHeadRule).toMatch(/justify-content\s*:\s*space-between/);
+    expect(historyHeadRule).toMatch(/gap\s*:\s*\d+px/);
+
+    expect(extractCssRule(HANDOFF_WORKFLOW_CSS, '.aispp-handoff-history-head .aispp-btn')).toMatch(
+      /flex-shrink\s*:\s*0/
+    );
+
+    const historyListRule = extractCssRule(HANDOFF_WORKFLOW_CSS, '.aispp-handoff-history-list');
+    expect(historyListRule).not.toMatch(/overflow-y\s*:\s*auto/);
+    expect(historyListRule).not.toMatch(/max-height\s*:/);
+  });
+
+  it('mounts modal DOM sections in clean scroll order with collapsible Prompt Preview / Edit structure', async () => {
+    const storage = new StorageManager(createMemoryBackend());
+    const mountedDialogs = new Map<string, HTMLDialogElement>();
+    const registeredQuickActions: Array<{
+      id: string;
+      label: string;
+      onClick: () => void | Promise<void>;
+    }> = [];
+
+    const ui: ShadowUiHost = {
+      toast: vi.fn(),
+      mountFloatingPanel: vi.fn(),
+      unmountFloatingPanel: vi.fn(),
+      registerToolbarButton: vi.fn(),
+      unregisterToolbarButton: vi.fn(),
+      registerQuickAction: vi.fn((def) => registeredQuickActions.push(def)),
+      unregisterQuickAction: vi.fn(),
+      setPillBadge: vi.fn(),
+      mountDialog: vi.fn((id, el) => {
+        Object.assign(el, {
+          showModal: () => el.setAttribute('open', ''),
+          close: () => el.removeAttribute('open'),
+        });
+        mountedDialogs.set(id, el);
+      }),
+      unmountDialog: vi.fn((id) => mountedDialogs.delete(id)),
+      addStyleSheet: vi.fn(),
+      removeStyleSheet: vi.fn(),
+      openSettingsDrawer: vi.fn(),
+      closeSettingsDrawer: vi.fn(),
+      resetLauncherPosition: vi.fn(async () => {}),
+      isOwnNode: () => false,
+    };
+
+    const manager = new PluginManager({
+      bus: new EventBus(),
+      bridge: { setFlag: vi.fn(), setFlags: vi.fn(), requestStats: vi.fn() },
+      storage,
+      ui,
+      adapter: {
+        selectors: {
+          getCurrentChatTitle: () => 'Layout Test Chat',
+          isNewChatPath: () => false,
+          extractMarkdownFromRpcPayload: () => '',
+          hasCodeBlockCopyButton: () => false,
+        } as never,
+        actions: {
+          setPromptText: vi.fn(async () => true),
+          submitPrompt: vi.fn(async () => false),
+          waitForStreamComplete: vi.fn(),
+          getLastResponseMarkdown: vi.fn(() => ''),
+          getModelTurns: vi.fn(() => []),
+          navigateToNewChat: vi.fn(async () => false),
+        } as never,
+      },
+    });
+
+    manager.register(handoffPlugin);
+    await manager.boot();
+
+    try {
+      await registeredQuickActions.find((a) => a.label === 'Continue in New Chat')!.onClick();
+      await new Promise((r) => setTimeout(r, 0));
+      const dialog = Array.from(mountedDialogs.values())[0];
+      expect(dialog).toBeDefined();
+
+      expect(Array.from(dialog.children).map((el) => el.className)).toEqual([
+        'aispp-handoff-head',
+        'aispp-handoff-body',
+        'aispp-handoff-foot',
+      ]);
+
+      const body = dialog.querySelector('.aispp-handoff-body') as HTMLDivElement;
+      const sections = Array.from(body.children);
+      expect(sections).toHaveLength(6);
+
+      const editorDetails = sections[1] as HTMLDetailsElement;
+      expect(editorDetails.tagName).toBe('DETAILS');
+      expect(editorDetails.className).toBe('aispp-handoff-editor');
+      expect(editorDetails.open).toBe(false);
+
+      const summary = editorDetails.querySelector('summary.aispp-handoff-editor-summary');
+      expect(summary?.textContent).toContain('Prompt Preview / Edit');
+      expect(summary?.querySelector('.aispp-handoff-editor-badge')?.textContent).toBe('Default');
+
+      // Expanded state retains textarea and override/reset action bar
+      editorDetails.open = true;
+      const panel = editorDetails.querySelector('.aispp-handoff-editor-panel');
+      expect(panel?.querySelector('textarea.aispp-handoff-prompt-editor')).not.toBeNull();
+      expect(panel?.querySelector('.aispp-handoff-editor-bar')).not.toBeNull();
+      expect(panel?.textContent).toContain('Reset to Default');
+      expect(panel?.textContent).toContain('Save Override');
+
+      expect(sections[2].textContent).toContain('Custom Note (optional)');
+      expect(sections[3].className).toBe('aispp-handoff-toggle-row');
+      expect(sections[4].className).toBe('aispp-handoff-rename-card');
+      expect(sections[5].className).toBe('aispp-handoff-history');
+
+      const historyHead = sections[5].querySelector('.aispp-handoff-history-head');
+      expect(historyHead?.textContent).toContain('Recent Handoffs (Last 5)');
+      expect(historyHead?.querySelector('button')?.textContent).toBe('Settings');
+      expect(sections[5].querySelector('.aispp-handoff-history-list')).not.toBeNull();
+    } finally {
+      await manager.disposeAll();
     }
   });
 });
