@@ -29,14 +29,18 @@ import {
   getPinDisplayLabel,
   getStepNumberInResolvedPin,
   isPinActiveForChat,
+  movePinByDelta,
   normalizePinnedChats,
   renamePin,
+  reorderPin,
   resolvePinTarget,
   setPinFollowLineage,
+  sortPins,
   syncPinTitle,
   togglePin,
   type PinnedChat,
 } from '../../src/plugins/real-links/pins';
+import type { ChatStatsMap } from '../../src/plugins/handoff-workflow/chat-stats';
 
 function createMemoryBackend(initial: Record<string, unknown> = {}): StorageBackend {
   const store = new Map<string, unknown>(Object.entries(initial));
@@ -487,6 +491,194 @@ describe('real-links lineage-first pinned chats pure helpers', () => {
     expect(narrowViewport.left).toBe(50);
     expect(narrowViewport.left + 360).toBeLessThanOrEqual(420);
   });
+
+  it('moves pins up and down safely via movePinByDelta with boundary clamping and unknown ID no-op', () => {
+    const pins: PinnedChat[] = [
+      { id: 'prompt_alpha_01', title: 'Project Alpha', pinnedAt: 1000, followLineage: true },
+      { id: 'prompt_beta_01', title: 'Project Beta', pinnedAt: 2000, followLineage: true },
+      { id: 'prompt_gamma_01', title: 'Project Gamma', pinnedAt: 3000, followLineage: true },
+    ];
+
+    // Move middle up & down
+    expect(movePinByDelta(pins, 'prompt_beta_01', -1).map((p) => p.id)).toEqual([
+      'prompt_beta_01',
+      'prompt_alpha_01',
+      'prompt_gamma_01',
+    ]);
+    expect(movePinByDelta(pins, 'prompt_beta_01', 1).map((p) => p.id)).toEqual([
+      'prompt_alpha_01',
+      'prompt_gamma_01',
+      'prompt_beta_01',
+    ]);
+
+    // Clamping at top and bottom bounds -> no-op
+    expect(movePinByDelta(pins, 'prompt_alpha_01', -1).map((p) => p.id)).toEqual([
+      'prompt_alpha_01',
+      'prompt_beta_01',
+      'prompt_gamma_01',
+    ]);
+    expect(movePinByDelta(pins, 'prompt_gamma_01', 1).map((p) => p.id)).toEqual([
+      'prompt_alpha_01',
+      'prompt_beta_01',
+      'prompt_gamma_01',
+    ]);
+
+    // Unknown ID -> no-op without mutating original array
+    expect(movePinByDelta(pins, 'prompt_missing_99', 1).map((p) => p.id)).toEqual([
+      'prompt_alpha_01',
+      'prompt_beta_01',
+      'prompt_gamma_01',
+    ]);
+    expect(pins.map((p) => p.id)).toEqual([
+      'prompt_alpha_01',
+      'prompt_beta_01',
+      'prompt_gamma_01',
+    ]);
+  });
+
+  it('reorders pins cleanly via reorderPin (before/after, moving earlier or later, same-item no-op)', () => {
+    const pins: PinnedChat[] = [
+      { id: 'prompt_alpha_01', title: 'Project Alpha', pinnedAt: 1000, followLineage: true },
+      { id: 'prompt_beta_01', title: 'Project Beta', pinnedAt: 2000, followLineage: true },
+      { id: 'prompt_gamma_01', title: 'Project Gamma', pinnedAt: 3000, followLineage: true },
+      { id: 'prompt_delta_01', title: 'Project Delta', pinnedAt: 4000, followLineage: true },
+    ];
+
+    // Move earlier item later (before & after)
+    expect(reorderPin(pins, 'prompt_alpha_01', 'prompt_gamma_01', 'before').map((p) => p.id)).toEqual([
+      'prompt_beta_01',
+      'prompt_alpha_01',
+      'prompt_gamma_01',
+      'prompt_delta_01',
+    ]);
+    expect(reorderPin(pins, 'prompt_alpha_01', 'prompt_gamma_01', 'after').map((p) => p.id)).toEqual([
+      'prompt_beta_01',
+      'prompt_gamma_01',
+      'prompt_alpha_01',
+      'prompt_delta_01',
+    ]);
+
+    // Move later item earlier (before & after)
+    expect(reorderPin(pins, 'prompt_delta_01', 'prompt_beta_01', 'before').map((p) => p.id)).toEqual([
+      'prompt_alpha_01',
+      'prompt_delta_01',
+      'prompt_beta_01',
+      'prompt_gamma_01',
+    ]);
+    expect(reorderPin(pins, 'prompt_delta_01', 'prompt_beta_01', 'after').map((p) => p.id)).toEqual([
+      'prompt_alpha_01',
+      'prompt_beta_01',
+      'prompt_delta_01',
+      'prompt_gamma_01',
+    ]);
+
+    // Same-item or missing ID -> safe no-op
+    expect(reorderPin(pins, 'prompt_beta_01', 'prompt_beta_01', 'before').map((p) => p.id)).toEqual([
+      'prompt_alpha_01',
+      'prompt_beta_01',
+      'prompt_gamma_01',
+      'prompt_delta_01',
+    ]);
+    expect(reorderPin(pins, 'prompt_missing_99', 'prompt_beta_01', 'after')).toHaveLength(4);
+  });
+
+  it('sorts pins by recent activity, title A-Z / Z-A (respecting custom labels and lineage titles), and chain size', () => {
+    // Lineage A: 3 chats, latest title "Zeta Latest", updatedAt 3000, chatStats.lastActiveAt 9000
+    let lineage = buildThreeStepLineage();
+    lineage = {
+      ...lineage,
+      nodes: {
+        ...lineage.nodes,
+        prompt_alpha_03: {
+          ...lineage.nodes.prompt_alpha_03,
+          title: 'Zeta Latest',
+          updatedAt: 3000,
+        },
+      },
+    };
+    // Lineage B: 2 chats, latest title "Beta Continued", updatedAt 7000
+    lineage = addLineageLink(lineage, {
+      fromId: 'prompt_beta_01',
+      toId: 'prompt_beta_02',
+      fromTitle: 'Project Beta',
+      toTitle: 'Beta Continued',
+      createdAt: 7000,
+    }).store;
+
+    const chatStats: ChatStatsMap = {
+      prompt_alpha_03: {
+        promptId: 'prompt_alpha_03',
+        firstSeenAt: 2000,
+        lastActiveAt: 9000,
+        activeDurationMs: 60_000,
+        turns: 5,
+        peakContextTokens: 12_000,
+        totalTokens: 25_000,
+        totalInputTokens: 20_000,
+        totalOutputTokens: 5_000,
+        totalThinkingTokens: 0,
+        estimatedCostUsd: 0.1,
+        modelsUsed: ['gemini-4-neon'],
+        canceledTurns: 0,
+        safetyTurns: 0,
+      },
+    };
+
+    const pins: PinnedChat[] = [
+      // Standalone with customLabel "Alpha Custom", pinnedAt 5000 (fallback recency)
+      {
+        id: 'prompt_solo_01',
+        title: 'Omega Raw Title',
+        customLabel: 'Alpha Custom',
+        pinnedAt: 5000,
+        followLineage: true,
+      },
+      // 2-chat chain -> display title "Beta Continued", activity 7000
+      {
+        id: 'prompt_beta_01',
+        title: 'Project Beta',
+        pinnedAt: 1000,
+        followLineage: true,
+      },
+      // 3-chat chain -> display title "Zeta Latest", chatStats.lastActiveAt 9000
+      {
+        id: 'prompt_alpha_01',
+        title: 'Project Alpha',
+        pinnedAt: 500,
+        followLineage: true,
+      },
+    ];
+
+    const ctx = { lineageStore: lineage, chatStats };
+
+    // 1. Recent: alpha (9000 via chatStats on latest) > beta (7000 via lineage) > solo (5000 via pinnedAt)
+    expect(sortPins(pins, 'recent', ctx).map((p) => p.id)).toEqual([
+      'prompt_alpha_01',
+      'prompt_beta_01',
+      'prompt_solo_01',
+    ]);
+
+    // 2. Title A -> Z: "Alpha Custom" (customLabel) < "Beta Continued" (lineage latest) < "Zeta Latest" (lineage latest)
+    expect(sortPins(pins, 'title-asc', ctx).map((p) => p.id)).toEqual([
+      'prompt_solo_01',
+      'prompt_beta_01',
+      'prompt_alpha_01',
+    ]);
+
+    // 3. Title Z -> A
+    expect(sortPins(pins, 'title-desc', ctx).map((p) => p.id)).toEqual([
+      'prompt_alpha_01',
+      'prompt_beta_01',
+      'prompt_solo_01',
+    ]);
+
+    // 4. Chain size: 3 chats (alpha) > 2 chats (beta) > 1 chat (solo)
+    expect(sortPins(pins, 'chain-size', ctx).map((p) => p.id)).toEqual([
+      'prompt_alpha_01',
+      'prompt_beta_01',
+      'prompt_solo_01',
+    ]);
+  });
 });
 
 describe('real-links sidebar glow-up, live reactivity, and 1-click lineage popover integration', () => {
@@ -881,6 +1073,187 @@ describe('real-links sidebar glow-up, live reactivity, and 1-click lineage popov
       },
     });
     expect(respondedAfterDisable).toBe(false);
+
+    await manager.disposeAll();
+  });
+
+  it('supports drag-and-drop, arrow buttons, and quick-sort in Pinned Chats modal with instant sidebar & Alt+K order sync', async () => {
+    window.history.replaceState({}, '', '/prompts/prompt_solo_01');
+    const nav = createExpandedSidebarDom('Project Gamma');
+
+    // Lineage: alpha (3 chats, latest "Project Alpha Latest", ts 3000)
+    const lineage = buildThreeStepLineage();
+    const initialPins: PinnedChat[] = [
+      { id: 'prompt_gamma_01', title: 'Project Gamma', pinnedAt: 1000, followLineage: true },
+      { id: 'prompt_beta_01', title: 'Project Beta', pinnedAt: 8000, followLineage: true },
+      { id: 'prompt_alpha_01', title: 'Project Alpha', pinnedAt: 2000, followLineage: true },
+    ];
+
+    const storage = new StorageManager(
+      createMemoryBackend({
+        [STORAGE_KEYS.dataKey('handoff-workflow', 'lineage')]: lineage,
+        [STORAGE_KEYS.dataKey('real-links', PINS_DATA_KEY)]: initialPins,
+      })
+    );
+    const bus = new EventBus();
+    const uiHarness = createMockUiHarness();
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+
+    const manager = new PluginManager({
+      bus,
+      bridge,
+      storage,
+      ui: uiHarness.ui,
+      adapter: aistudioAdapter,
+    });
+    manager.register(realLinksPlugin);
+    await manager.boot();
+
+    const getPalettePinOrder = () =>
+      Array.from(uiHarness.quickActions.keys()).filter((id) =>
+        id.startsWith('real-links:pin-jump:')
+      );
+    const getSidebarPinOrder = () =>
+      Array.from(nav.querySelectorAll<HTMLElement>('.aispp-sp-item')).map(
+        (el) => el.dataset.aisppPinOriginal
+      );
+
+    // Open Pinned Chats modal
+    await uiHarness.quickActions.get('real-links:manage-pinned-chats')?.onClick();
+    const dialog = uiHarness.dialogs.get('real-links:pins-manager')!;
+    const sortSelect = dialog.querySelector<HTMLSelectElement>('select.aispp-pins-sort-select')!;
+    expect(sortSelect).not.toBeNull();
+    expect(sortSelect.hidden).toBe(false);
+    expect(sortSelect.disabled).toBe(false);
+
+    // Verify drag grips (inline SVG, zero innerHTML) & ↑/↓ button disabled states on first/last cards
+    const getCards = () => Array.from(dialog.querySelectorAll<HTMLElement>('.aispp-pins-card'));
+    const cards0 = getCards();
+    expect(cards0).toHaveLength(3);
+    expect(cards0[0].draggable).toBe(true);
+    expect(cards0[0].querySelector('svg.aispp-pins-grip-svg')).not.toBeNull();
+
+    const firstUp = cards0[0].querySelector<HTMLButtonElement>('button[aria-label="Move up"]')!;
+    const firstDown = cards0[0].querySelector<HTMLButtonElement>('button[aria-label="Move down"]')!;
+    const lastUp = cards0[2].querySelector<HTMLButtonElement>('button[aria-label="Move up"]')!;
+    const lastDown = cards0[2].querySelector<HTMLButtonElement>('button[aria-label="Move down"]')!;
+    expect(firstUp.disabled).toBe(true);
+    expect(firstDown.disabled).toBe(false);
+    expect(lastUp.disabled).toBe(false);
+    expect(lastDown.disabled).toBe(true);
+
+    // 1. Click Move down on first card (gamma -> index 1)
+    firstDown.click();
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(getCards().map((c) => c.dataset.pinId)).toEqual([
+      'prompt_beta_01',
+      'prompt_gamma_01',
+      'prompt_alpha_01',
+    ]);
+    expect(getSidebarPinOrder()).toEqual([
+      'prompt_beta_01',
+      'prompt_gamma_01',
+      'prompt_alpha_01',
+    ]);
+    expect(getPalettePinOrder()).toEqual([
+      'real-links:pin-jump:prompt_beta_01',
+      'real-links:pin-jump:prompt_gamma_01',
+      'real-links:pin-jump:prompt_alpha_01',
+    ]);
+
+    // 2. HTML5 Drag-and-drop: drag 3rd card (alpha) onto top half of 1st card (beta) -> lands before beta
+    const cards1 = getCards();
+    const dragSrc = cards1[2];
+    const dropTgt = cards1[0];
+    vi.spyOn(dropTgt, 'getBoundingClientRect').mockReturnValue({
+      top: 100,
+      left: 0,
+      right: 500,
+      bottom: 180,
+      width: 500,
+      height: 80,
+      x: 0,
+      y: 100,
+      toJSON: () => ({}),
+    });
+
+    const dtStore = new Map<string, string>();
+    const dataTransfer = {
+      effectAllowed: 'none',
+      dropEffect: 'none',
+      setData: vi.fn((type: string, val: string) => dtStore.set(type, val)),
+      getData: vi.fn((type: string) => dtStore.get(type) ?? ''),
+    };
+
+    const dragStartEv = new Event('dragstart', { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(dragStartEv, 'dataTransfer', { value: dataTransfer });
+    dragSrc.dispatchEvent(dragStartEv);
+    expect(dataTransfer.setData).toHaveBeenCalledWith('text/plain', 'prompt_alpha_01');
+    expect(dragSrc.classList.contains('is-dragging')).toBe(true);
+
+    const dragOverEv = new Event('dragover', { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(dragOverEv, 'dataTransfer', { value: dataTransfer });
+    Object.defineProperty(dragOverEv, 'clientY', { value: 110 }); // top half -> 'before'
+    dropTgt.dispatchEvent(dragOverEv);
+    expect(dragOverEv.defaultPrevented).toBe(true);
+    expect(dropTgt.classList.contains('is-drop-before')).toBe(true);
+
+    const dropEv = new Event('drop', { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(dropEv, 'dataTransfer', { value: dataTransfer });
+    Object.defineProperty(dropEv, 'clientY', { value: 110 });
+    dropTgt.dispatchEvent(dropEv);
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(getCards().map((c) => c.dataset.pinId)).toEqual([
+      'prompt_alpha_01',
+      'prompt_beta_01',
+      'prompt_gamma_01',
+    ]);
+    expect(getSidebarPinOrder()).toEqual([
+      'prompt_alpha_01',
+      'prompt_beta_01',
+      'prompt_gamma_01',
+    ]);
+    expect(getPalettePinOrder()).toEqual([
+      'real-links:pin-jump:prompt_alpha_01',
+      'real-links:pin-jump:prompt_beta_01',
+      'real-links:pin-jump:prompt_gamma_01',
+    ]);
+
+    // 3. Quick Sort control: sort by "Name (Z → A)" -> gamma, beta, alpha; resets select back to ""
+    sortSelect.value = 'title-desc';
+    sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(sortSelect.value).toBe('');
+    expect(getCards().map((c) => c.dataset.pinId)).toEqual([
+      'prompt_gamma_01',
+      'prompt_beta_01',
+      'prompt_alpha_01',
+    ]);
+    expect(getSidebarPinOrder()).toEqual([
+      'prompt_gamma_01',
+      'prompt_beta_01',
+      'prompt_alpha_01',
+    ]);
+
+    // 4. Quick Sort by "Largest lineage" -> alpha (3 chats) moves to top
+    sortSelect.value = 'chain-size';
+    sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(getCards()[0].dataset.pinId).toBe('prompt_alpha_01');
+    expect(getSidebarPinOrder()[0]).toBe('prompt_alpha_01');
+
+    // 5. Sort select hides & disables when < 2 pins remain
+    await storage.set(STORAGE_KEYS.dataKey('real-links', PINS_DATA_KEY), [initialPins[0]]);
+    expect(sortSelect.hidden).toBe(true);
+    expect(sortSelect.disabled).toBe(true);
 
     await manager.disposeAll();
   });

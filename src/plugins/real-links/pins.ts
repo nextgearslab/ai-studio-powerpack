@@ -1,3 +1,4 @@
+import type { ChatStatsMap } from '../handoff-workflow/chat-stats';
 import {
   flattenChainSteps,
   getLineageChains,
@@ -12,7 +13,15 @@ import {
 export const PINS_DATA_KEY = 'pins';
 export const HANDOFF_PLUGIN_ID = 'handoff-workflow';
 export const HANDOFF_LINEAGE_KEY = 'lineage';
+export const HANDOFF_CHAT_STATS_KEY = 'chatStats';
 export const PROMPT_BASE_URL = 'https://aistudio.google.com/prompts';
+
+export type PinSortMode = 'recent' | 'title-asc' | 'title-desc' | 'chain-size';
+
+export interface PinSortContext {
+  lineageStore?: LineageStore | null;
+  chatStats?: ChatStatsMap | null;
+}
 
 export interface PinnedChat {
   id: string;
@@ -416,4 +425,174 @@ export function getPinDisplayLabel(pin: PinnedChat, resolved: ResolvedPinTarget)
   }
 
   return resolved.targetId || pin.id;
+}
+
+/**
+ * Moves a pinned chat up (`delta = -1`) or down (`delta = 1`) by one slot.
+ * Safely clamps at bounds and returns an unchanged copy for unknown IDs.
+ */
+export function movePinByDelta(
+  pins: readonly PinnedChat[],
+  pinId: string,
+  delta: -1 | 1
+): PinnedChat[] {
+  const id = (pinId ?? '').trim();
+  if (!id || pins.length < 2) return [...pins];
+
+  const idx = pins.findIndex((p) => p.id === id);
+  if (idx === -1) return [...pins];
+
+  const targetIdx = idx + delta;
+  if (targetIdx < 0 || targetIdx >= pins.length) {
+    return [...pins];
+  }
+
+  const next = [...pins];
+  const temp = next[idx];
+  next[idx] = next[targetIdx];
+  next[targetIdx] = temp;
+  return next;
+}
+
+/**
+ * Moves `sourcePinId` before or after `targetPinId` without duplicating or dropping items.
+ * Safely returns an unchanged copy if either ID is missing or identical.
+ */
+export function reorderPin(
+  pins: readonly PinnedChat[],
+  sourcePinId: string,
+  targetPinId: string,
+  position: 'before' | 'after' = 'before'
+): PinnedChat[] {
+  const sourceId = (sourcePinId ?? '').trim();
+  const targetId = (targetPinId ?? '').trim();
+  if (!sourceId || !targetId || sourceId === targetId || pins.length < 2) {
+    return [...pins];
+  }
+
+  const srcIdx = pins.findIndex((p) => p.id === sourceId);
+  const tgtIdx = pins.findIndex((p) => p.id === targetId);
+  if (srcIdx === -1 || tgtIdx === -1) {
+    return [...pins];
+  }
+
+  const next = [...pins];
+  const [moved] = next.splice(srcIdx, 1);
+  const newTargetIdx = next.findIndex((p) => p.id === targetId);
+  if (newTargetIdx === -1) {
+    return [...pins];
+  }
+
+  const insertIdx = position === 'after' ? newTargetIdx + 1 : newTargetIdx;
+  next.splice(insertIdx, 0, moved);
+  return next;
+}
+
+function finitePosNum(val: unknown): number {
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : 0;
+}
+
+function getChatActivityTimestamp(
+  chatId: string,
+  lineageStore: LineageStore | null | undefined,
+  chatStats: ChatStatsMap | null | undefined
+): number {
+  let best = 0;
+  const statTs = finitePosNum(chatStats?.[chatId]?.lastActiveAt);
+  if (statTs > best) best = statTs;
+
+  const node = lineageStore?.nodes?.[chatId];
+  if (node) {
+    const nodeStatTs = finitePosNum(node.stats?.lastActiveAt);
+    const updatedTs = finitePosNum(node.updatedAt);
+    const createdTs = finitePosNum(node.createdAt);
+    best = Math.max(best, nodeStatTs, updatedTs, createdTs);
+  }
+  return best;
+}
+
+export function getPinRecentActivityTimestamp(
+  pin: PinnedChat,
+  resolved: ResolvedPinTarget,
+  context?: PinSortContext
+): number {
+  const lineage = context?.lineageStore ?? null;
+  const stats = context?.chatStats ?? null;
+
+  const targetActivity = getChatActivityTimestamp(resolved.targetId, lineage, stats);
+  if (targetActivity > 0) {
+    return targetActivity;
+  }
+
+  if (resolved.targetId !== pin.id) {
+    const originalActivity = getChatActivityTimestamp(pin.id, lineage, stats);
+    if (originalActivity > 0) {
+      return originalActivity;
+    }
+  }
+
+  return finitePosNum(pin.pinnedAt);
+}
+
+/**
+ * Sorts pinned chats into a new array according to `mode`, using resolved lineage
+ * metadata and optional chat telemetry stats, with stable tie-breaking.
+ */
+export function sortPins(
+  pins: readonly PinnedChat[],
+  mode: PinSortMode,
+  resolveContext?: PinSortContext
+): PinnedChat[] {
+  if (pins.length < 2) return [...pins];
+
+  const normalizedLineage = resolveContext?.lineageStore
+    ? normalizeLineageStore(resolveContext.lineageStore)
+    : null;
+  const ctx: PinSortContext = {
+    lineageStore: normalizedLineage,
+    chatStats: resolveContext?.chatStats ?? null,
+  };
+
+  const decorated = pins.map((pin, index) => {
+    const resolved = resolvePinTarget(pin, normalizedLineage);
+    const displayTitle = getPinDisplayLabel(pin, resolved);
+    const recentTs = getPinRecentActivityTimestamp(pin, resolved, ctx);
+    return {
+      pin,
+      index,
+      displayTitle,
+      recentTs,
+      chainLength: resolved.chainLength,
+    };
+  });
+
+  const compareTitle = (a: string, b: string): number =>
+    a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true });
+
+  decorated.sort((a, b) => {
+    switch (mode) {
+      case 'recent': {
+        if (b.recentTs !== a.recentTs) return b.recentTs - a.recentTs;
+        return a.index - b.index;
+      }
+      case 'title-asc': {
+        const cmp = compareTitle(a.displayTitle, b.displayTitle);
+        return cmp !== 0 ? cmp : a.index - b.index;
+      }
+      case 'title-desc': {
+        const cmp = compareTitle(b.displayTitle, a.displayTitle);
+        return cmp !== 0 ? cmp : a.index - b.index;
+      }
+      case 'chain-size': {
+        if (b.chainLength !== a.chainLength) return b.chainLength - a.chainLength;
+        if (b.recentTs !== a.recentTs) return b.recentTs - a.recentTs;
+        const cmp = compareTitle(a.displayTitle, b.displayTitle);
+        return cmp !== 0 ? cmp : a.index - b.index;
+      }
+      default:
+        return a.index - b.index;
+    }
+  });
+
+  return decorated.map((entry) => entry.pin);
 }

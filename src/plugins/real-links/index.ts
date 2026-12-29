@@ -2,8 +2,10 @@ import { OVERLAY_LINK_CLASS } from '../../adapters/aistudio/selectors';
 import type { SidebarPinnedItem } from '../../adapters/aistudio/types';
 import type { PinsToggleEvent, PluginContext, PowerpackPlugin } from '../../core/types';
 import type { SavedRunConfig } from '../config-save';
+import { normalizeChatStatsMap, type ChatStatsMap } from '../handoff-workflow/chat-stats';
 import { normalizeLineageStore, type LineageStore } from '../handoff-workflow/lineage';
 import {
+  HANDOFF_CHAT_STATS_KEY,
   HANDOFF_LINEAGE_KEY,
   HANDOFF_PLUGIN_ID,
   PINS_DATA_KEY,
@@ -13,12 +15,16 @@ import {
   getStepNumberInResolvedPin,
   isChatPinned,
   isPinActiveForChat,
+  movePinByDelta,
   normalizePinnedChats,
   renamePin,
+  reorderPin,
   resolvePinTarget,
   setPinFollowLineage,
+  sortPins,
   syncPinTitle,
   togglePin,
+  type PinSortMode,
   type PinnedChat,
 } from './pins';
 import { PinsManagerDialog, REAL_LINKS_PINS_CSS } from './pins-ui';
@@ -66,6 +72,7 @@ class RealLinksController {
   private learnedRoutes: Record<string, string> = {};
   private pins: PinnedChat[] = [];
   private lineageStore: LineageStore | null = null;
+  private chatStats: ChatStatsMap = {};
   private savedModel: string | null = null;
   private lastClickedSidebarItem: { label: string; ts: number } | null = null;
   private scanTimerId = -1;
@@ -87,6 +94,12 @@ class RealLinksController {
       null
     );
     this.lineageStore = initialLineage ? normalizeLineageStore(initialLineage) : null;
+    const initialChatStats = await ctx.storage.readExternalData<ChatStatsMap | null>(
+      HANDOFF_PLUGIN_ID,
+      HANDOFF_CHAT_STATS_KEY,
+      null
+    );
+    this.chatStats = initialChatStats ? normalizeChatStatsMap(initialChatStats) : {};
     this.learnAbort = ctx.timers.createAbortController();
 
     const configData = await ctx.storage.readExternalData<SavedRunConfig | null>(
@@ -106,6 +119,9 @@ class RealLinksController {
       onRenamePin: (id, label) => this.handleRenamePin(id, label),
       onToggleFollowLineage: (id, nextVal) => this.handleToggleFollowLineage(id, nextVal),
       onUnpin: (id) => this.handleUnpin(id),
+      onMovePin: (id, delta) => this.handleMovePin(id, delta),
+      onReorderPin: (sourceId, targetId, pos) => this.handleReorderPin(sourceId, targetId, pos),
+      onSortPins: (mode) => this.handleSortPins(mode),
       onRefreshLineage: () => this.refreshLineageStore(),
     });
     ctx.ui.mountDialog(PINS_DIALOG_ID, this.pinsDialog.getDialog());
@@ -161,6 +177,14 @@ class RealLinksController {
         if (this.pinsDialog?.isOpen()) {
           this.pinsDialog.render();
         }
+      }
+    );
+
+    ctx.storage.onExternalDataChange<ChatStatsMap | null>(
+      HANDOFF_PLUGIN_ID,
+      HANDOFF_CHAT_STATS_KEY,
+      (next) => {
+        this.chatStats = next ? normalizeChatStatsMap(next) : {};
       }
     );
 
@@ -236,6 +260,7 @@ class RealLinksController {
     this.modifiedHosts.clear();
     this.lastClickedSidebarItem = null;
     this.lineageStore = null;
+    this.chatStats = {};
     this.ctx = null;
   }
 
@@ -270,12 +295,20 @@ class RealLinksController {
   private async refreshLineageStore(): Promise<void> {
     const ctx = this.ctx;
     if (!ctx) return;
-    const rawLineage = await ctx.storage.readExternalData<LineageStore | null>(
-      HANDOFF_PLUGIN_ID,
-      HANDOFF_LINEAGE_KEY,
-      null
-    );
+    const [rawLineage, rawStats] = await Promise.all([
+      ctx.storage.readExternalData<LineageStore | null>(
+        HANDOFF_PLUGIN_ID,
+        HANDOFF_LINEAGE_KEY,
+        null
+      ),
+      ctx.storage.readExternalData<ChatStatsMap | null>(
+        HANDOFF_PLUGIN_ID,
+        HANDOFF_CHAT_STATS_KEY,
+        null
+      ),
+    ]);
     this.lineageStore = rawLineage ? normalizeLineageStore(rawLineage) : null;
+    this.chatStats = rawStats ? normalizeChatStatsMap(rawStats) : {};
     this.syncPinQuickActions();
     this.renderSidebarPins();
   }
@@ -395,6 +428,76 @@ class RealLinksController {
     this.pinsDialog?.render();
   }
 
+  private async handleMovePin(id: string, delta: -1 | 1): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) =>
+      movePinByDelta(normalizePinnedChats(cur), id, delta)
+    );
+    this.pins = normalizePinnedChats(nextPins);
+    this.syncPinQuickActions();
+    this.renderSidebarPins();
+    this.pinsDialog?.render();
+  }
+
+  private async handleReorderPin(
+    sourceId: string,
+    targetId: string,
+    position: 'before' | 'after'
+  ): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) =>
+      reorderPin(normalizePinnedChats(cur), sourceId, targetId, position)
+    );
+    this.pins = normalizePinnedChats(nextPins);
+    this.syncPinQuickActions();
+    this.renderSidebarPins();
+    this.pinsDialog?.render();
+  }
+
+  private async handleSortPins(mode: PinSortMode): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    const [rawLineage, rawStats] = await Promise.all([
+      ctx.storage.readExternalData<LineageStore | null>(
+        HANDOFF_PLUGIN_ID,
+        HANDOFF_LINEAGE_KEY,
+        null
+      ),
+      ctx.storage.readExternalData<ChatStatsMap | null>(
+        HANDOFF_PLUGIN_ID,
+        HANDOFF_CHAT_STATS_KEY,
+        null
+      ),
+    ]);
+    this.lineageStore = rawLineage ? normalizeLineageStore(rawLineage) : null;
+    this.chatStats = rawStats ? normalizeChatStatsMap(rawStats) : {};
+
+    const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) =>
+      sortPins(normalizePinnedChats(cur), mode, {
+        lineageStore: this.lineageStore,
+        chatStats: this.chatStats,
+      })
+    );
+    this.pins = normalizePinnedChats(nextPins);
+    this.syncPinQuickActions();
+    this.renderSidebarPins();
+    this.pinsDialog?.render();
+
+    const modeLabels: Record<PinSortMode, string> = {
+      recent: 'Recently active',
+      'title-asc': 'Name (A → Z)',
+      'title-desc': 'Name (Z → A)',
+      'chain-size': 'Largest lineage',
+    };
+    ctx.ui.toast(`Sorted pinned chats by ${modeLabels[mode]}`, {
+      level: 'info',
+      durationMs: 2000,
+    });
+  }
+
   private syncPinQuickActions(): void {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -410,6 +513,12 @@ class RealLinksController {
       group: 'navigation',
       onClick: () => this.togglePinCurrentChat(),
     });
+
+    // Unregister previous pin-jump entries first so JS Map insertion order in ShadowHostManager
+    // always reflects the exact saved pin order for the Alt+K Command Palette.
+    for (const oldId of this.registeredPinJumpIds) {
+      ctx.ui.unregisterQuickAction(oldId);
+    }
 
     const nextIds = new Set<string>();
     for (const pin of this.pins) {
@@ -438,11 +547,6 @@ class RealLinksController {
       });
     }
 
-    for (const oldId of this.registeredPinJumpIds) {
-      if (!nextIds.has(oldId)) {
-        ctx.ui.unregisterQuickAction(oldId);
-      }
-    }
     this.registeredPinJumpIds = nextIds;
   }
 
