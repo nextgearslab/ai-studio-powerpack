@@ -383,7 +383,56 @@ dialog.asum-modal-dialog[open] {
 .asum-btn-primary:hover { background: #2b7de9; }
 .asum-btn-danger { background: #4a2323; border-color: #7d3232; color: #f28b82; }
 .asum-btn-danger:hover { background: #5e2a2a; }
+.asum-btn-success,
+.asum-btn-primary.asum-btn-success {
+  background: #1e4620;
+  border-color: #34a853;
+  color: #81c995;
+}
+.asum-btn-success:hover,
+.asum-btn-primary.asum-btn-success:hover {
+  background: #255728;
+  border-color: #46b863;
+  color: #a8dab5;
+}
 .asum-btn-sm { padding: 3px 8px; font-size: 11px; border-radius: 6px; }
+.asum-btn-svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.asum-report-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: #202126;
+  border: 1px solid #303238;
+  border-radius: 12px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+}
+.asum-report-bar-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.asum-report-bar-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #e8eaed;
+  white-space: nowrap;
+}
+.asum-report-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 
 .asum-input, .asum-select {
   background: #141518;

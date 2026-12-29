@@ -9,10 +9,17 @@ import {
 } from './analytics';
 import {
   buildLockoutMarkdownTable,
+  downloadTextFile,
   exportDailyCsv,
   exportFullJsonBackup,
   exportTurnsCsv,
 } from './exporter';
+import {
+  buildUsageMarkdownReport,
+  formatReportByteSize,
+  REPORT_SCOPE_OPTIONS,
+  type UsageReportScope,
+} from './report-md';
 import {
   buildTurnInspectorViewModel,
   isTurnInSameChat,
@@ -74,6 +81,85 @@ export interface DashboardCallbacks {
   openLineageMap?: (promptId: string, rootId?: string) => void;
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function createReportCopySvg(): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'asum-btn-svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+
+  const rect = document.createElementNS(SVG_NS, 'rect');
+  rect.setAttribute('x', '9');
+  rect.setAttribute('y', '9');
+  rect.setAttribute('width', '13');
+  rect.setAttribute('height', '13');
+  rect.setAttribute('rx', '2');
+  rect.setAttribute('ry', '2');
+
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1');
+
+  svg.append(rect, path);
+  return svg;
+}
+
+function createReportDownloadSvg(): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'asum-btn-svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+
+  const tray = document.createElementNS(SVG_NS, 'path');
+  tray.setAttribute('d', 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4');
+
+  const arrow = document.createElementNS(SVG_NS, 'polyline');
+  arrow.setAttribute('points', '7 10 12 15 17 10');
+
+  const stem = document.createElementNS(SVG_NS, 'line');
+  stem.setAttribute('x1', '12');
+  stem.setAttribute('y1', '15');
+  stem.setAttribute('x2', '12');
+  stem.setAttribute('y2', '3');
+
+  svg.append(tray, arrow, stem);
+  return svg;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const ta = h('textarea', {
+      value: text,
+      style: { position: 'fixed', top: '-9999px', left: '-9999px', opacity: '0' },
+    });
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function formatRateInput(val: number): string {
   if (!Number.isFinite(val) || val < 0) return '0.00';
   const rounded4 = Number(val.toFixed(4));
@@ -105,6 +191,8 @@ export class UsageMeterDashboard {
   private highlightChipSlotEl: HTMLSpanElement | null = null;
   private renderedTodayTurns: TurnRecord[] = [];
   private currentContentScrollEl: HTMLElement | null = null;
+  private reportScope: UsageReportScope = 'all';
+  private feedbackTimers = new Set<number>();
 
   constructor(cb: DashboardCallbacks) {
     this.cb = cb;
@@ -165,6 +253,7 @@ export class UsageMeterDashboard {
   }
 
   close(): void {
+    this.clearFeedbackTimers();
     this.closeTurnInspector();
     this.highlightedChatKey = null;
     this.pricingJsonOpen = false;
@@ -174,6 +263,118 @@ export class UsageMeterDashboard {
     if (this.dialogEl?.open) {
       this.dialogEl.close();
     }
+  }
+
+  private clearFeedbackTimers(): void {
+    for (const id of this.feedbackTimers) {
+      window.clearTimeout(id);
+    }
+    this.feedbackTimers.clear();
+  }
+
+  private flashButtonFeedback(
+    btn: HTMLButtonElement,
+    successText: string,
+    restoreContent: () => void,
+    durationMs = 2500
+  ): void {
+    const prevTimer = Number(btn.dataset.feedbackTimerId || 0);
+    if (prevTimer) {
+      window.clearTimeout(prevTimer);
+      this.feedbackTimers.delete(prevTimer);
+    }
+    clearChildren(btn);
+    btn.appendChild(document.createTextNode(successText));
+    btn.classList.add('asum-btn-success');
+
+    const timerId = window.setTimeout(() => {
+      this.feedbackTimers.delete(timerId);
+      delete btn.dataset.feedbackTimerId;
+      if (!btn.isConnected) return;
+      btn.classList.remove('asum-btn-success');
+      clearChildren(btn);
+      restoreContent();
+    }, durationMs);
+    btn.dataset.feedbackTimerId = String(timerId);
+    this.feedbackTimers.add(timerId);
+  }
+
+  private buildReportControls(downloadLabel: string): HTMLElement {
+    const scopeSelect = h(
+      'select',
+      {
+        className: 'asum-select',
+        'aria-label': 'Usage report scope',
+        'data-asum-report-scope': '1',
+        value: this.reportScope,
+        onChange: (e: Event) => {
+          this.reportScope = (e.target as HTMLSelectElement).value as UsageReportScope;
+        },
+      },
+      REPORT_SCOPE_OPTIONS.map((opt) =>
+        h('option', { value: opt.value, selected: this.reportScope === opt.value }, opt.label)
+      )
+    );
+
+    const copyBtn = h('button', {
+      type: 'button',
+      className: 'asum-btn asum-btn-primary',
+      'data-asum-copy-report': '1',
+      title: 'Copy clean, PII-free Markdown usage report to clipboard',
+    });
+    const setCopyDefault = () => {
+      copyBtn.append(createReportCopySvg(), document.createTextNode('Copy AI Report (.md)'));
+    };
+    setCopyDefault();
+
+    copyBtn.addEventListener('click', () => {
+      const report = buildUsageMarkdownReport({
+        state: this.cb.getState(),
+        scope: this.reportScope,
+      });
+      const statsSummary = `${report.stats.days} ${report.stats.days === 1 ? 'day' : 'days'} · ${fmtInt(report.stats.turns)} ${report.stats.turns === 1 ? 'turn' : 'turns'} (${formatReportByteSize(report.markdown)})`;
+      void copyTextToClipboard(report.markdown).then((ok) => {
+        if (ok) {
+          this.flashButtonFeedback(copyBtn, '✓ Copied!', setCopyDefault);
+          this.cb.toast(`Copied AI Report (.md) · ${statsSummary}`, {
+            level: 'info',
+            durationMs: 3500,
+          });
+        } else {
+          this.cb.toast('Clipboard copy unavailable — use Download .md instead.', {
+            level: 'warn',
+            durationMs: 4000,
+          });
+        }
+      });
+    });
+
+    const downloadBtn = h('button', {
+      type: 'button',
+      className: 'asum-btn',
+      'data-asum-download-report': '1',
+      title: 'Download clean, PII-free Markdown usage report (.md)',
+    });
+    const setDownloadDefault = () => {
+      downloadBtn.append(createReportDownloadSvg(), document.createTextNode(downloadLabel));
+    };
+    setDownloadDefault();
+
+    downloadBtn.addEventListener('click', () => {
+      const report = buildUsageMarkdownReport({
+        state: this.cb.getState(),
+        scope: this.reportScope,
+      });
+      const statsSummary = `${report.stats.days} ${report.stats.days === 1 ? 'day' : 'days'} · ${fmtInt(report.stats.turns)} ${report.stats.turns === 1 ? 'turn' : 'turns'} (${formatReportByteSize(report.markdown)})`;
+      downloadTextFile(report.filename, report.markdown, 'text/markdown;charset=utf-8');
+      this.flashButtonFeedback(downloadBtn, '✓ Downloaded!', setDownloadDefault);
+      this.cb.toast(`Downloaded ${report.filename} · ${statsSummary}`, {
+        level: 'info',
+        durationMs: 3500,
+      });
+    });
+
+    return h('div', { className: 'asum-report-controls' }, scopeSelect, copyBtn, downloadBtn);
   }
 
   private closeTurnInspector(): void {
@@ -536,6 +737,7 @@ export class UsageMeterDashboard {
 
   render(): void {
     if (!this.dialogEl) return;
+    this.clearFeedbackTimers();
     this.closeTurnInspector();
     this.turnsTableBodyEl = null;
     this.highlightChipSlotEl = null;
@@ -1285,6 +1487,20 @@ export class UsageMeterDashboard {
     container.appendChild(
       h(
         'div',
+        { className: 'asum-report-bar', 'data-section': 'history-ai-report-bar' },
+        h(
+          'div',
+          { className: 'asum-report-bar-label' },
+          h('span', { className: 'asum-report-bar-title' }, 'AI Usage Report'),
+          h('span', { className: 'asum-badge asum-badge-slate' }, 'PII-free .md')
+        ),
+        this.buildReportControls('Download .md')
+      )
+    );
+
+    container.appendChild(
+      h(
+        'div',
         { className: 'asum-card' },
         h(
           'div',
@@ -1586,8 +1802,27 @@ export class UsageMeterDashboard {
     container.appendChild(
       h(
         'div',
-        { className: 'asum-card' },
-        h('div', { className: 'asum-card-title' }, h('span', {}, 'Backfill & Export Data')),
+        { className: 'asum-card', 'data-section': 'ai-reports' },
+        h(
+          'div',
+          { className: 'asum-card-title' },
+          h('span', {}, 'AI & Human Reports'),
+          h('span', { className: 'asum-badge asum-badge-slate' }, 'PII-free Markdown')
+        ),
+        h(
+          'p',
+          { className: 'asum-muted', style: { marginBottom: '10px', lineHeight: '1.45' } },
+          'Clean, privacy-safe Markdown summary ready to paste into any AI chat.'
+        ),
+        this.buildReportControls('Download Report (.md)')
+      )
+    );
+
+    container.appendChild(
+      h(
+        'div',
+        { className: 'asum-card', 'data-section': 'data-backup' },
+        h('div', { className: 'asum-card-title' }, h('span', {}, 'Data Backup & Raw CSV')),
         h(
           'p',
           { className: 'asum-muted', style: { marginBottom: '10px', lineHeight: '1.45' } },

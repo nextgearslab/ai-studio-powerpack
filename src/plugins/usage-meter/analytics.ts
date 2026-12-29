@@ -313,7 +313,7 @@ export function canonicalizeMeterStateAliases(state: UsageMeterState): boolean {
   return changed;
 }
 
-function addTurnToBucket(
+export function addTurnToBucket(
   b: UsageBucket,
   t: TurnRecord,
   countsForQuota: boolean,
