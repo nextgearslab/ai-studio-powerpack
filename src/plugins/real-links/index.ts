@@ -2,14 +2,17 @@ import { OVERLAY_LINK_CLASS } from '../../adapters/aistudio/selectors';
 import type { SidebarPinnedItem } from '../../adapters/aistudio/types';
 import type { PinsToggleEvent, PluginContext, PowerpackPlugin } from '../../core/types';
 import type { SavedRunConfig } from '../config-save';
-import type { LineageStore } from '../handoff-workflow/lineage';
+import { normalizeLineageStore, type LineageStore } from '../handoff-workflow/lineage';
 import {
   HANDOFF_LINEAGE_KEY,
   HANDOFF_PLUGIN_ID,
   PINS_DATA_KEY,
   buildPromptHref,
+  findMatchingPinForChat,
   getPinDisplayLabel,
+  getStepNumberInResolvedPin,
   isChatPinned,
+  isPinActiveForChat,
   normalizePinnedChats,
   renamePin,
   resolvePinTarget,
@@ -78,11 +81,12 @@ class RealLinksController {
     this.settings = await ctx.storage.getSettings();
     this.learnedRoutes = await ctx.storage.getData<Record<string, string>>(ROUTES_DATA_KEY, {});
     this.pins = normalizePinnedChats(await ctx.storage.getData<unknown>(PINS_DATA_KEY, []));
-    this.lineageStore = await ctx.storage.readExternalData<LineageStore | null>(
+    const initialLineage = await ctx.storage.readExternalData<LineageStore | null>(
       HANDOFF_PLUGIN_ID,
       HANDOFF_LINEAGE_KEY,
       null
     );
+    this.lineageStore = initialLineage ? normalizeLineageStore(initialLineage) : null;
     this.learnAbort = ctx.timers.createAbortController();
 
     const configData = await ctx.storage.readExternalData<SavedRunConfig | null>(
@@ -147,6 +151,19 @@ class RealLinksController {
       this.renderSidebarPins();
     });
 
+    ctx.storage.onExternalDataChange<LineageStore | null>(
+      HANDOFF_PLUGIN_ID,
+      HANDOFF_LINEAGE_KEY,
+      (next) => {
+        this.lineageStore = next ? normalizeLineageStore(next) : null;
+        this.syncPinQuickActions();
+        this.renderSidebarPins();
+        if (this.pinsDialog?.isOpen()) {
+          this.pinsDialog.render();
+        }
+      }
+    );
+
     const startObserving = () => {
       if (!this.ctx || !document.body) return;
       this.ctx.timers.observeMutations(
@@ -162,6 +179,7 @@ class RealLinksController {
           }
         }
       );
+      this.renderSidebarPins();
       this.scanSidebar();
       this.schedulePinTitleSync();
       this.ctx.timers.setTimeout(() => this.scanSidebar(), 800);
@@ -252,11 +270,12 @@ class RealLinksController {
   private async refreshLineageStore(): Promise<void> {
     const ctx = this.ctx;
     if (!ctx) return;
-    this.lineageStore = await ctx.storage.readExternalData<LineageStore | null>(
+    const rawLineage = await ctx.storage.readExternalData<LineageStore | null>(
       HANDOFF_PLUGIN_ID,
       HANDOFF_LINEAGE_KEY,
       null
     );
+    this.lineageStore = rawLineage ? normalizeLineageStore(rawLineage) : null;
     this.syncPinQuickActions();
     this.renderSidebarPins();
   }
@@ -271,17 +290,30 @@ class RealLinksController {
       return;
     }
 
+    const rawLineage = await ctx.storage.readExternalData<LineageStore | null>(
+      HANDOFF_PLUGIN_ID,
+      HANDOFF_LINEAGE_KEY,
+      null
+    );
+    this.lineageStore = rawLineage ? normalizeLineageStore(rawLineage) : null;
+
     const title = ctx.adapter.selectors.getCurrentChatTitle();
     let pinnedNow = false;
     const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) => {
       const normalized = normalizePinnedChats(cur);
-      const res = togglePin(normalized, { id: chatId, title });
+      const res = togglePin(
+        normalized,
+        { id: chatId, title, followLineage: true },
+        Date.now(),
+        this.lineageStore
+      );
       pinnedNow = res.pinned;
       return res.pins;
     });
 
     this.pins = normalizePinnedChats(nextPins);
-    await this.refreshLineageStore();
+    this.syncPinQuickActions();
+    this.renderSidebarPins();
     this.pinsDialog?.render();
 
     ctx.ui.toast(
@@ -295,15 +327,27 @@ class RealLinksController {
     const id = (ev.id ?? '').trim();
     if (!ctx || !id) return;
 
+    const rawLineage = await ctx.storage.readExternalData<LineageStore | null>(
+      HANDOFF_PLUGIN_ID,
+      HANDOFF_LINEAGE_KEY,
+      null
+    );
+    this.lineageStore = rawLineage ? normalizeLineageStore(rawLineage) : null;
+
     const title = (ev.title ?? '').trim() || undefined;
     let pinnedNow = false;
     const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) => {
       const normalized = normalizePinnedChats(cur);
-      const res = togglePin(normalized, {
-        id,
-        title,
-        followLineage: ev.followLineage,
-      });
+      const res = togglePin(
+        normalized,
+        {
+          id,
+          title,
+          followLineage: ev.followLineage ?? true,
+        },
+        Date.now(),
+        this.lineageStore
+      );
       pinnedNow = res.pinned;
       return res.pins;
     });
@@ -356,7 +400,8 @@ class RealLinksController {
     if (!ctx) return;
 
     const currentChatId = ctx.adapter.selectors.getPromptIdFromLocation();
-    const pinnedCurrent = isChatPinned(this.pins, currentChatId);
+    const pinnedCurrent =
+      findMatchingPinForChat(this.pins, currentChatId, this.lineageStore) !== null;
 
     ctx.ui.registerQuickAction({
       id: QA_PIN_CURRENT_ID,
@@ -381,12 +426,14 @@ class RealLinksController {
         group: 'navigation',
         paletteOnly: true,
         onClick: () => {
+          const freshResolved = resolvePinTarget(pin, this.lineageStore);
+          const freshLabel = getPinDisplayLabel(pin, freshResolved);
           const liveId = ctx.adapter.selectors.getPromptIdFromLocation();
-          if (liveId === resolved.targetId) {
-            ctx.ui.toast(`Already on "${displayLabel}"`, { level: 'info', durationMs: 1800 });
+          if (liveId === freshResolved.targetId) {
+            ctx.ui.toast(`Already on "${freshLabel}"`, { level: 'info', durationMs: 1800 });
             return;
           }
-          location.assign(buildPromptHref(resolved.targetId));
+          location.assign(buildPromptHref(freshResolved.targetId));
         },
       });
     }
@@ -407,9 +454,36 @@ class RealLinksController {
     const sidebarItems: SidebarPinnedItem[] = this.pins.map((pin) => {
       const resolved = resolvePinTarget(pin, this.lineageStore);
       const label = getPinDisplayLabel(pin, resolved);
-      const title = resolved.movedToChild
-        ? `${label} → Latest: ${resolved.targetTitle}`
-        : label;
+      const active = isPinActiveForChat(pin, resolved, currentChatId);
+      const isTargetActive = Boolean(currentChatId) && currentChatId === resolved.targetId;
+      const title =
+        resolved.inLineage && resolved.followLineage && resolved.movedToChild
+          ? `${label} (Latest #${resolved.targetStepNumber} of ${resolved.chainLength})`
+          : label;
+
+      let lineagePillLabel: string | undefined;
+      let lineagePillTone: 'follow' | 'viewing-older' | 'fixed' | undefined;
+      let lineagePillTitle: string | undefined;
+      let lineagePromptId: string | undefined;
+
+      if (resolved.inLineage && resolved.chainLength > 1) {
+        lineagePillTitle = 'Inspect or jump to any chat in this lineage';
+        lineagePromptId = resolved.targetId;
+        if (!resolved.followLineage) {
+          lineagePillLabel = `Fixed #${resolved.pinStepNumber}/${resolved.chainLength} ▾`;
+          lineagePillTone = 'fixed';
+        } else {
+          const viewingStep = getStepNumberInResolvedPin(resolved, currentChatId);
+          if (viewingStep !== null && currentChatId !== resolved.latestPromptId) {
+            lineagePillLabel = `#${viewingStep} of ${resolved.chainLength} ▾`;
+            lineagePillTone = 'viewing-older';
+          } else {
+            lineagePillLabel = `${resolved.chainLength} chats ▾`;
+            lineagePillTone = 'follow';
+          }
+        }
+      }
+
       return {
         originalId: resolved.originalId,
         targetId: resolved.targetId,
@@ -418,12 +492,41 @@ class RealLinksController {
         title,
         movedToChild: resolved.movedToChild,
         depthLabel: resolved.depthLabel,
-        active: Boolean(currentChatId) && currentChatId === resolved.targetId,
+        active,
+        isTargetActive,
+        chainLength: resolved.chainLength,
+        lineagePillLabel,
+        lineagePillTone,
+        lineagePillTitle,
+        lineagePromptId,
       };
     });
 
-    ctx.adapter.actions.mountSidebarPinnedSection(sidebarItems, () => {
-      void this.openPinsModal();
+    ctx.adapter.actions.mountSidebarPinnedSection(sidebarItems, {
+      onManageClick: () => {
+        void this.openPinsModal();
+      },
+      onLineagePillClick: (item, buttonEl) => {
+        const rect = buttonEl.getBoundingClientRect();
+        ctx.bus.emit('lineage:toggle-popover', {
+          promptId: item.lineagePromptId ?? item.targetId,
+          anchorRect: {
+            top: rect.top,
+            left: rect.left,
+            right: rect.right,
+            bottom: rect.bottom,
+            width: rect.width,
+            height: rect.height,
+          },
+          preferredSide: 'right',
+          onStateChange: (open) => {
+            if (buttonEl.isConnected) {
+              buttonEl.setAttribute('aria-expanded', String(open));
+              buttonEl.classList.toggle('is-open', open);
+            }
+          },
+        });
+      },
     });
   }
 

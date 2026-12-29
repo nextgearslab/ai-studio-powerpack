@@ -1325,4 +1325,91 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
       pinTargetId: 'prompt_alpha_01',
     });
   });
+
+  it('recognizes pinned lineages on the resolved latest/head row in both Group Chains ON and OFF and includes them in the Pinned filter', () => {
+    const lineage = buildMultiStepLineage();
+    const rows: HistoryRowInput[] = [
+      { index: 0, promptId: 'prompt_alpha_03', title: 'Project Alpha Part 3', updatedText: '1m ago' },
+      { index: 1, promptId: 'prompt_alpha_02', title: '[TRANSFERRED] Project Alpha Part 2', updatedText: '5m ago' },
+      { index: 2, promptId: 'prompt_alpha_01', title: '[TRANSFERRED] Project Alpha', updatedText: '10m ago' },
+      { index: 3, promptId: 'prompt_solo_01', title: 'Project Beta', updatedText: '15m ago' },
+    ];
+    // Pin was originally created on earlier chat #1 with followLineage: true
+    const pins: PinnedChat[] = [
+      { id: 'prompt_alpha_01', title: 'Project Alpha', pinnedAt: 1000, followLineage: true },
+    ];
+
+    // 1. Group Chains ON + Pinned filter -> shows resolved latest/head row (#3) and counts 1
+    const groupedPinned = organizeHistoryRows({
+      rows,
+      lineage,
+      pins,
+      filter: 'pinned',
+      groupChains: true,
+      searchQuery: '',
+    });
+    expect(groupedPinned.counts.pinned).toBe(1);
+    expect(groupedPinned.viewModels.filter((v) => v.visible).map((v) => v.resolvedPromptId)).toEqual([
+      'prompt_alpha_03',
+    ]);
+    expect(groupedPinned.viewModels[0]).toMatchObject({
+      isChainPinned: true,
+      pinTargetId: 'prompt_alpha_01',
+    });
+
+    // 2. Group Chains OFF + All & Pinned filter -> head row (#3) has gold pin & appears in Pinned (1),
+    //    and clicking pin on any member row targets prompt_alpha_01 (clean unpin, never duplicates)
+    const ungroupedAll = organizeHistoryRows({
+      rows,
+      lineage,
+      pins,
+      filter: 'all',
+      groupChains: false,
+      searchQuery: '',
+    });
+    expect(ungroupedAll.counts.pinned).toBe(1);
+    expect(ungroupedAll.viewModels[0]).toMatchObject({
+      resolvedPromptId: 'prompt_alpha_03',
+      isChainPinned: true,
+      pinTargetId: 'prompt_alpha_01',
+    });
+    expect(ungroupedAll.viewModels[1]).toMatchObject({
+      resolvedPromptId: 'prompt_alpha_02',
+      isChainPinned: true,
+      pinTargetId: 'prompt_alpha_01',
+    });
+
+    const ungroupedPinned = organizeHistoryRows({
+      rows,
+      lineage,
+      pins,
+      filter: 'pinned',
+      groupChains: false,
+      searchQuery: '',
+    });
+    expect(ungroupedPinned.counts.pinned).toBe(1);
+    expect(
+      ungroupedPinned.viewModels.filter((v) => v.visible).map((v) => v.resolvedPromptId)
+    ).toEqual(['prompt_alpha_03']);
+
+    // 3. Even when the originally pinned ancestor (#1) is NOT loaded in the /library table rows,
+    //    head row (#3) is still recognized as pinned & included in Pinned (1)
+    const headOnlyRows: HistoryRowInput[] = [rows[0], rows[3]];
+    const headOnlyPinned = organizeHistoryRows({
+      rows: headOnlyRows,
+      lineage,
+      pins,
+      filter: 'pinned',
+      groupChains: true,
+      searchQuery: '',
+    });
+    expect(headOnlyPinned.counts.pinned).toBe(1);
+    expect(
+      headOnlyPinned.viewModels.filter((v) => v.visible).map((v) => v.resolvedPromptId)
+    ).toEqual(['prompt_alpha_03']);
+    expect(headOnlyPinned.viewModels[0]).toMatchObject({
+      isChainPinned: true,
+      pinTargetId: 'prompt_alpha_01',
+    });
+  });
 });

@@ -9,6 +9,8 @@ import type {
   QuotaLimitKind,
 } from '../../core/types';
 import { clearChildren, h } from '../../core/ui/dom';
+import { normalizePinnedChats, type PinnedChat } from '../real-links/pins';
+import { UnifiedChainPopover } from './chain-popover';
 import {
   CHAT_STATS_DATA_KEY,
   backfillStatsFromUsageHistory,
@@ -259,7 +261,9 @@ class HandoffWorkflowController {
   private activeVisitHasTurnActivity = false;
   private usageBackfilledOnce = false;
   private historyCache: HandoffHistoryEntry[] = [];
+  private pinsCache: PinnedChat[] = [];
   private lineagePopover: LineageQuickJumpPopover | null = null;
+  private chainPopover: UnifiedChainPopover | null = null;
   private lineageMapModal: LineageMapModal | null = null;
   private historyOrganizer: HistoryPageOrganizer | null = null;
   private sawNewChatForPendingLink = false;
@@ -369,6 +373,9 @@ class HandoffWorkflowController {
       await ctx.storage.getData<ChatStatsMap>(CHAT_STATS_DATA_KEY, {})
     );
     this.historyCache = await loadHandoffHistory(ctx.storage);
+    this.pinsCache = normalizePinnedChats(
+      await ctx.storage.readExternalData<unknown>('real-links', 'pins', [])
+    );
 
     const copyBriefWithToast = async (text: string) => {
       const ok = await copyTextBestEffort(text);
@@ -377,6 +384,29 @@ class HandoffWorkflowController {
         { level: ok ? 'info' : 'warn', durationMs: 2200 }
       );
     };
+
+    this.chainPopover = new UnifiedChainPopover({
+      getLineageStore: () => this.lineageStore,
+      getChatStats: () => this.chatStats,
+      getHistorySync: () => this.historyCache,
+      getHistory: () => loadHandoffHistory(ctx.storage),
+      getPins: () => this.pinsCache,
+      getLibraryRows: () => this.historyOrganizer?.getLastRowInputs() ?? [],
+      getCurrentChatId: () => this.getCurrentPromptId(),
+      getRenamePrefix: () => this.settings.renamePrefix,
+      onOpenLineageMap: (rootId) => {
+        void this.openLineageMap(rootId);
+      },
+      onNavigate: (chatId) => this.navigateToPrompt(chatId),
+      onCopyBrief: copyBriefWithToast,
+      onEnsureStatsBackfilled: () =>
+        this.usageBackfilledOnce
+          ? Promise.resolve(false)
+          : this.maybeBackfillStatsFromUsageMeter(),
+      mountFloatingPanel: (id, el) => ctx.ui.mountFloatingPanel(id, el),
+      unmountFloatingPanel: (id) => ctx.ui.unmountFloatingPanel(id),
+      timers: ctx.timers,
+    });
 
     this.lineagePopover = new LineageQuickJumpPopover({
       getStore: () => this.lineageStore,
@@ -500,6 +530,25 @@ class HandoffWorkflowController {
       void this.openLineageMap(targetId);
     });
 
+    // Open/toggle unified Lineage Chain Popover on ANY AI Studio page (e.g. sidebar pin pill)
+    ctx.bus.on('lineage:toggle-popover', (ev) => {
+      if (!ev || !ev.promptId) return;
+      this.lineagePopover?.close();
+      this.chainPopover?.toggle({
+        promptId: ev.promptId,
+        anchorRect: ev.anchorRect,
+        preferredSide: ev.preferredSide ?? 'right',
+        onStateChange: ev.onStateChange,
+      });
+    });
+
+    ctx.storage.onExternalDataChange<unknown>('real-links', 'pins', (next) => {
+      this.pinsCache = normalizePinnedChats(next);
+      if (this.chainPopover?.isOpen()) {
+        this.chainPopover.refresh();
+      }
+    });
+
     ctx.bus.on('aistudio:generation-attempt', () => {
       const promptId = this.getCurrentPromptId();
       if (!promptId) return;
@@ -512,6 +561,7 @@ class HandoffWorkflowController {
     ctx.bus.on('route:change', (ev) => {
       this.checkpointActiveChatHeartbeat();
       this.lineagePopover?.close();
+      this.chainPopover?.close();
       this.historyOrganizer?.handleRouteChange(ev.pathname);
       if (ctx.adapter.selectors.isNewChatPath(ev.pathname)) {
         this.activeVisitPromptId = null;
@@ -542,6 +592,9 @@ class HandoffWorkflowController {
       }
       if (this.lineagePopover?.isOpen()) {
         this.lineagePopover.refresh();
+      }
+      if (this.chainPopover?.isOpen()) {
+        this.chainPopover.refresh();
       }
       if (this.lineageMapModal?.isOpen()) {
         void this.lineageMapModal.refresh();
@@ -610,6 +663,7 @@ class HandoffWorkflowController {
         this.usageBackfilledOnce
           ? Promise.resolve(false)
           : this.maybeBackfillStatsFromUsageMeter(),
+      chainPopover: this.chainPopover ?? undefined,
     });
     await this.historyOrganizer.init();
 
@@ -704,11 +758,14 @@ class HandoffWorkflowController {
 
     this.historyOrganizer?.dispose();
     this.historyOrganizer = null;
+    this.chainPopover?.close();
+    this.chainPopover = null;
     this.lineagePopover?.close();
     this.lineagePopover = null;
     this.lineageMapModal?.dispose();
     this.lineageMapModal = null;
     this.historyCache = [];
+    this.pinsCache = [];
 
     if (this.ctx) {
       this.ctx.ui.setPillBadge(LINEAGE_BADGE_ID, null);
@@ -3357,6 +3414,9 @@ class HandoffWorkflowController {
   private refreshLineageViewsIfOpen(): void {
     if (this.lineagePopover?.isOpen()) {
       this.lineagePopover.refresh();
+    }
+    if (this.chainPopover?.isOpen()) {
+      this.chainPopover.refresh();
     }
     if (this.lineageMapModal?.isOpen()) {
       void this.lineageMapModal.refresh();

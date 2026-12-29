@@ -162,6 +162,23 @@ export interface SidebarPinnedItem {
   movedToChild: boolean;
   depthLabel?: string;
   active: boolean;
+  /** True only when the user is currently viewing `targetId` directly (for safe no-op click). */
+  isTargetActive?: boolean;
+  /** Number of chats in this pin's lineage (1 for standalone chats). */
+  chainLength?: number;
+  /** Compact label for the lineage inspector pill (e.g. "4 chats ▾", "#2 of 4 ▾", "Fixed #1/4 ▾"). */
+  lineagePillLabel?: string;
+  /** Visual tone for the lineage inspector pill. */
+  lineagePillTone?: 'follow' | 'viewing-older' | 'fixed';
+  /** Tooltip for the lineage inspector pill. */
+  lineagePillTitle?: string;
+  /** Prompt ID passed to the lineage inspector popover when the pill is clicked. */
+  lineagePromptId?: string;
+}
+
+export interface SidebarPinnedCallbacks {
+  onManageClick?: () => void;
+  onLineagePillClick?: (item: SidebarPinnedItem, buttonEl: HTMLButtonElement) => void;
 }
 
 export interface SetSystemInstructionsOptions {
@@ -336,7 +353,7 @@ export interface AiStudioActions {
   ): Promise<boolean>;
   mountSidebarPinnedSection(
     items: readonly SidebarPinnedItem[],
-    onManageClick?: () => void
+    callbacks?: (() => void) | SidebarPinnedCallbacks
   ): boolean;
   removeSidebarPinnedSection(): void;
   replacePromptRange(

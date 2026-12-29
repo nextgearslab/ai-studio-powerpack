@@ -215,6 +215,22 @@ export interface HealthMonitorApi {
   buildHistoryReport(): string;
 }
 
+export interface AnchorRectLike {
+  top: number;
+  left: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export interface LineageTogglePopoverEvent {
+  promptId: string;
+  anchorRect: AnchorRectLike;
+  preferredSide?: 'right' | 'bottom';
+  onStateChange?: (open: boolean) => void;
+}
+
 export interface PinsToggleEvent {
   id: string;
   title?: string;
@@ -244,6 +260,7 @@ export interface PowerpackEvents {
   'quota:limit-hit': QuotaLimitHitEvent;
   'usage:turn-recorded': UsageTurnRecordedEvent;
   'lineage:open-map': { promptId?: string; rootId?: string };
+  'lineage:toggle-popover': LineageTogglePopoverEvent;
   'pins:toggle': PinsToggleEvent;
   'pins:availability': PinsAvailabilityEvent;
   'pins:query-availability': PinsQueryAvailabilityEvent;

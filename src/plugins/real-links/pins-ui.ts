@@ -2,8 +2,9 @@ import { clearChildren, h } from '../../core/ui/dom';
 import type { LineageStore } from '../handoff-workflow/lineage';
 import {
   buildPromptHref,
+  findMatchingPinForChat,
   getPinDisplayLabel,
-  isChatPinned,
+  isPinActiveForChat,
   resolvePinTarget,
   type PinnedChat,
 } from './pins';
@@ -126,6 +127,12 @@ dialog.aispp-pins-dialog[open] {
   background: rgba(138, 180, 248, 0.16);
   border: 1px solid rgba(138, 180, 248, 0.42);
   color: var(--aispp-accent);
+}
+
+.aispp-pins-badge.is-fixed {
+  background: rgba(154, 160, 166, 0.14);
+  border-color: rgba(154, 160, 166, 0.38);
+  color: var(--aispp-muted);
 }
 
 .aispp-pins-sub {
@@ -334,15 +341,21 @@ export class PinsManagerDialog {
     const lineageStore = this.cb.getLineageStore();
     const currentChatId = this.cb.getCurrentChatId();
 
-    const currentlyPinned = isChatPinned(pins, currentChatId);
+    const matchedCurrentPin = findMatchingPinForChat(pins, currentChatId, lineageStore);
+    const currentlyPinned = matchedCurrentPin !== null;
+    const pinnedViaLineage = Boolean(matchedCurrentPin && matchedCurrentPin.id !== currentChatId);
     this.pinCurrentBtn.disabled = !currentChatId;
-    this.pinCurrentBtn.textContent = currentlyPinned
-      ? 'Unpin Current Chat'
-      : '📌 Pin Current Chat';
+    this.pinCurrentBtn.textContent = !currentlyPinned
+      ? '📌 Pin Current Chat'
+      : pinnedViaLineage
+        ? 'Unpin Current (Lineage)'
+        : 'Unpin Current Chat';
     this.pinCurrentBtn.title = currentChatId
-      ? currentlyPinned
-        ? 'Remove current chat from pinned list'
-        : 'Pin current chat'
+      ? !currentlyPinned
+        ? 'Pin current chat'
+        : pinnedViaLineage
+          ? 'Current chat belongs to an already-pinned lineage — click to unpin'
+          : 'Remove current chat from pinned list'
       : 'Open a saved chat to pin it';
 
     this.countEl.textContent = `${pins.length} pinned`;
@@ -362,9 +375,7 @@ export class PinsManagerDialog {
     for (const pin of pins) {
       const resolved = resolvePinTarget(pin, lineageStore);
       const displayLabel = getPinDisplayLabel(pin, resolved);
-      const isCurrent =
-        Boolean(currentChatId) &&
-        (currentChatId === pin.id || currentChatId === resolved.targetId);
+      const isCurrent = isPinActiveForChat(pin, resolved, currentChatId);
 
       const isEditing = this.editingPinId === pin.id;
 
@@ -432,26 +443,50 @@ export class PinsManagerDialog {
       }
 
       const badges: HTMLElement[] = [];
-      if (resolved.movedToChild) {
-        badges.push(
-          h(
-            'span',
-            {
-              className: 'aispp-pins-badge',
-              title: `Auto-following latest handoff continuation (${resolved.targetTitle})`,
-            },
-            resolved.depthLabel ? `↳ Latest (${resolved.depthLabel})` : '↳ Latest'
-          )
-        );
+      if (resolved.inLineage) {
+        if (pin.followLineage !== false) {
+          badges.push(
+            h(
+              'span',
+              {
+                className: 'aispp-pins-badge',
+                title: `Auto-following latest chat in this lineage (${resolved.targetTitle})`,
+              },
+              `Tracking latest · #${resolved.targetStepNumber} of ${resolved.chainLength}`
+            )
+          );
+        } else {
+          badges.push(
+            h(
+              'span',
+              {
+                className: 'aispp-pins-badge is-fixed',
+                title: `Pinned specifically to chat #${resolved.pinStepNumber} of ${resolved.chainLength}`,
+              },
+              `Fixed to #${resolved.pinStepNumber} of ${resolved.chainLength}`
+            )
+          );
+        }
       }
 
-      const subText = resolved.movedToChild
-        ? `Latest: ${resolved.targetTitle} • Original: ${pin.title}`
-        : pin.customLabel
-          ? pin.title
-          : resolved.depthLabel
-            ? `Lineage ${resolved.depthLabel}`
-            : '';
+      let subText = '';
+      if (resolved.inLineage && pin.followLineage !== false) {
+        if (pin.customLabel) {
+          subText = resolved.movedToChild
+            ? `Latest: ${resolved.targetTitle} · Original: #${resolved.pinStepNumber} (${pin.title})`
+            : `Latest: ${resolved.targetTitle}`;
+        } else if (resolved.movedToChild) {
+          subText = `Originally pinned: #${resolved.pinStepNumber} (${pin.title})`;
+        }
+      } else if (resolved.inLineage && pin.followLineage === false) {
+        if (resolved.latestPromptId !== pin.id) {
+          subText = `Latest in chain: ${resolved.latestTitle}`;
+        } else if (pin.customLabel) {
+          subText = pin.title;
+        }
+      } else if (pin.customLabel) {
+        subText = pin.title;
+      }
 
       const topRow = h(
         'div',
