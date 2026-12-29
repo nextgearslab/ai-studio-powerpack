@@ -418,3 +418,16 @@ export function computeAnalytics(
     daysElapsed,
   };
 }
+
+export {
+  buildDayBreakdown,
+  buildModelBreakdown,
+  buildWeekBreakdown,
+  formatHourPstLabel,
+  type DayBreakdown,
+  type DrilldownDaySummaryRow,
+  type DrilldownModelRow,
+  type DrilldownTotals,
+  type ModelBreakdown,
+  type WeekBreakdown,
+} from './drilldown';

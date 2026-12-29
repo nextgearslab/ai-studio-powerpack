@@ -15,7 +15,15 @@ import {
   exportTurnsCsv,
 } from './exporter';
 import {
+  buildDayBreakdown,
+  buildModelBreakdown,
+  buildWeekBreakdown,
+  type DrilldownModelRow,
+} from './drilldown';
+import {
+  buildDayDrilldownMarkdown,
   buildUsageMarkdownReport,
+  buildWeekDrilldownMarkdown,
   formatReportByteSize,
   REPORT_SCOPE_OPTIONS,
   type UsageReportScope,
@@ -172,10 +180,20 @@ function formatRateCompact(val: number): string {
   return String(Number(val.toFixed(4)));
 }
 
+const INITIAL_DRILLDOWN_TURN_LIMIT = 30;
+const INITIAL_MODEL_DAYS_LIMIT = 10;
+
+interface RegisteredTurnTableView {
+  tbody: HTMLTableSectionElement;
+  turns: TurnRecord[];
+  chipSlot: HTMLSpanElement | null;
+}
+
 export class UsageMeterDashboard {
   private readonly cb: DashboardCallbacks;
   private dialogEl: HTMLDialogElement | null = null;
   private activeTab: DashboardTab = 'live';
+  private lastRenderedTab: DashboardTab | null = null;
   private pricingJsonOpen = false;
   private pricingJsonDraft: string | null = null;
   private pricingJsonError: string | null = null;
@@ -187,12 +205,22 @@ export class UsageMeterDashboard {
   private popoverAnchorEl: HTMLElement | null = null;
   private popoverCleanup: (() => void) | null = null;
   private inspectorRequestSeq = 0;
-  private turnsTableBodyEl: HTMLTableSectionElement | null = null;
-  private highlightChipSlotEl: HTMLSpanElement | null = null;
-  private renderedTodayTurns: TurnRecord[] = [];
+  private turnTableViews: RegisteredTurnTableView[] = [];
   private currentContentScrollEl: HTMLElement | null = null;
   private reportScope: UsageReportScope = 'all';
   private feedbackTimers = new Set<number>();
+
+  private expandedDays = new Set<string>();
+  private expandedDayTurns = new Set<string>();
+  private dayModelFilter = new Map<string, string>();
+  private dayShowAllTurns = new Set<string>();
+  private expandedWeeks = new Set<string>();
+  private expandedModels = new Set<string>();
+  private expandedModelShowAllDays = new Set<string>();
+  private expandedModelTurns = new Set<string>();
+  private modelShowAllTurns = new Set<string>();
+  private dailyRowElements = new Map<string, HTMLTableRowElement>();
+  private dailyExpandActions = new Map<string, () => void>();
 
   constructor(cb: DashboardCallbacks) {
     this.cb = cb;
@@ -260,6 +288,18 @@ export class UsageMeterDashboard {
     this.pricingJsonDraft = null;
     this.pricingJsonError = null;
     this.pricingJsonStatus = null;
+    this.expandedDays.clear();
+    this.expandedDayTurns.clear();
+    this.dayModelFilter.clear();
+    this.dayShowAllTurns.clear();
+    this.expandedWeeks.clear();
+    this.expandedModels.clear();
+    this.expandedModelShowAllDays.clear();
+    this.expandedModelTurns.clear();
+    this.modelShowAllTurns.clear();
+    this.dailyRowElements.clear();
+    this.dailyExpandActions.clear();
+    this.lastRenderedTab = null;
     if (this.dialogEl?.open) {
       this.dialogEl.close();
     }
@@ -422,28 +462,34 @@ export class UsageMeterDashboard {
   }
 
   private syncTurnHighlightDom(): void {
+    this.turnTableViews = this.turnTableViews.filter((view) => view.tbody.isConnected);
     const activeKey = this.highlightedChatKey;
-    const tbody = this.turnsTableBodyEl;
-    let matchedCount = 0;
+    let totalMatchedCount = 0;
+    const perViewMatches = new Map<RegisteredTurnTableView, number>();
 
-    if (tbody) {
-      const rows = Array.from(tbody.querySelectorAll<HTMLTableRowElement>('tr[data-turn-id]'));
+    for (const view of this.turnTableViews) {
+      let matchedCount = 0;
+      const rows = Array.from(view.tbody.querySelectorAll<HTMLTableRowElement>('tr[data-turn-id]'));
       for (const row of rows) {
         const turnId = row.dataset.turnId;
-        const turn = this.renderedTodayTurns.find((t) => t.id === turnId);
+        const turn = view.turns.find((t) => t.id === turnId);
         const matched = Boolean(activeKey && turn && isTurnInSameChat(turn, activeKey));
         row.classList.toggle('asum-row-highlighted', matched);
         if (matched) matchedCount++;
       }
+      perViewMatches.set(view, matchedCount);
+      totalMatchedCount += matchedCount;
     }
 
-    if (activeKey && matchedCount === 0) {
+    if (activeKey && totalMatchedCount === 0) {
       this.highlightedChatKey = null;
     }
 
-    const slot = this.highlightChipSlotEl;
-    if (slot) {
+    for (const view of this.turnTableViews) {
+      const slot = view.chipSlot;
+      if (!slot) continue;
       clearChildren(slot);
+      const matchedCount = perViewMatches.get(view) ?? 0;
       if (this.highlightedChatKey && matchedCount > 0) {
         const label =
           matchedCount === 1
@@ -493,14 +539,22 @@ export class UsageMeterDashboard {
             : h('span', { className: 'asum-badge asum-badge-green' }, 'ok');
   }
 
-  private renderTurnInspectorContent(pop: HTMLDivElement, vm: TurnInspectorViewModel): void {
+  private renderTurnInspectorContent(
+    pop: HTMLDivElement,
+    vm: TurnInspectorViewModel,
+    contextScopeLabel = 'today'
+  ): void {
     clearChildren(pop);
 
     const isHighlighted = Boolean(this.highlightedChatKey === vm.chatMatchKey);
     const turnCountLabel =
-      vm.todayTurnsInChat === 1
-        ? '1 turn today in this chat'
-        : `${vm.todayTurnsInChat} turns today in this chat`;
+      contextScopeLabel === 'today'
+        ? vm.todayTurnsInChat === 1
+          ? '1 turn today in this chat'
+          : `${vm.todayTurnsInChat} turns today in this chat`
+        : vm.todayTurnsInChat === 1
+          ? `1 turn (${contextScopeLabel}) in this chat`
+          : `${vm.todayTurnsInChat} turns (${contextScopeLabel}) in this chat`;
 
     const actionsRow = h('div', { className: 'asum-turn-pop-actions' });
     if (vm.hasChatLink && vm.chatUrl) {
@@ -645,9 +699,10 @@ export class UsageMeterDashboard {
 
   private toggleTurnInspector(
     turn: TurnRecord,
-    todayTurns: readonly TurnRecord[],
+    contextTurns: readonly TurnRecord[],
     customPricing: UsageMeterState['settings']['customPricing'],
-    anchorBtn: HTMLButtonElement
+    anchorBtn: HTMLButtonElement,
+    contextScopeLabel = 'today'
   ): void {
     if (this.inspectedTurnId === turn.id && this.popoverEl) {
       this.closeTurnInspector();
@@ -673,11 +728,11 @@ export class UsageMeterDashboard {
     // Render immediate synchronous view while on-demand metadata resolves
     const initialVm = buildTurnInspectorViewModel(
       turn,
-      todayTurns,
+      contextTurns,
       { promptId, title: null, inLineage: false },
       customPricing
     );
-    this.renderTurnInspectorContent(pop, initialVm);
+    this.renderTurnInspectorContent(pop, initialVm, contextScopeLabel);
     this.dialogEl.appendChild(pop);
     this.positionTurnInspector();
 
@@ -722,11 +777,11 @@ export class UsageMeterDashboard {
           if (reqSeq !== this.inspectorRequestSeq || this.popoverEl !== pop) return;
           const resolvedVm = buildTurnInspectorViewModel(
             turn,
-            todayTurns,
+            contextTurns,
             meta,
             customPricing
           );
-          this.renderTurnInspectorContent(pop, resolvedVm);
+          this.renderTurnInspectorContent(pop, resolvedVm, contextScopeLabel);
           this.positionTurnInspector();
         })
         .catch(() => {
@@ -735,13 +790,189 @@ export class UsageMeterDashboard {
     }
   }
 
+  private buildAnonymousTurnTable(opts: {
+    visibleTurns: TurnRecord[];
+    contextTurns: readonly TurnRecord[];
+    customPricing: UsageMeterState['settings']['customPricing'];
+    chipSlot: HTMLSpanElement | null;
+    includeDateInTime?: boolean;
+    contextScopeLabel?: string;
+    nested?: boolean;
+  }): HTMLTableElement {
+    const {
+      visibleTurns,
+      contextTurns,
+      customPricing,
+      chipSlot,
+      includeDateInTime = false,
+      contextScopeLabel = 'today',
+      nested = false,
+    } = opts;
+
+    const tbody = h(
+      'tbody',
+      {},
+      visibleTurns.map((t) => {
+        const raw = (t.inTok || 0) + (t.outTok || 0) + (t.thinkTok || 0);
+        const timePart = new Date(t.ts).toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        });
+        const timeStr = includeDateInTime && t.pstDay ? `${t.pstDay} ${timePart}` : timePart;
+        const stBadge = this.buildStatusBadge(t);
+        const inspectBtn = h(
+          'button',
+          {
+            type: 'button',
+            className: 'asum-icon-btn asum-inspect-btn',
+            title: 'Inspect turn / jump to chat',
+            'aria-label': 'Inspect turn / jump to chat',
+            'aria-expanded': 'false',
+            onClick: (e: Event) => {
+              e.stopPropagation();
+              this.toggleTurnInspector(t, contextTurns, customPricing, inspectBtn, contextScopeLabel);
+            },
+          },
+          '⋯'
+        );
+        const isHighlighted = Boolean(
+          this.highlightedChatKey && isTurnInSameChat(t, this.highlightedChatKey)
+        );
+        return h(
+          'tr',
+          {
+            className: isHighlighted ? 'asum-row-highlighted' : '',
+            'data-turn-id': t.id,
+          },
+          h('td', { className: 'asum-mono asum-muted' }, timeStr),
+          h('td', {}, t.model),
+          h('td', { className: 'asum-num asum-mono' }, fmtInt(t.inTok)),
+          h('td', { className: 'asum-num asum-mono' }, fmtInt(t.outTok)),
+          h('td', { className: 'asum-num asum-mono' }, fmtInt(t.thinkTok)),
+          h('td', { className: 'asum-num asum-mono' }, fmtInt(raw)),
+          h(
+            'td',
+            {},
+            h(
+              'div',
+              { className: 'asum-flex', style: { gap: '4px' } },
+              stBadge,
+              h('span', { className: 'asum-muted' }, t.source)
+            )
+          ),
+          h(
+            'td',
+            {},
+            h(
+              'div',
+              { className: 'asum-row-actions' },
+              inspectBtn,
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'asum-icon-btn',
+                  title: 'Delete turn',
+                  onClick: (e: Event) => {
+                    e.stopPropagation();
+                    if (this.inspectedTurnId === t.id) {
+                      this.closeTurnInspector();
+                    }
+                    void this.cb.mutateState(
+                      (st) => {
+                        st.turns = st.turns.filter((x) => x.id !== t.id);
+                      },
+                      { immediateRender: true }
+                    );
+                  },
+                },
+                '🗑'
+              )
+            )
+          )
+        );
+      })
+    );
+
+    const table = h(
+      'table',
+      { className: nested ? 'asum-table asum-nested-table' : 'asum-table' },
+      h(
+        'thead',
+        {},
+        h(
+          'tr',
+          {},
+          h('th', {}, 'Time'),
+          h('th', {}, 'Model'),
+          h('th', { className: 'asum-num' }, 'Input'),
+          h('th', { className: 'asum-num' }, 'Out'),
+          h('th', { className: 'asum-num' }, 'Think'),
+          h('th', { className: 'asum-num' }, 'Raw'),
+          h('th', {}, 'Status / Src'),
+          h('th', {}, '')
+        )
+      ),
+      tbody
+    );
+
+    this.turnTableViews = this.turnTableViews.filter((v) => v.tbody.isConnected);
+    this.turnTableViews.push({ tbody, turns: visibleTurns, chipSlot });
+    return table;
+  }
+
+  private buildModelShareBars(models: DrilldownModelRow[]): HTMLElement {
+    if (models.length === 0) {
+      return h('div', { className: 'asum-muted' }, 'No counted model usage recorded in this range.');
+    }
+    return h(
+      'div',
+      { className: 'asum-drill-models' },
+      models.map((m, idx) => {
+        const barWidth = Math.min(100, Math.max(m.sharePct, m.rawTokens > 0 ? 1.5 : 0));
+        const fillVariant = `asum-drill-bar-fill-${idx % 4}`;
+        return h(
+          'div',
+          { className: 'asum-drill-model-row', 'data-drill-model': m.model },
+          h(
+            'div',
+            { className: 'asum-drill-model-head' },
+            h(
+              'div',
+              { className: 'asum-drill-model-left' },
+              h('span', { className: 'asum-mono asum-drill-model-name' }, m.model),
+              h('span', { className: 'asum-badge asum-badge-slate asum-mono' }, `${m.sharePct.toFixed(1)}%`)
+            ),
+            h(
+              'div',
+              { className: 'asum-drill-model-meta asum-mono asum-muted' },
+              `${fmtM(m.rawTokens)} · ${m.turns} ${m.turns === 1 ? 'turn' : 'turns'} · ${m.chats} ${m.chats === 1 ? 'chat' : 'chats'} · NoC ${fmtUsd(m.apiNoCache)} · 75%C ${fmtUsd(m.apiCached75)}`
+            )
+          ),
+          h(
+            'div',
+            { className: 'asum-drill-bar-track' },
+            h('div', {
+              className: `asum-drill-bar-fill ${fillVariant}`,
+              style: { width: `${barWidth.toFixed(1)}%` },
+            })
+          )
+        );
+      })
+    );
+  }
+
   render(): void {
     if (!this.dialogEl) return;
+    const prevScrollTop =
+      this.lastRenderedTab === this.activeTab ? (this.currentContentScrollEl?.scrollTop ?? 0) : 0;
+
     this.clearFeedbackTimers();
     this.closeTurnInspector();
-    this.turnsTableBodyEl = null;
-    this.highlightChipSlotEl = null;
-    this.renderedTodayTurns = [];
+    this.turnTableViews = [];
+    this.dailyRowElements.clear();
+    this.dailyExpandActions.clear();
     this.currentContentScrollEl = null;
 
     const state = this.cb.getState();
@@ -836,6 +1067,11 @@ export class UsageMeterDashboard {
     else this.renderTabSettings(content, state);
 
     this.dialogEl.append(header, tabsBar, content);
+    this.lastRenderedTab = this.activeTab;
+    if (prevScrollTop > 0) {
+      content.scrollTop = prevScrollTop;
+    }
+    this.syncTurnHighlightDom();
   }
 
   private renderTabLive(
@@ -1047,7 +1283,6 @@ export class UsageMeterDashboard {
     container.appendChild(metersCard);
 
     const highlightChipSlot = h('span', { className: 'asum-flex', style: { gap: '6px' } });
-    this.highlightChipSlotEl = highlightChipSlot;
 
     const turnsCard = h(
       'div',
@@ -1069,116 +1304,17 @@ export class UsageMeterDashboard {
       turnsCard.appendChild(h('div', { className: 'asum-muted' }, 'No turns recorded yet today.'));
     } else {
       const visibleTurns = an.todayTurns.slice(0, 60);
-      this.renderedTodayTurns = visibleTurns;
-
-      const tbody = h(
-        'tbody',
-        {},
-        visibleTurns.map((t) => {
-          const raw = (t.inTok || 0) + (t.outTok || 0) + (t.thinkTok || 0);
-          const timeStr = new Date(t.ts).toLocaleTimeString([], {
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-          });
-          const stBadge = this.buildStatusBadge(t);
-          const inspectBtn = h(
-            'button',
-            {
-              type: 'button',
-              className: 'asum-icon-btn asum-inspect-btn',
-              title: 'Inspect turn / jump to chat',
-              'aria-label': 'Inspect turn / jump to chat',
-              'aria-expanded': 'false',
-              onClick: () => {
-                this.toggleTurnInspector(t, an.todayTurns, settings.customPricing, inspectBtn);
-              },
-            },
-            '⋯'
-          );
-          const isHighlighted = Boolean(
-            this.highlightedChatKey && isTurnInSameChat(t, this.highlightedChatKey)
-          );
-          return h(
-            'tr',
-            {
-              className: isHighlighted ? 'asum-row-highlighted' : '',
-              'data-turn-id': t.id,
-            },
-            h('td', { className: 'asum-mono asum-muted' }, timeStr),
-            h('td', {}, t.model),
-            h('td', { className: 'asum-num asum-mono' }, fmtInt(t.inTok)),
-            h('td', { className: 'asum-num asum-mono' }, fmtInt(t.outTok)),
-            h('td', { className: 'asum-num asum-mono' }, fmtInt(t.thinkTok)),
-            h('td', { className: 'asum-num asum-mono' }, fmtInt(raw)),
-            h(
-              'td',
-              {},
-              h(
-                'div',
-                { className: 'asum-flex', style: { gap: '4px' } },
-                stBadge,
-                h('span', { className: 'asum-muted' }, t.source)
-              )
-            ),
-            h(
-              'td',
-              {},
-              h(
-                'div',
-                { className: 'asum-row-actions' },
-                inspectBtn,
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'asum-icon-btn',
-                    title: 'Delete turn',
-                    onClick: () => {
-                      if (this.inspectedTurnId === t.id) {
-                        this.closeTurnInspector();
-                      }
-                      void this.cb.mutateState(
-                        (st) => {
-                          st.turns = st.turns.filter((x) => x.id !== t.id);
-                        },
-                        { immediateRender: true }
-                      );
-                    },
-                  },
-                  '🗑'
-                )
-              )
-            )
-          );
+      turnsCard.appendChild(
+        this.buildAnonymousTurnTable({
+          visibleTurns,
+          contextTurns: an.todayTurns,
+          customPricing: settings.customPricing,
+          chipSlot: highlightChipSlot,
+          includeDateInTime: false,
+          contextScopeLabel: 'today',
+          nested: false,
         })
       );
-      this.turnsTableBodyEl = tbody;
-
-      turnsCard.appendChild(
-        h(
-          'table',
-          { className: 'asum-table' },
-          h(
-            'thead',
-            {},
-            h(
-              'tr',
-              {},
-              h('th', {}, 'Time'),
-              h('th', {}, 'Model'),
-              h('th', { className: 'asum-num' }, 'Input'),
-              h('th', { className: 'asum-num' }, 'Out'),
-              h('th', { className: 'asum-num' }, 'Think'),
-              h('th', { className: 'asum-num' }, 'Raw'),
-              h('th', {}, 'Status / Src'),
-              h('th', {}, '')
-            )
-          ),
-          tbody
-        )
-      );
-      this.syncTurnHighlightDom();
     }
     container.appendChild(turnsCard);
   }
@@ -1474,6 +1610,607 @@ export class UsageMeterDashboard {
     container.appendChild(lockCard);
   }
 
+  private jumpToDailyRow(dayKey: string): void {
+    this.expandedDays.add(dayKey);
+    const expandAction = this.dailyExpandActions.get(dayKey);
+    if (expandAction) {
+      expandAction();
+    } else {
+      this.render();
+    }
+
+    const targetRow =
+      this.dailyRowElements.get(dayKey) ??
+      this.dialogEl?.querySelector<HTMLTableRowElement>(`tr[data-day-row="${dayKey}"]`) ??
+      null;
+    if (!targetRow) return;
+
+    if (typeof targetRow.scrollIntoView === 'function') {
+      targetRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+    targetRow.classList.remove('asum-jump-flash');
+    void targetRow.offsetWidth;
+    targetRow.classList.add('asum-jump-flash');
+    const timerId = window.setTimeout(() => {
+      this.feedbackTimers.delete(timerId);
+      targetRow.classList.remove('asum-jump-flash');
+    }, 1500);
+    this.feedbackTimers.add(timerId);
+  }
+
+  private renderDayDetailContent(
+    cell: HTMLTableCellElement,
+    state: UsageMeterState,
+    day: string
+  ): void {
+    clearChildren(cell);
+    const bd = buildDayBreakdown(state, day, state.settings.customPricing);
+
+    const copyBtn = h('button', {
+      type: 'button',
+      className: 'asum-btn asum-btn-sm',
+      'data-asum-copy-day': day,
+      title: `Copy PII-free Markdown breakdown for ${day}`,
+    });
+    const setCopyDefault = () => {
+      copyBtn.append(createReportCopySvg(), document.createTextNode('Copy Day (.md)'));
+    };
+    setCopyDefault();
+    copyBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const report = buildDayDrilldownMarkdown(this.cb.getState(), day);
+      void copyTextToClipboard(report.markdown).then((ok) => {
+        if (ok) {
+          this.flashButtonFeedback(copyBtn, '✓ Copied!', setCopyDefault);
+          this.cb.toast(
+            `Copied ${day} (.md) · ${fmtInt(report.stats.turns)} ${report.stats.turns === 1 ? 'turn' : 'turns'} (${formatReportByteSize(report.markdown)})`,
+            { level: 'info', durationMs: 3000 }
+          );
+        } else {
+          this.cb.toast('Clipboard copy unavailable.', { level: 'warn', durationMs: 3500 });
+        }
+      });
+    });
+
+    const badges: Array<HTMLElement | null> = [
+      bd.peakHourLabel
+        ? h('span', { className: 'asum-badge asum-badge-slate asum-mono' }, `Peak: ${bd.peakHourLabel}`)
+        : null,
+      bd.totals.turns > 0
+        ? h(
+            'span',
+            { className: 'asum-badge asum-badge-slate asum-mono' },
+            `Avg: ${fmtM(bd.avgTokensPerTurn)}/turn`
+          )
+        : null,
+      bd.canceledCount > 0
+        ? h('span', { className: 'asum-badge asum-badge-slate' }, `Canceled: ${bd.canceledCount}`)
+        : null,
+      bd.safetyCount > 0
+        ? h('span', { className: 'asum-badge asum-badge-amber' }, `Safety: ${bd.safetyCount}`)
+        : null,
+      bd.error5xxCount > 0
+        ? h('span', { className: 'asum-badge asum-badge-red' }, `5xx: ${bd.error5xxCount}`)
+        : null,
+      bd.lockoutCount > 0
+        ? h(
+            'span',
+            { className: 'asum-badge asum-badge-red' },
+            `${bd.lockoutCount} ${bd.lockoutCount === 1 ? 'Lockout' : 'Lockouts'}`
+          )
+        : null,
+    ];
+
+    const panel = h(
+      'div',
+      { className: 'asum-detail-panel', 'data-drill-panel': 'day' },
+      h(
+        'div',
+        { className: 'asum-drill-header' },
+        h(
+          'div',
+          { className: 'asum-drill-header-left' },
+          h('strong', { className: 'asum-mono asum-drill-title' }, `${bd.dateKey} (${bd.dayLabel})`),
+          ...badges
+        ),
+        copyBtn
+      ),
+      this.buildModelShareBars(bd.models)
+    );
+
+    const turnsOpen = this.expandedDayTurns.has(day);
+    const chipSlot = h('span', { className: 'asum-flex', style: { gap: '6px' } });
+
+    const modelCounts = new Map<string, number>();
+    for (const t of bd.turns) {
+      const m = normalizeModel(t.model);
+      modelCounts.set(m, (modelCounts.get(m) ?? 0) + 1);
+    }
+    const orderedModels: string[] = [];
+    for (const mRow of bd.models) {
+      if (modelCounts.has(mRow.model)) orderedModels.push(mRow.model);
+    }
+    for (const m of modelCounts.keys()) {
+      if (!orderedModels.includes(m)) orderedModels.push(m);
+    }
+
+    let selectedModel = this.dayModelFilter.get(day) ?? 'all';
+    if (selectedModel !== 'all' && !modelCounts.has(selectedModel)) {
+      selectedModel = 'all';
+      this.dayModelFilter.set(day, 'all');
+    }
+
+    const toggleTurnsBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: `asum-btn asum-btn-sm ${turnsOpen ? 'asum-btn-primary' : ''}`,
+        'data-asum-toggle-day-turns': day,
+        'aria-expanded': String(turnsOpen),
+        onClick: (e: Event) => {
+          e.stopPropagation();
+          if (this.expandedDayTurns.has(day)) {
+            this.expandedDayTurns.delete(day);
+          } else {
+            this.expandedDayTurns.add(day);
+          }
+          this.renderDayDetailContent(cell, this.cb.getState(), day);
+          this.syncTurnHighlightDom();
+        },
+      },
+      turnsOpen
+        ? `Hide turns (${bd.turns.length})`
+        : `View ${bd.turns.length} ${bd.turns.length === 1 ? 'turn' : 'turns'}`
+    );
+
+    const turnsBar = h(
+      'div',
+      { className: 'asum-drill-turns-bar' },
+      toggleTurnsBtn,
+      chipSlot
+    );
+
+    if (turnsOpen && orderedModels.length > 1) {
+      const pillsWrap = h(
+        'div',
+        { className: 'asum-filter-pills', role: 'group', 'aria-label': 'Filter turns by model' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: `asum-filter-pill ${selectedModel === 'all' ? 'is-active' : ''}`,
+            'data-filter-model': 'all',
+            'aria-pressed': String(selectedModel === 'all'),
+            onClick: (e: Event) => {
+              e.stopPropagation();
+              this.dayModelFilter.set(day, 'all');
+              this.renderDayDetailContent(cell, this.cb.getState(), day);
+              this.syncTurnHighlightDom();
+            },
+          },
+          `All (${bd.turns.length})`
+        ),
+        orderedModels.map((m) =>
+          h(
+            'button',
+            {
+              type: 'button',
+              className: `asum-filter-pill asum-mono ${selectedModel === m ? 'is-active' : ''}`,
+              'data-filter-model': m,
+              'aria-pressed': String(selectedModel === m),
+              onClick: (e: Event) => {
+                e.stopPropagation();
+                this.dayModelFilter.set(day, m);
+                this.renderDayDetailContent(cell, this.cb.getState(), day);
+                this.syncTurnHighlightDom();
+              },
+            },
+            `${m} (${modelCounts.get(m) ?? 0})`
+          )
+        )
+      );
+      turnsBar.appendChild(pillsWrap);
+    }
+
+    if (bd.turns.length > 0) {
+      panel.appendChild(turnsBar);
+    }
+
+    if (turnsOpen && bd.turns.length > 0) {
+      const filteredTurns =
+        selectedModel === 'all'
+          ? bd.turns
+          : bd.turns.filter((t) => normalizeModel(t.model) === selectedModel);
+      const showAll = this.dayShowAllTurns.has(day);
+      const visibleTurns = showAll
+        ? filteredTurns
+        : filteredTurns.slice(0, INITIAL_DRILLDOWN_TURN_LIMIT);
+
+      panel.appendChild(
+        h(
+          'div',
+          { className: 'asum-drill-table-wrap', tabIndex: 0 },
+          this.buildAnonymousTurnTable({
+            visibleTurns,
+            contextTurns: bd.turns,
+            customPricing: state.settings.customPricing,
+            chipSlot,
+            includeDateInTime: false,
+            contextScopeLabel: 'this day',
+            nested: true,
+          })
+        )
+      );
+
+      if (!showAll && filteredTurns.length > INITIAL_DRILLDOWN_TURN_LIMIT) {
+        panel.appendChild(
+          h(
+            'div',
+            { className: 'asum-drill-more-row' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'asum-btn asum-btn-sm',
+                'data-asum-show-all-day-turns': day,
+                onClick: (e: Event) => {
+                  e.stopPropagation();
+                  this.dayShowAllTurns.add(day);
+                  this.renderDayDetailContent(cell, this.cb.getState(), day);
+                  this.syncTurnHighlightDom();
+                },
+              },
+              `Show all ${filteredTurns.length} turns`
+            )
+          )
+        );
+      }
+    }
+
+    cell.appendChild(panel);
+  }
+
+  private renderWeekDetailContent(
+    cell: HTMLTableCellElement,
+    state: UsageMeterState,
+    wk: string
+  ): void {
+    clearChildren(cell);
+    const wb = buildWeekBreakdown(state, wk, state.settings.customPricing);
+
+    const copyBtn = h('button', {
+      type: 'button',
+      className: 'asum-btn asum-btn-sm',
+      'data-asum-copy-week': wk,
+      title: `Copy PII-free Markdown breakdown for ${wk}`,
+    });
+    const setCopyDefault = () => {
+      copyBtn.append(createReportCopySvg(), document.createTextNode('Copy Week (.md)'));
+    };
+    setCopyDefault();
+    copyBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const report = buildWeekDrilldownMarkdown(this.cb.getState(), wk);
+      void copyTextToClipboard(report.markdown).then((ok) => {
+        if (ok) {
+          this.flashButtonFeedback(copyBtn, '✓ Copied!', setCopyDefault);
+          this.cb.toast(
+            `Copied ${wk} (.md) · ${report.stats.days} ${report.stats.days === 1 ? 'day' : 'days'} · ${fmtInt(report.stats.turns)} ${report.stats.turns === 1 ? 'turn' : 'turns'} (${formatReportByteSize(report.markdown)})`,
+            { level: 'info', durationMs: 3000 }
+          );
+        } else {
+          this.cb.toast('Clipboard copy unavailable.', { level: 'warn', durationMs: 3500 });
+        }
+      });
+    });
+
+    const badges: Array<HTMLElement | null> = [
+      h(
+        'span',
+        { className: 'asum-badge asum-badge-slate asum-mono' },
+        `${wb.activeDays} active ${wb.activeDays === 1 ? 'day' : 'days'}`
+      ),
+      wb.activeDays > 0
+        ? h(
+            'span',
+            { className: 'asum-badge asum-badge-slate asum-mono' },
+            `Avg: ${fmtM(wb.avgTokensPerActiveDay)}/day (${fmtUsd(wb.avgCostPerActiveDay)} NoC)`
+          )
+        : null,
+      wb.peakDay
+        ? h(
+            'span',
+            { className: 'asum-badge asum-mono' },
+            `Peak: ${wb.peakDay.dateKey} (${wb.peakDay.dayLabel}) · ${fmtM(wb.peakDay.rawTokens)}`
+          )
+        : null,
+      wb.lockoutCount > 0
+        ? h(
+            'span',
+            { className: 'asum-badge asum-badge-red' },
+            `${wb.lockoutCount} ${wb.lockoutCount === 1 ? 'Lockout' : 'Lockouts'}`
+          )
+        : null,
+    ];
+
+    const panel = h(
+      'div',
+      { className: 'asum-detail-panel', 'data-drill-panel': 'week' },
+      h(
+        'div',
+        { className: 'asum-drill-header' },
+        h(
+          'div',
+          { className: 'asum-drill-header-left' },
+          h('strong', { className: 'asum-mono asum-drill-title' }, wb.weekKey),
+          ...badges
+        ),
+        copyBtn
+      ),
+      this.buildModelShareBars(wb.models)
+    );
+
+    if (wb.days.length > 0) {
+      panel.appendChild(
+        h(
+          'div',
+          { className: 'asum-week-days-section' },
+          h(
+            'div',
+            { className: 'asum-drill-subhead' },
+            h('span', {}, `Days in ${wb.weekKey}`),
+            h('span', { className: 'asum-muted' }, 'Click a day to expand in Daily Usage')
+          ),
+          h(
+            'div',
+            { className: 'asum-week-days-list' },
+            wb.days.map((d) =>
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'asum-week-day-pill',
+                  'data-jump-day': d.dateKey,
+                  title: `Jump to and expand ${d.dateKey} in Daily Usage`,
+                  onClick: (e: Event) => {
+                    e.stopPropagation();
+                    this.jumpToDailyRow(d.dateKey);
+                  },
+                },
+                h('span', { className: 'asum-mono asum-week-day-date' }, `${d.dateKey} (${d.dayLabel})`),
+                h(
+                  'span',
+                  { className: 'asum-mono asum-muted asum-week-day-stats' },
+                  `${d.turns} ${d.turns === 1 ? 'turn' : 'turns'} · ${fmtM(d.rawTokens)} · ${fmtUsd(d.apiNoCache)} · ${d.sharePct.toFixed(0)}%`
+                ),
+                h('span', { className: 'asum-week-day-arrow', 'aria-hidden': 'true' }, '↗')
+              )
+            )
+          )
+        )
+      );
+    }
+
+    cell.appendChild(panel);
+  }
+
+  private renderModelDetailContent(
+    cell: HTMLTableCellElement,
+    state: UsageMeterState,
+    modelId: string
+  ): void {
+    clearChildren(cell);
+    const mb = buildModelBreakdown(state, modelId, state.settings.customPricing);
+
+    const badges: Array<HTMLElement | null> = [
+      h(
+        'span',
+        { className: 'asum-badge asum-badge-slate asum-mono' },
+        `${mb.activeDays} active ${mb.activeDays === 1 ? 'day' : 'days'}`
+      ),
+      mb.totals.turns > 0
+        ? h(
+            'span',
+            { className: 'asum-badge asum-badge-slate asum-mono' },
+            `Avg: ${fmtM(mb.avgTokensPerTurn)}/turn`
+          )
+        : null,
+      h(
+        'span',
+        {
+          className:
+            mb.lockoutCount > 0 ? 'asum-badge asum-badge-red asum-mono' : 'asum-badge asum-badge-slate asum-mono',
+        },
+        `Lockouts: ${mb.lockoutCount}`
+      ),
+      mb.canceledCount > 0
+        ? h('span', { className: 'asum-badge asum-badge-slate' }, `Canceled: ${mb.canceledCount}`)
+        : null,
+      mb.safetyCount > 0
+        ? h('span', { className: 'asum-badge asum-badge-amber' }, `Safety: ${mb.safetyCount}`)
+        : null,
+      mb.error5xxCount > 0
+        ? h('span', { className: 'asum-badge asum-badge-red' }, `5xx: ${mb.error5xxCount}`)
+        : null,
+    ];
+
+    const panel = h(
+      'div',
+      { className: 'asum-detail-panel', 'data-drill-panel': 'model' },
+      h(
+        'div',
+        { className: 'asum-drill-header' },
+        h(
+          'div',
+          { className: 'asum-drill-header-left' },
+          h('strong', { className: 'asum-mono asum-drill-title' }, mb.model),
+          ...badges
+        )
+      )
+    );
+
+    if (mb.days.length > 0) {
+      const showAllDays = this.expandedModelShowAllDays.has(modelId);
+      const visibleDays = showAllDays ? mb.days : mb.days.slice(0, INITIAL_MODEL_DAYS_LIMIT);
+
+      panel.appendChild(
+        h(
+          'div',
+          { className: 'asum-model-days-section' },
+          h(
+            'div',
+            { className: 'asum-drill-subhead' },
+            h('span', {}, `Daily History (${mb.days.length} active ${mb.days.length === 1 ? 'day' : 'days'})`),
+            h('span', { className: 'asum-muted' }, 'Newest first')
+          ),
+          h(
+            'div',
+            { className: 'asum-drill-table-wrap', tabIndex: 0 },
+            h(
+              'table',
+              { className: 'asum-table asum-nested-table' },
+              h(
+                'thead',
+                {},
+                h(
+                  'tr',
+                  {},
+                  h('th', {}, 'Date (PST)'),
+                  h('th', { className: 'asum-num' }, 'Chats'),
+                  h('th', { className: 'asum-num' }, 'Turns'),
+                  h('th', { className: 'asum-num' }, 'Raw Tok'),
+                  h('th', { className: 'asum-num' }, 'API (NoC)'),
+                  h('th', { className: 'asum-num' }, 'API (75%C)')
+                )
+              ),
+              h(
+                'tbody',
+                {},
+                visibleDays.map((d) =>
+                  h(
+                    'tr',
+                    { 'data-model-day': d.dateKey },
+                    h('td', { className: 'asum-mono' }, `${d.dateKey} (${d.dayLabel})`),
+                    h('td', { className: 'asum-num asum-mono' }, d.chats),
+                    h('td', { className: 'asum-num asum-mono' }, d.turns),
+                    h('td', { className: 'asum-num asum-mono' }, fmtInt(d.rawTokens)),
+                    h('td', { className: 'asum-num asum-mono' }, fmtUsd(d.apiNoCache)),
+                    h('td', { className: 'asum-num asum-mono' }, fmtUsd(d.apiCached75))
+                  )
+                )
+              )
+            )
+          ),
+          !showAllDays && mb.days.length > INITIAL_MODEL_DAYS_LIMIT
+            ? h(
+                'div',
+                { className: 'asum-drill-more-row' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'asum-btn asum-btn-sm',
+                    'data-asum-show-all-model-days': modelId,
+                    onClick: (e: Event) => {
+                      e.stopPropagation();
+                      this.expandedModelShowAllDays.add(modelId);
+                      this.renderModelDetailContent(cell, this.cb.getState(), modelId);
+                      this.syncTurnHighlightDom();
+                    },
+                  },
+                  `Show all ${mb.days.length} days`
+                )
+              )
+            : null
+        )
+      );
+    }
+
+    const turnsOpen = this.expandedModelTurns.has(modelId);
+    const chipSlot = h('span', { className: 'asum-flex', style: { gap: '6px' } });
+
+    if (mb.turns.length > 0) {
+      panel.appendChild(
+        h(
+          'div',
+          { className: 'asum-drill-turns-bar' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: `asum-btn asum-btn-sm ${turnsOpen ? 'asum-btn-primary' : ''}`,
+              'data-asum-toggle-model-turns': modelId,
+              'aria-expanded': String(turnsOpen),
+              onClick: (e: Event) => {
+                e.stopPropagation();
+                if (this.expandedModelTurns.has(modelId)) {
+                  this.expandedModelTurns.delete(modelId);
+                } else {
+                  this.expandedModelTurns.add(modelId);
+                }
+                this.renderModelDetailContent(cell, this.cb.getState(), modelId);
+                this.syncTurnHighlightDom();
+              },
+            },
+            turnsOpen
+              ? `Hide turns (${mb.turns.length})`
+              : `View ${mb.turns.length} ${mb.turns.length === 1 ? 'turn' : 'turns'}`
+          ),
+          chipSlot
+        )
+      );
+    }
+
+    if (turnsOpen && mb.turns.length > 0) {
+      const showAllTurns = this.modelShowAllTurns.has(modelId);
+      const visibleTurns = showAllTurns
+        ? mb.turns
+        : mb.turns.slice(0, INITIAL_DRILLDOWN_TURN_LIMIT);
+
+      panel.appendChild(
+        h(
+          'div',
+          { className: 'asum-drill-table-wrap', tabIndex: 0 },
+          this.buildAnonymousTurnTable({
+            visibleTurns,
+            contextTurns: mb.turns,
+            customPricing: state.settings.customPricing,
+            chipSlot,
+            includeDateInTime: true,
+            contextScopeLabel: 'this model',
+            nested: true,
+          })
+        )
+      );
+
+      if (!showAllTurns && mb.turns.length > INITIAL_DRILLDOWN_TURN_LIMIT) {
+        panel.appendChild(
+          h(
+            'div',
+            { className: 'asum-drill-more-row' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'asum-btn asum-btn-sm',
+                'data-asum-show-all-model-turns': modelId,
+                onClick: (e: Event) => {
+                  e.stopPropagation();
+                  this.modelShowAllTurns.add(modelId);
+                  this.renderModelDetailContent(cell, this.cb.getState(), modelId);
+                  this.syncTurnHighlightDom();
+                },
+              },
+              `Show all ${mb.turns.length} turns`
+            )
+          )
+        );
+      }
+    }
+
+    cell.appendChild(panel);
+  }
+
   private renderTabHistory(
     container: HTMLElement,
     state: UsageMeterState,
@@ -1555,60 +2292,137 @@ export class UsageMeterDashboard {
       )
     );
 
-    const sortedDays = Object.keys(an.daily).sort().reverse().slice(0, 60);
+    const allDays = Object.keys(an.daily).sort().reverse();
+    const topDays = allDays.slice(0, 60);
+    const topSet = new Set(topDays);
+    const extraExpandedDays = allDays.filter((d) => !topSet.has(d) && this.expandedDays.has(d));
+    const sortedDays = [...topDays, ...extraExpandedDays];
+
     const dailyCard = h(
       'div',
-      { className: 'asum-card' },
+      { className: 'asum-card', 'data-section': 'history-daily' },
       h(
         'div',
         { className: 'asum-card-title' },
         h('span', {}, `Daily Usage in Pacific Time (* = in billing cycle since ${settings.billingStart})`),
-        h('span', { className: 'asum-muted' }, `${sortedDays.length} days`)
+        h(
+          'span',
+          { className: 'asum-muted' },
+          sortedDays.length > 0
+            ? `Click any row to inspect · ${sortedDays.length} ${sortedDays.length === 1 ? 'day' : 'days'}`
+            : '0 days'
+        )
       )
     );
     if (sortedDays.length === 0) {
       dailyCard.appendChild(h('div', { className: 'asum-muted' }, 'No daily history yet.'));
     } else {
+      const dailyTbody = h('tbody', {});
+      for (const day of sortedDays) {
+        const d = an.daily[day];
+        const mark = day >= settings.billingStart ? '*' : '';
+        const wk = weekdayLabelFromDayStr(day).name;
+        const isExpanded = this.expandedDays.has(day);
+        const chevronEl = h(
+          'span',
+          { className: 'asum-chevron', 'aria-hidden': 'true' },
+          isExpanded ? '▾' : '▸'
+        );
+
+        let detailRow: HTMLTableRowElement | null = null;
+        const row = h(
+          'tr',
+          {
+            className: `asum-expandable-row${isExpanded ? ' is-expanded' : ''}`,
+            'data-day-row': day,
+            'aria-expanded': String(isExpanded),
+            tabIndex: 0,
+          },
+          h('td', { className: 'asum-mono asum-expand-first-cell' }, chevronEl, `${day}${mark} (${wk})`),
+          h('td', { className: 'asum-num asum-mono' }, d.chats.size),
+          h('td', { className: 'asum-num asum-mono' }, d.turns),
+          h('td', { className: 'asum-num asum-mono' }, fmtInt(d.inTok)),
+          h('td', { className: 'asum-num asum-mono' }, fmtInt(d.outTok)),
+          h('td', { className: 'asum-num asum-mono' }, fmtInt(d.thinkTok)),
+          h('td', { className: 'asum-num asum-mono' }, fmtUsd(d.costUncached)),
+          h('td', { className: 'asum-num asum-mono' }, fmtUsd(d.costCached75))
+        );
+
+        const mountDetailRow = () => {
+          if (detailRow) return;
+          const detailCell = h('td', { colSpan: 8, className: 'asum-detail-cell' });
+          this.renderDayDetailContent(detailCell, this.cb.getState(), day);
+          detailRow = h(
+            'tr',
+            { className: 'asum-detail-row', 'data-day-detail': day },
+            detailCell
+          );
+          row.after(detailRow);
+          this.syncTurnHighlightDom();
+        };
+
+        const setExpanded = (next: boolean) => {
+          if (next) {
+            this.expandedDays.add(day);
+            row.classList.add('is-expanded');
+            row.setAttribute('aria-expanded', 'true');
+            chevronEl.textContent = '▾';
+            mountDetailRow();
+          } else {
+            this.expandedDays.delete(day);
+            row.classList.remove('is-expanded');
+            row.setAttribute('aria-expanded', 'false');
+            chevronEl.textContent = '▸';
+            if (detailRow) {
+              detailRow.remove();
+              detailRow = null;
+              this.syncTurnHighlightDom();
+            }
+          }
+        };
+
+        const toggle = () => setExpanded(!this.expandedDays.has(day));
+        row.addEventListener('click', toggle);
+        row.addEventListener('keydown', (e: KeyboardEvent) => {
+          if (e.target === row && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            toggle();
+          }
+        });
+
+        this.dailyRowElements.set(day, row);
+        this.dailyExpandActions.set(day, () => setExpanded(true));
+
+        dailyTbody.appendChild(row);
+        if (isExpanded) {
+          mountDetailRow();
+        }
+      }
+
       dailyCard.appendChild(
         h(
-          'table',
-          { className: 'asum-table' },
+          'div',
+          { className: 'asum-table-wrap' },
           h(
-            'thead',
-            {},
+            'table',
+            { className: 'asum-table' },
             h(
-              'tr',
+              'thead',
               {},
-              h('th', {}, 'Date (PST)'),
-              h('th', { className: 'asum-num' }, 'Chats'),
-              h('th', { className: 'asum-num' }, 'Turns'),
-              h('th', { className: 'asum-num' }, 'Input Tok'),
-              h('th', { className: 'asum-num' }, 'Out Tok'),
-              h('th', { className: 'asum-num' }, 'Think Tok'),
-              h('th', { className: 'asum-num' }, 'API (NoC)'),
-              h('th', { className: 'asum-num' }, 'API (75%C)')
-            )
-          ),
-          h(
-            'tbody',
-            {},
-            sortedDays.map((day) => {
-              const d = an.daily[day];
-              const mark = day >= settings.billingStart ? '*' : '';
-              const wk = weekdayLabelFromDayStr(day).name;
-              return h(
+              h(
                 'tr',
                 {},
-                h('td', { className: 'asum-mono' }, `${day}${mark} (${wk})`),
-                h('td', { className: 'asum-num asum-mono' }, d.chats.size),
-                h('td', { className: 'asum-num asum-mono' }, d.turns),
-                h('td', { className: 'asum-num asum-mono' }, fmtInt(d.inTok)),
-                h('td', { className: 'asum-num asum-mono' }, fmtInt(d.outTok)),
-                h('td', { className: 'asum-num asum-mono' }, fmtInt(d.thinkTok)),
-                h('td', { className: 'asum-num asum-mono' }, fmtUsd(d.costUncached)),
-                h('td', { className: 'asum-num asum-mono' }, fmtUsd(d.costCached75))
-              );
-            })
+                h('th', {}, 'Date (PST)'),
+                h('th', { className: 'asum-num' }, 'Chats'),
+                h('th', { className: 'asum-num' }, 'Turns'),
+                h('th', { className: 'asum-num' }, 'Input Tok'),
+                h('th', { className: 'asum-num' }, 'Out Tok'),
+                h('th', { className: 'asum-num' }, 'Think Tok'),
+                h('th', { className: 'asum-num' }, 'API (NoC)'),
+                h('th', { className: 'asum-num' }, 'API (75%C)')
+              )
+            ),
+            dailyTbody
           )
         )
       );
@@ -1617,45 +2431,114 @@ export class UsageMeterDashboard {
 
     const sortedWeeks = Object.keys(an.weekly).sort().reverse();
     if (sortedWeeks.length > 0) {
+      const wkTbody = h('tbody', {});
+      for (const wk of sortedWeeks) {
+        const w = an.weekly[wk];
+        const isExpanded = this.expandedWeeks.has(wk);
+        const chevronEl = h(
+          'span',
+          { className: 'asum-chevron', 'aria-hidden': 'true' },
+          isExpanded ? '▾' : '▸'
+        );
+
+        let detailRow: HTMLTableRowElement | null = null;
+        const row = h(
+          'tr',
+          {
+            className: `asum-expandable-row${isExpanded ? ' is-expanded' : ''}`,
+            'data-week-row': wk,
+            'aria-expanded': String(isExpanded),
+            tabIndex: 0,
+          },
+          h('td', { className: 'asum-mono asum-expand-first-cell' }, chevronEl, wk),
+          h('td', { className: 'asum-num asum-mono' }, w.chats.size),
+          h('td', { className: 'asum-num asum-mono' }, w.turns),
+          h('td', { className: 'asum-num asum-mono' }, fmtInt(w.inTok)),
+          h('td', { className: 'asum-num asum-mono' }, fmtInt(w.outTok + w.thinkTok)),
+          h('td', { className: 'asum-num asum-mono' }, fmtUsd(w.costUncached)),
+          h('td', { className: 'asum-num asum-mono' }, fmtUsd(w.costCached75))
+        );
+
+        const mountDetailRow = () => {
+          if (detailRow) return;
+          const detailCell = h('td', { colSpan: 7, className: 'asum-detail-cell' });
+          this.renderWeekDetailContent(detailCell, this.cb.getState(), wk);
+          detailRow = h(
+            'tr',
+            { className: 'asum-detail-row', 'data-week-detail': wk },
+            detailCell
+          );
+          row.after(detailRow);
+        };
+
+        const toggle = () => {
+          if (this.expandedWeeks.has(wk)) {
+            this.expandedWeeks.delete(wk);
+            row.classList.remove('is-expanded');
+            row.setAttribute('aria-expanded', 'false');
+            chevronEl.textContent = '▸';
+            if (detailRow) {
+              detailRow.remove();
+              detailRow = null;
+            }
+          } else {
+            this.expandedWeeks.add(wk);
+            row.classList.add('is-expanded');
+            row.setAttribute('aria-expanded', 'true');
+            chevronEl.textContent = '▾';
+            mountDetailRow();
+          }
+        };
+
+        row.addEventListener('click', toggle);
+        row.addEventListener('keydown', (e: KeyboardEvent) => {
+          if (e.target === row && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            toggle();
+          }
+        });
+
+        wkTbody.appendChild(row);
+        if (isExpanded) {
+          mountDetailRow();
+        }
+      }
+
       const wkCard = h(
         'div',
-        { className: 'asum-card' },
-        h('div', { className: 'asum-card-title' }, h('span', {}, 'Weekly Usage')),
+        { className: 'asum-card', 'data-section': 'history-weekly' },
         h(
-          'table',
-          { className: 'asum-table' },
+          'div',
+          { className: 'asum-card-title' },
+          h('span', {}, 'Weekly Usage'),
           h(
-            'thead',
-            {},
+            'span',
+            { className: 'asum-muted' },
+            `Click any row to inspect · ${sortedWeeks.length} ${sortedWeeks.length === 1 ? 'week' : 'weeks'}`
+          )
+        ),
+        h(
+          'div',
+          { className: 'asum-table-wrap' },
+          h(
+            'table',
+            { className: 'asum-table' },
             h(
-              'tr',
+              'thead',
               {},
-              h('th', {}, 'Week'),
-              h('th', { className: 'asum-num' }, 'Chats'),
-              h('th', { className: 'asum-num' }, 'Turns'),
-              h('th', { className: 'asum-num' }, 'Input Tok'),
-              h('th', { className: 'asum-num' }, 'Out + Think'),
-              h('th', { className: 'asum-num' }, 'API (NoC)'),
-              h('th', { className: 'asum-num' }, 'API (75%C)')
-            )
-          ),
-          h(
-            'tbody',
-            {},
-            sortedWeeks.map((wk) => {
-              const w = an.weekly[wk];
-              return h(
+              h(
                 'tr',
                 {},
-                h('td', { className: 'asum-mono' }, wk),
-                h('td', { className: 'asum-num asum-mono' }, w.chats.size),
-                h('td', { className: 'asum-num asum-mono' }, w.turns),
-                h('td', { className: 'asum-num asum-mono' }, fmtInt(w.inTok)),
-                h('td', { className: 'asum-num asum-mono' }, fmtInt(w.outTok + w.thinkTok)),
-                h('td', { className: 'asum-num asum-mono' }, fmtUsd(w.costUncached)),
-                h('td', { className: 'asum-num asum-mono' }, fmtUsd(w.costCached75))
-              );
-            })
+                h('th', {}, 'Week'),
+                h('th', { className: 'asum-num' }, 'Chats'),
+                h('th', { className: 'asum-num' }, 'Turns'),
+                h('th', { className: 'asum-num' }, 'Input Tok'),
+                h('th', { className: 'asum-num' }, 'Out + Think'),
+                h('th', { className: 'asum-num' }, 'API (NoC)'),
+                h('th', { className: 'asum-num' }, 'API (75%C)')
+              )
+            ),
+            wkTbody
           )
         )
       );
@@ -1666,50 +2549,121 @@ export class UsageMeterDashboard {
       (a, b) => b[1].costUncached - a[1].costUncached
     );
     if (modelEntries.length > 0) {
+      const modelTbody = h('tbody', {});
+      for (const [m, s] of modelEntries) {
+        const [ir, , or] = getModelRates(m, state.settings.customPricing);
+        const isExpanded = this.expandedModels.has(m);
+        const chevronEl = h(
+          'span',
+          { className: 'asum-chevron', 'aria-hidden': 'true' },
+          isExpanded ? '▾' : '▸'
+        );
+
+        let detailRow: HTMLTableRowElement | null = null;
+        const row = h(
+          'tr',
+          {
+            className: `asum-expandable-row${isExpanded ? ' is-expanded' : ''}`,
+            'data-model-row': m,
+            'aria-expanded': String(isExpanded),
+            tabIndex: 0,
+          },
+          h('td', { className: 'asum-expand-first-cell' }, chevronEl, m),
+          h(
+            'td',
+            { className: 'asum-mono asum-muted' },
+            `$${formatRateCompact(ir)}/$${formatRateCompact(or)}`
+          ),
+          h('td', { className: 'asum-num asum-mono' }, s.chats.size),
+          h('td', { className: 'asum-num asum-mono' }, s.turns),
+          h('td', { className: 'asum-num asum-mono' }, fmtInt(s.inTok)),
+          h('td', { className: 'asum-num asum-mono' }, fmtInt(s.outTok + s.thinkTok)),
+          h('td', { className: 'asum-num asum-mono' }, fmtUsd(s.costUncached))
+        );
+
+        const mountDetailRow = () => {
+          if (detailRow) return;
+          const detailCell = h('td', { colSpan: 7, className: 'asum-detail-cell' });
+          this.renderModelDetailContent(detailCell, this.cb.getState(), m);
+          detailRow = h(
+            'tr',
+            { className: 'asum-detail-row', 'data-model-detail': m },
+            detailCell
+          );
+          row.after(detailRow);
+          this.syncTurnHighlightDom();
+        };
+
+        const toggle = () => {
+          if (this.expandedModels.has(m)) {
+            this.expandedModels.delete(m);
+            row.classList.remove('is-expanded');
+            row.setAttribute('aria-expanded', 'false');
+            chevronEl.textContent = '▸';
+            if (detailRow) {
+              detailRow.remove();
+              detailRow = null;
+              this.syncTurnHighlightDom();
+            }
+          } else {
+            this.expandedModels.add(m);
+            row.classList.add('is-expanded');
+            row.setAttribute('aria-expanded', 'true');
+            chevronEl.textContent = '▾';
+            mountDetailRow();
+          }
+        };
+
+        row.addEventListener('click', toggle);
+        row.addEventListener('keydown', (e: KeyboardEvent) => {
+          if (e.target === row && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            toggle();
+          }
+        });
+
+        modelTbody.appendChild(row);
+        if (isExpanded) {
+          mountDetailRow();
+        }
+      }
+
       container.appendChild(
         h(
           'div',
-          { className: 'asum-card' },
-          h('div', { className: 'asum-card-title' }, h('span', {}, 'All-Time Model Breakdown')),
+          { className: 'asum-card', 'data-section': 'history-models' },
           h(
-            'table',
-            { className: 'asum-table' },
+            'div',
+            { className: 'asum-card-title' },
+            h('span', {}, 'All-Time Model Breakdown'),
             h(
-              'thead',
-              {},
+              'span',
+              { className: 'asum-muted' },
+              `Click any row to inspect · ${modelEntries.length} ${modelEntries.length === 1 ? 'model' : 'models'}`
+            )
+          ),
+          h(
+            'div',
+            { className: 'asum-table-wrap' },
+            h(
+              'table',
+              { className: 'asum-table' },
               h(
-                'tr',
+                'thead',
                 {},
-                h('th', {}, 'Model'),
-                h('th', {}, '$/1M (In/Out)'),
-                h('th', { className: 'asum-num' }, 'Chats'),
-                h('th', { className: 'asum-num' }, 'Turns'),
-                h('th', { className: 'asum-num' }, 'Input Tok'),
-                h('th', { className: 'asum-num' }, 'Out + Think'),
-                h('th', { className: 'asum-num' }, 'API (NoC)')
-              )
-            ),
-            h(
-              'tbody',
-              {},
-              modelEntries.map(([m, s]) => {
-                const [ir, , or] = getModelRates(m, state.settings.customPricing);
-                return h(
+                h(
                   'tr',
                   {},
-                  h('td', {}, m),
-                  h(
-                    'td',
-                    { className: 'asum-mono asum-muted' },
-                    `$${formatRateCompact(ir)}/$${formatRateCompact(or)}`
-                  ),
-                  h('td', { className: 'asum-num asum-mono' }, s.chats.size),
-                  h('td', { className: 'asum-num asum-mono' }, s.turns),
-                  h('td', { className: 'asum-num asum-mono' }, fmtInt(s.inTok)),
-                  h('td', { className: 'asum-num asum-mono' }, fmtInt(s.outTok + s.thinkTok)),
-                  h('td', { className: 'asum-num asum-mono' }, fmtUsd(s.costUncached))
-                );
-              })
+                  h('th', {}, 'Model'),
+                  h('th', {}, '$/1M (In/Out)'),
+                  h('th', { className: 'asum-num' }, 'Chats'),
+                  h('th', { className: 'asum-num' }, 'Turns'),
+                  h('th', { className: 'asum-num' }, 'Input Tok'),
+                  h('th', { className: 'asum-num' }, 'Out + Think'),
+                  h('th', { className: 'asum-num' }, 'API (NoC)')
+                )
+              ),
+              modelTbody
             )
           )
         )

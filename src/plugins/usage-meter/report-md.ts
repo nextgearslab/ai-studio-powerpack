@@ -1,4 +1,5 @@
 import { addTurnToBucket, computeAnalytics, newBucket, turnCountsTowardQuota } from './analytics';
+import { buildDayBreakdown, buildWeekBreakdown } from './drilldown';
 import { DEFAULT_PLAN_CAPS, getModelRates, normalizeModel } from './pricing';
 import {
   fmtInt,
@@ -17,6 +18,20 @@ export interface UsageReportInput {
   scope?: UsageReportScope;
   now?: Date;
 }
+
+export type ScopedDrilldownReportInput =
+  | {
+      state: UsageMeterState;
+      kind: 'day';
+      dateKey: string;
+      now?: Date;
+    }
+  | {
+      state: UsageMeterState;
+      kind: 'week';
+      weekKey: string;
+      now?: Date;
+    };
 
 export interface UsageReportStats {
   days: number;
@@ -488,4 +503,241 @@ export function buildUsageMarkdownReport(input: UsageReportInput): UsageMarkdown
       chars: markdown.length,
     },
   };
+}
+
+/**
+ * Generates a strictly PII-free Markdown breakdown for a single Pacific date.
+ * Never includes promptId, chatId strings, chat titles, URLs, notes, or personal identifiers.
+ */
+export function buildDayDrilldownMarkdown(
+  state: UsageMeterState,
+  dateKeyPST: string,
+  now: Date = new Date()
+): UsageMarkdownReport {
+  const settings = state.settings;
+  const plan = settings.plan;
+  const planCap = settings.planCaps[plan] || DEFAULT_PLAN_CAPS.ULTRA;
+  const customPricing = settings.customPricing;
+  const day = buildDayBreakdown(state, dateKeyPST, customPricing);
+
+  const nowParts = getPacificParts(now, settings.timezoneMode);
+  const generatedStr = `${nowParts.dayStr} ${pad2(nowParts.hour)}:${pad2(nowParts.minute)}:${pad2(nowParts.second)} PT`;
+  const tzLabel =
+    settings.timezoneMode === 'fixed_pst'
+      ? 'America/Los_Angeles (Fixed UTC-8 / PST)'
+      : 'America/Los_Angeles';
+
+  const lines: string[] = [];
+  lines.push(`# AI Studio Daily Usage — ${day.dateKey} (${day.dayLabel})`);
+  lines.push('');
+  lines.push(
+    `**Plan:** ${plan} (${fmtUsd(planCap.monthlyUsd)}/mo) | ` +
+      `**In Billing Cycle:** ${day.inCycle ? `Yes (Since ${settings.billingStart})` : 'No'} | ` +
+      `**Timezone:** ${tzLabel} | ` +
+      `**Generated:** ${generatedStr}`
+  );
+  lines.push('');
+
+  lines.push('## Day Summary');
+  lines.push('');
+  if (day.totals.turns === 0) {
+    lines.push('No counted turns recorded on this date.');
+    lines.push('');
+    lines.push('- **Combined Tokens:** 0 (0 turns · 0 chats)');
+    lines.push('- **Estimated API Value:** $0.00 (Uncached) · $0.00 (~75% Cache)');
+    lines.push('');
+  } else {
+    const outThink = day.totals.outputTokens + day.totals.thinkingTokens;
+    const statusExtras: string[] = [];
+    if (day.safetyCount > 0) statusExtras.push(`${fmtInt(day.safetyCount)} safety`);
+    if (day.canceledCount > 0) statusExtras.push(`${fmtInt(day.canceledCount)} canceled`);
+    if (day.error5xxCount > 0) statusExtras.push(`${fmtInt(day.error5xxCount)} 5xx`);
+    const statusSuffix = statusExtras.length > 0 ? ` (${statusExtras.join(', ')})` : '';
+
+    lines.push(
+      `- **Combined Tokens:** ${fmtM(day.totals.rawTokens)} (${fmtInt(day.totals.rawTokens)}) — ` +
+        `Input: ${fmtM(day.totals.inputTokens)} (${formatPct(day.totals.inputTokens, day.totals.rawTokens)}), ` +
+        `Output: ${fmtM(day.totals.outputTokens)} (${formatPct(day.totals.outputTokens, day.totals.rawTokens)}), ` +
+        `Thinking: ${fmtM(day.totals.thinkingTokens)} (${formatPct(day.totals.thinkingTokens, day.totals.rawTokens)}) ` +
+        `[Out + Think: ${fmtM(outThink)} (${formatPct(outThink, day.totals.rawTokens)})]`
+    );
+    lines.push(
+      `- **Activity:** ${fmtInt(day.totals.turns)} turns${statusSuffix} · ${fmtInt(day.totals.chats)} unique chats · Avg ${fmtM(day.avgTokensPerTurn)}/turn` +
+        (day.peakHourLabel ? ` · Peak hour: ${day.peakHourLabel}` : '') +
+        (day.lockoutCount > 0
+          ? ` · ${day.lockoutCount} ${day.lockoutCount === 1 ? 'lockout' : 'lockouts'}`
+          : '')
+    );
+    lines.push(
+      `- **Estimated API Value:** ${fmtUsd(day.totals.apiNoCache)} (Uncached) · ${fmtUsd(day.totals.apiCached75)} (~75% Cache)`
+    );
+    lines.push('');
+  }
+
+  if (day.models.length > 0) {
+    lines.push('## Per-Model Breakdown');
+    lines.push('');
+    lines.push(
+      '| Model | Rate ($/1M In/Out) | Chats | Turns | Share % | Input Tok | Out + Think Tok | API (NoC) | API (75%C) |'
+    );
+    lines.push('| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+    for (const m of day.models) {
+      const [ir, , or] = getModelRates(m.model, customPricing);
+      const rateStr = `$${formatRateCompact(ir)}/$${formatRateCompact(or)}`;
+      lines.push(
+        `| ${escapeMdCell(m.model)} | ${rateStr} | ${fmtInt(m.chats)} | ${fmtInt(m.turns)} | ${m.sharePct.toFixed(1)}% | ${fmtInt(m.inputTokens)} | ${fmtInt(m.outputTokens + m.thinkingTokens)} | ${fmtUsd(m.apiNoCache)} | ${fmtUsd(m.apiCached75)} |`
+      );
+    }
+    lines.push('');
+  }
+
+  lines.push(
+    '_Privacy: Chat titles, prompt IDs, URLs, and personal identifiers are omitted from this report._'
+  );
+
+  const markdown = `${lines.join('\n')}\n`;
+  return {
+    markdown,
+    filename: `ai-studio-usage-day-${day.dateKey}.md`,
+    stats: {
+      days: day.totals.turns > 0 ? 1 : 0,
+      turns: day.totals.turns,
+      chats: day.totals.chats,
+      chars: markdown.length,
+    },
+  };
+}
+
+/**
+ * Generates a strictly PII-free Markdown breakdown for a single ISO week.
+ * Never includes promptId, chatId strings, chat titles, URLs, notes, or personal identifiers.
+ */
+export function buildWeekDrilldownMarkdown(
+  state: UsageMeterState,
+  weekKey: string,
+  now: Date = new Date()
+): UsageMarkdownReport {
+  const settings = state.settings;
+  const plan = settings.plan;
+  const planCap = settings.planCaps[plan] || DEFAULT_PLAN_CAPS.ULTRA;
+  const customPricing = settings.customPricing;
+  const wk = buildWeekBreakdown(state, weekKey, customPricing);
+
+  const nowParts = getPacificParts(now, settings.timezoneMode);
+  const generatedStr = `${nowParts.dayStr} ${pad2(nowParts.hour)}:${pad2(nowParts.minute)}:${pad2(nowParts.second)} PT`;
+  const tzLabel =
+    settings.timezoneMode === 'fixed_pst'
+      ? 'America/Los_Angeles (Fixed UTC-8 / PST)'
+      : 'America/Los_Angeles';
+
+  const lines: string[] = [];
+  lines.push(`# AI Studio Weekly Usage — ${wk.weekKey}`);
+  lines.push('');
+  lines.push(
+    `**Plan:** ${plan} (${fmtUsd(planCap.monthlyUsd)}/mo) | ` +
+      `**Active Days:** ${wk.activeDays} | ` +
+      `**Timezone:** ${tzLabel} | ` +
+      `**Generated:** ${generatedStr}`
+  );
+  lines.push('');
+
+  lines.push('## Week Summary');
+  lines.push('');
+  if (wk.totals.turns === 0) {
+    lines.push('No counted turns recorded in this ISO week.');
+    lines.push('');
+    lines.push('- **Combined Tokens:** 0 (0 turns · 0 chats · 0 active days)');
+    lines.push('- **Estimated API Value:** $0.00 (Uncached) · $0.00 (~75% Cache)');
+    lines.push('');
+  } else {
+    const outThink = wk.totals.outputTokens + wk.totals.thinkingTokens;
+    const statusExtras: string[] = [];
+    if (wk.safetyCount > 0) statusExtras.push(`${fmtInt(wk.safetyCount)} safety`);
+    if (wk.canceledCount > 0) statusExtras.push(`${fmtInt(wk.canceledCount)} canceled`);
+    if (wk.error5xxCount > 0) statusExtras.push(`${fmtInt(wk.error5xxCount)} 5xx`);
+    const statusSuffix = statusExtras.length > 0 ? ` (${statusExtras.join(', ')})` : '';
+
+    lines.push(
+      `- **Combined Tokens:** ${fmtM(wk.totals.rawTokens)} (${fmtInt(wk.totals.rawTokens)}) — ` +
+        `Input: ${fmtM(wk.totals.inputTokens)} (${formatPct(wk.totals.inputTokens, wk.totals.rawTokens)}), ` +
+        `Output: ${fmtM(wk.totals.outputTokens)} (${formatPct(wk.totals.outputTokens, wk.totals.rawTokens)}), ` +
+        `Thinking: ${fmtM(wk.totals.thinkingTokens)} (${formatPct(wk.totals.thinkingTokens, wk.totals.rawTokens)}) ` +
+        `[Out + Think: ${fmtM(outThink)} (${formatPct(outThink, wk.totals.rawTokens)})]`
+    );
+    lines.push(
+      `- **Activity:** ${fmtInt(wk.totals.turns)} turns${statusSuffix} · ${fmtInt(wk.totals.chats)} unique chats · ${wk.activeDays} active ${wk.activeDays === 1 ? 'day' : 'days'}` +
+        (wk.lockoutCount > 0
+          ? ` · ${wk.lockoutCount} ${wk.lockoutCount === 1 ? 'lockout' : 'lockouts'}`
+          : '')
+    );
+    lines.push(
+      `- **Estimated API Value:** ${fmtUsd(wk.totals.apiNoCache)} (Uncached) · ${fmtUsd(wk.totals.apiCached75)} (~75% Cache)`
+    );
+    if (wk.activeDays > 0) {
+      lines.push(
+        `- **Average per Active Day:** ${fmtM(wk.avgTokensPerActiveDay)} tokens · ${fmtUsd(wk.avgCostPerActiveDay)} (NoC) · ${wk.avgTurnsPerActiveDay.toFixed(1)} turns/day`
+      );
+    }
+    if (wk.peakDay) {
+      lines.push(
+        `- **Peak Day:** ${wk.peakDay.dateKey} (${wk.peakDay.dayLabel}) — ${fmtM(wk.peakDay.rawTokens)} tokens (${fmtInt(wk.peakDay.turns)} turns, ${fmtUsd(wk.peakDay.apiNoCache)} NoC)`
+      );
+    }
+    lines.push('');
+  }
+
+  if (wk.models.length > 0) {
+    lines.push('## Per-Model Breakdown');
+    lines.push('');
+    lines.push(
+      '| Model | Rate ($/1M In/Out) | Chats | Turns | Share % | Input Tok | Out + Think Tok | API (NoC) | API (75%C) |'
+    );
+    lines.push('| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+    for (const m of wk.models) {
+      const [ir, , or] = getModelRates(m.model, customPricing);
+      const rateStr = `$${formatRateCompact(ir)}/$${formatRateCompact(or)}`;
+      lines.push(
+        `| ${escapeMdCell(m.model)} | ${rateStr} | ${fmtInt(m.chats)} | ${fmtInt(m.turns)} | ${m.sharePct.toFixed(1)}% | ${fmtInt(m.inputTokens)} | ${fmtInt(m.outputTokens + m.thinkingTokens)} | ${fmtUsd(m.apiNoCache)} | ${fmtUsd(m.apiCached75)} |`
+      );
+    }
+    lines.push('');
+  }
+
+  if (wk.days.length > 0) {
+    lines.push('## Daily Breakdown');
+    lines.push('');
+    lines.push('| Date (PST) | Chats | Turns | Share % | Raw Tok | API (NoC) | API (75%C) |');
+    lines.push('| --- | ---: | ---: | ---: | ---: | ---: | ---: |');
+    for (const d of wk.days) {
+      lines.push(
+        `| ${d.dateKey} (${d.dayLabel}) | ${fmtInt(d.chats)} | ${fmtInt(d.turns)} | ${d.sharePct.toFixed(1)}% | ${fmtInt(d.rawTokens)} | ${fmtUsd(d.apiNoCache)} | ${fmtUsd(d.apiCached75)} |`
+      );
+    }
+    lines.push('');
+  }
+
+  lines.push(
+    '_Privacy: Chat titles, prompt IDs, URLs, and personal identifiers are omitted from this report._'
+  );
+
+  const markdown = `${lines.join('\n')}\n`;
+  return {
+    markdown,
+    filename: `ai-studio-usage-week-${wk.weekKey}.md`,
+    stats: {
+      days: wk.activeDays,
+      turns: wk.totals.turns,
+      chats: wk.totals.chats,
+      chars: markdown.length,
+    },
+  };
+}
+
+export function buildScopedDrilldownMarkdown(
+  input: ScopedDrilldownReportInput
+): UsageMarkdownReport {
+  if (input.kind === 'day') {
+    return buildDayDrilldownMarkdown(input.state, input.dateKey, input.now);
+  }
+  return buildWeekDrilldownMarkdown(input.state, input.weekKey, input.now);
 }
