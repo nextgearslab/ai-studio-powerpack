@@ -45,6 +45,7 @@ import {
   findRerunButtonForTurn,
   findRunButton,
   findRunSettingsPanel,
+  findRunSettingsToggleButton,
   findSavePromptActionButton,
   findSavePromptDialog,
   findSavePromptNameInput,
@@ -60,6 +61,7 @@ import {
   inspectTurnError,
   isGenerating,
   isNewChatPath,
+  isRunSettingsPanelCollapsed,
   isStreamingContentMutation,
   normalizeModelId,
   readActiveModelLabel,
@@ -83,6 +85,7 @@ import type {
   SidebarPinnedItem,
   StreamCompleteResult,
   SubmitPromptOptions,
+  SwitchModelByQueryResult,
   TurnActionButtonState,
   TurnActionMountHandle,
   TurnActionMountOptions,
@@ -1397,6 +1400,110 @@ export function scrubPromptBoxOverlays(killClass: string): number {
   return toHide.size;
 }
 
+export const BUILTIN_AI_STUDIO_MODELS: readonly AvailableModelOption[] = [
+  {
+    id: 'gemini-4-neon',
+    label: 'Gemini 4 Neon',
+    aliases: ['neon', '4-neon', 'gemini-neon', 'g4n'],
+  },
+  {
+    id: 'gemini-4-carbon',
+    label: 'Gemini 4 Carbon',
+    aliases: ['carbon', '4-carbon', 'gemini-carbon', 'g4c'],
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen',
+    aliases: ['hydrogen', 'hyd', '4-hydrogen', 'gemini-hydrogen', 'g4h'],
+  },
+  {
+    id: 'gemini-4-argon',
+    label: 'Gemini 4 Argon',
+    aliases: ['argon', '4-argon', 'gemini-argon', 'g4a'],
+  },
+  {
+    id: 'gemini-helium',
+    label: 'Gemini Helium',
+    aliases: ['helium', 'hel'],
+  },
+  {
+    id: 'gemini-3.8-flash',
+    label: 'Gemini 3.8 Flash',
+    aliases: ['3.8', '3.8-flash', 'flash-3.8', 'flash'],
+  },
+  {
+    id: 'gemini-omni-1.2-flash',
+    label: 'Gemini Omni 1.2 Flash',
+    aliases: ['omni', '1.2', 'omni-1.2', 'omni-flash'],
+  },
+  {
+    id: 'gemini-2.5-pro',
+    label: 'Gemini 2.5 Pro',
+    aliases: ['2.5-pro', '2.5', 'pro'],
+  },
+  {
+    id: 'gemini-2.5-flash',
+    label: 'Gemini 2.5 Flash',
+    aliases: ['2.5-flash', '2.5', 'flash'],
+  },
+  {
+    id: 'gemini-2.5-flash-lite',
+    label: 'Gemini 2.5 Flash-Lite',
+    aliases: ['2.5-flash-lite', 'flash-lite', 'lite'],
+  },
+];
+
+const BUILTIN_MODELS_BY_ID = new Map<string, AvailableModelOption>(
+  BUILTIN_AI_STUDIO_MODELS.map((m) => [m.id, m])
+);
+
+const observedModelsCache = new Map<string, AvailableModelOption>();
+
+export function clearObservedModelsCache(): void {
+  observedModelsCache.clear();
+}
+
+function formatFallbackModelLabel(id: string): string {
+  const builtin = BUILTIN_MODELS_BY_ID.get(id);
+  if (builtin) return builtin.label;
+  return id
+    .split('-')
+    .map((part) => (part ? `${part[0].toUpperCase()}${part.slice(1)}` : ''))
+    .join(' ');
+}
+
+function resolveModelDisplayLabel(id: string, candidateLabel?: string | null): string {
+  const builtin = BUILTIN_MODELS_BY_ID.get(id);
+  const trimmed = (candidateLabel || '').replace(/\s+/g, ' ').trim();
+  if (
+    trimmed &&
+    trimmed.length <= 64 &&
+    trimmed.toLowerCase() !== id.toLowerCase() &&
+    !trimmed.toLowerCase().includes(`${id.toLowerCase()}`)
+  ) {
+    return trimmed;
+  }
+  if (builtin) return builtin.label;
+  return trimmed && trimmed.length <= 64 ? trimmed : formatFallbackModelLabel(id);
+}
+
+function recordObservedModel(opt: AvailableModelOption): AvailableModelOption | null {
+  const id = normalizeModelId(opt.id);
+  if (!id || id === 'unknown') return null;
+  const builtin = BUILTIN_MODELS_BY_ID.get(id);
+  const label = resolveModelDisplayLabel(id, opt.label);
+  const aliasSet = new Set<string>();
+  for (const a of builtin?.aliases ?? []) aliasSet.add(a);
+  for (const a of opt.aliases ?? []) aliasSet.add(a);
+  const merged: AvailableModelOption = {
+    id,
+    label,
+    ...(aliasSet.size > 0 ? { aliases: Array.from(aliasSet) } : {}),
+  };
+  observedModelsCache.set(id, merged);
+  return merged;
+}
+
 const MODEL_OPTION_SELECTOR = [
   '.cdk-overlay-container mat-option',
   '.cdk-overlay-container [role="option"]',
@@ -1421,13 +1528,20 @@ function readOptionModelInfo(el: HTMLElement): AvailableModelOption | null {
     extractModelIdFromElement(el);
   if (!id || id === 'unknown') return null;
 
-  // Build a clean human-readable label (first line or concise prefix)
+  // Prefer explicit card title node when present so adjacent subtitle/description text never mashes together
+  const titleNode = el.querySelector<HTMLElement>(
+    '.title, .model-title, [class*="model-name"], h3, h4, strong'
+  );
+  const titleTxt = titleNode ? (titleNode.textContent || '').replace(/\s+/g, ' ').trim() : '';
+
   const firstLine =
+    titleTxt ||
     (el.textContent || '')
       .split(/\r?\n/)
       .map((l) => l.trim())
-      .find(Boolean) || id;
-  const label = firstLine.length <= 64 ? firstLine : id;
+      .find(Boolean) ||
+    id;
+  const label = firstLine.length <= 64 ? firstLine : resolveModelDisplayLabel(id, firstLine);
   return { id, label };
 }
 
@@ -1437,6 +1551,77 @@ function queryOverlayModelOptionElements(): HTMLElement[] {
   );
   // Prefer innermost matching nodes when containers and buttons both match
   return raw.filter((el) => !raw.some((other) => other !== el && el.contains(other)));
+}
+
+function observeCurrentlyRenderedModels(): void {
+  const overlayEls = queryOverlayModelOptionElements();
+  for (const el of overlayEls) {
+    const info = readOptionModelInfo(el);
+    if (info) recordObservedModel(info);
+  }
+
+  const ctrl = findModelSelectorControl();
+  if (ctrl && ctrl.tagName === 'SELECT') {
+    const sel = ctrl as HTMLSelectElement;
+    for (const opt of Array.from(sel.options)) {
+      const info = readOptionModelInfo(opt);
+      if (info) recordObservedModel(info);
+    }
+  }
+}
+
+function focusPromptComposer(): void {
+  const ta = getPromptInputElement(document) ?? findPromptTextarea();
+  if (ta && ta.isConnected) {
+    try {
+      ta.focus();
+    } catch {
+      // Ignore focus failures in detached/restricted environments
+    }
+  }
+}
+
+/**
+ * Returns an instant synchronous list of available AI Studio models combining:
+ * (a) live models passively observed/cached from AI Studio's model selector DOM,
+ * (b) the current active model read from the page, and
+ * (c) the built-in catalog of current AI Studio models with readable labels & aliases.
+ */
+export function getAvailableModels(): AvailableModelOption[] {
+  observeCurrentlyRenderedModels();
+
+  const merged = new Map<string, AvailableModelOption>();
+  const add = (opt: AvailableModelOption): void => {
+    const id = normalizeModelId(opt.id);
+    if (!id || id === 'unknown' || merged.has(id)) return;
+    const builtin = BUILTIN_MODELS_BY_ID.get(id);
+    const aliasSet = new Set<string>();
+    for (const a of opt.aliases ?? []) aliasSet.add(a);
+    for (const a of builtin?.aliases ?? []) aliasSet.add(a);
+    merged.set(id, {
+      id,
+      label: resolveModelDisplayLabel(id, opt.label),
+      ...(aliasSet.size > 0 ? { aliases: Array.from(aliasSet) } : {}),
+    });
+  };
+
+  for (const cached of observedModelsCache.values()) {
+    add(cached);
+  }
+
+  const activeId = readModelForMeter('unknown');
+  if (activeId && activeId !== 'unknown' && !merged.has(activeId)) {
+    add({
+      id: activeId,
+      label: resolveModelDisplayLabel(activeId, readActiveModelLabel()),
+    });
+  }
+
+  for (const builtin of BUILTIN_AI_STUDIO_MODELS) {
+    add(builtin);
+  }
+
+  return Array.from(merged.values());
 }
 
 function closeOverlayMenuCleanly(ctrl?: HTMLElement | null): void {
@@ -1471,7 +1656,10 @@ export async function listAvailableModels(
     const out: AvailableModelOption[] = [];
     for (const opt of Array.from(sel.options)) {
       const info = readOptionModelInfo(opt);
-      if (info) out.push(info);
+      if (info) {
+        recordObservedModel(info);
+        out.push(info);
+      }
     }
     return dedupe(out);
   }
@@ -1495,7 +1683,10 @@ export async function listAvailableModels(
   const found: AvailableModelOption[] = [];
   for (const el of optionEls) {
     const info = readOptionModelInfo(el);
-    if (info) found.push(info);
+    if (info) {
+      recordObservedModel(info);
+      found.push(info);
+    }
   }
 
   if (openedByUs) {
@@ -1506,35 +1697,73 @@ export async function listAvailableModels(
   return dedupe(found);
 }
 
-export async function switchModel(
+async function switchModelDetailed(
   targetModelId: string,
-  opts: { signal?: AbortSignal } = {}
-): Promise<boolean> {
+  opts: { signal?: AbortSignal; targetLabel?: string; control?: HTMLElement | null } = {}
+): Promise<{
+  ok: boolean;
+  alreadyActive?: boolean;
+  matchedLabel?: string;
+  reason?: string;
+}> {
   const signal = opts.signal;
   const target = normalizeModelId(targetModelId);
-  if (!target || target === 'unknown' || signal?.aborted) return false;
+  if (!target || target === 'unknown') {
+    return { ok: false, reason: 'Invalid model ID' };
+  }
+  if (signal?.aborted) {
+    return { ok: false, reason: 'Cancelled' };
+  }
 
-  if (readModelForMeter('unknown') === target) return true;
+  if (readModelForMeter('unknown') === target) {
+    return {
+      ok: true,
+      alreadyActive: true,
+      matchedLabel: resolveModelDisplayLabel(target, opts.targetLabel ?? readActiveModelLabel()),
+    };
+  }
 
-  const ctrl = findModelSelectorControl();
-  if (!ctrl) return false;
+  const ctrl = opts.control ?? findModelSelectorControl();
+  if (!ctrl) {
+    return { ok: false, reason: 'Model selector not found on this page' };
+  }
 
+  const targetLabelLower = (opts.targetLabel || '').trim().toLowerCase();
   const matchesTarget = (opt: AvailableModelOption | null, el: HTMLElement): boolean => {
     if (opt && opt.id === target) return true;
-    const txt = (el.textContent || '').toLowerCase();
+    const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const spaced = target.replace(/-/g, ' ');
-    return txt.includes(target) || txt.includes(spaced);
+    if (txt.includes(target) || txt.includes(spaced)) return true;
+    if (targetLabelLower && txt.includes(targetLabelLower)) return true;
+    return false;
   };
 
   if (ctrl.tagName === 'SELECT') {
     const sel = ctrl as HTMLSelectElement;
-    const matchOpt = Array.from(sel.options).find((o) => matchesTarget(readOptionModelInfo(o), o));
-    if (!matchOpt) return false;
+    let matchOpt: HTMLOptionElement | null = null;
+    let matchInfo: AvailableModelOption | null = null;
+    for (const o of Array.from(sel.options)) {
+      const info = readOptionModelInfo(o);
+      if (info) recordObservedModel(info);
+      if (!matchOpt && matchesTarget(info, o)) {
+        matchOpt = o;
+        matchInfo = info;
+      }
+    }
+    if (!matchOpt) {
+      return { ok: false, reason: 'Model not available in AI Studio selector' };
+    }
     sel.value = matchOpt.value;
     sel.dispatchEvent(new Event('input', { bubbles: true }));
     sel.dispatchEvent(new Event('change', { bubbles: true }));
     await sleep(100, signal);
-    return readModelForMeter('unknown') === target || sel.value === matchOpt.value;
+    const verified = readModelForMeter('unknown') === target || sel.value === matchOpt.value;
+    return verified
+      ? {
+          ok: true,
+          matchedLabel: resolveModelDisplayLabel(target, matchInfo?.label ?? opts.targetLabel),
+        }
+      : { ok: false, reason: 'Model switch did not take effect' };
   }
 
   const prevLabel = readActiveModelLabel();
@@ -1543,35 +1772,186 @@ export async function switchModel(
     ctrl.click();
     const start = Date.now();
     while (Date.now() - start < 1500) {
-      if (signal?.aborted) return false;
+      if (signal?.aborted) {
+        closeOverlayMenuCleanly(ctrl);
+        return { ok: false, reason: 'Cancelled' };
+      }
       optionEls = queryOverlayModelOptionElements();
       if (optionEls.length > 0) break;
       await sleep(75, signal);
     }
   }
 
-  const matchEl = optionEls.find((el) => matchesTarget(readOptionModelInfo(el), el));
+  if (optionEls.length === 0) {
+    closeOverlayMenuCleanly(ctrl);
+    return { ok: false, reason: 'Model picker dropdown did not open' };
+  }
+
+  let matchEl: HTMLElement | null = null;
+  let matchInfo: AvailableModelOption | null = null;
+  for (const el of optionEls) {
+    const info = readOptionModelInfo(el);
+    if (info) recordObservedModel(info);
+    if (!matchEl && matchesTarget(info, el)) {
+      matchEl = el;
+      matchInfo = info;
+    }
+  }
+
   if (!matchEl) {
     closeOverlayMenuCleanly(ctrl);
-    return false;
+    return { ok: false, reason: 'Model is not available in AI Studio’s current list' };
   }
 
   matchEl.click();
 
   const verifyStart = Date.now();
   while (Date.now() - verifyStart < 1500) {
-    if (signal?.aborted) return false;
+    if (signal?.aborted) return { ok: false, reason: 'Cancelled' };
     const currentId = readModelForMeter('unknown');
-    if (currentId === target) return true;
+    if (currentId === target) {
+      return {
+        ok: true,
+        matchedLabel: resolveModelDisplayLabel(target, matchInfo?.label ?? opts.targetLabel),
+      };
+    }
     const nextLabel = readActiveModelLabel();
     if (nextLabel && nextLabel !== prevLabel) {
       const parsedNext = extractModelIdFromText(nextLabel);
-      if (parsedNext === target) return true;
+      if (parsedNext === target) {
+        return {
+          ok: true,
+          matchedLabel: resolveModelDisplayLabel(target, matchInfo?.label ?? nextLabel),
+        };
+      }
     }
     await sleep(80, signal);
   }
 
-  return readModelForMeter('unknown') === target;
+  const finalMatched = readModelForMeter('unknown') === target;
+  return finalMatched
+    ? {
+        ok: true,
+        matchedLabel: resolveModelDisplayLabel(target, matchInfo?.label ?? opts.targetLabel),
+      }
+    : { ok: false, reason: 'Timed out waiting for AI Studio to switch model' };
+}
+
+export async function switchModel(
+  targetModelId: string,
+  opts: { signal?: AbortSignal } = {}
+): Promise<boolean> {
+  const res = await switchModelDetailed(targetModelId, opts);
+  return res.ok;
+}
+
+/**
+ * Switches AI Studio's active model cleanly from a `/model <query>` selection:
+ * - Expands a collapsed Run Settings panel when needed and restores its collapsed state afterward.
+ * - Refreshes the cached available models from AI Studio's live dropdown while open.
+ * - Returns focus to the prompt composer afterward.
+ */
+export async function switchModelByQuery(
+  target: { id: string; label: string },
+  opts: { signal?: AbortSignal } = {}
+): Promise<SwitchModelByQueryResult> {
+  const signal = opts.signal;
+  const targetId = normalizeModelId(target?.id);
+  if (!targetId || targetId === 'unknown') {
+    return { ok: false, reason: 'Invalid model identifier' };
+  }
+  if (signal?.aborted) {
+    return { ok: false, reason: 'Cancelled' };
+  }
+
+  const fallbackLabel = resolveModelDisplayLabel(targetId, target?.label);
+
+  // Fast path: already using this model
+  const activeBefore = readModelForMeter('unknown');
+  if (activeBefore !== 'unknown' && activeBefore === targetId) {
+    focusPromptComposer();
+    return {
+      ok: true,
+      modelLabel: fallbackLabel,
+      alreadyActive: true,
+    };
+  }
+
+  const wasCollapsed = isRunSettingsPanelCollapsed();
+  let ctrl = findModelSelectorControl();
+  let expandedPanelForSwitch = false;
+  let openedToggleBtn: HTMLElement | null = null;
+
+  try {
+    if (wasCollapsed || !ctrl) {
+      const openToggle = findRunSettingsToggleButton('open');
+      if (openToggle) {
+        openToggle.click();
+        expandedPanelForSwitch = true;
+        openedToggleBtn = openToggle;
+
+        const waitStart = Date.now();
+        while (Date.now() - waitStart < 1500) {
+          if (signal?.aborted) {
+            return { ok: false, reason: 'Cancelled' };
+          }
+          ctrl = findModelSelectorControl();
+          if (ctrl && !isRunSettingsPanelCollapsed()) break;
+          await sleep(60, signal);
+        }
+      }
+    }
+
+    if (signal?.aborted) {
+      return { ok: false, reason: 'Cancelled' };
+    }
+
+    const activeNow = readModelForMeter('unknown');
+    if (activeNow !== 'unknown' && activeNow === targetId) {
+      return {
+        ok: true,
+        modelLabel: fallbackLabel,
+        alreadyActive: true,
+      };
+    }
+
+    if (!ctrl) {
+      return {
+        ok: false,
+        reason: 'Model selector not found on this page',
+      };
+    }
+
+    const res = await switchModelDetailed(targetId, {
+      signal,
+      targetLabel: target.label,
+      control: ctrl,
+    });
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        reason: res.reason || `Could not switch to ${fallbackLabel}`,
+      };
+    }
+
+    return {
+      ok: true,
+      modelLabel: res.matchedLabel || fallbackLabel,
+      alreadyActive: res.alreadyActive,
+    };
+  } finally {
+    if (expandedPanelForSwitch) {
+      const closeToggle =
+        findRunSettingsToggleButton('close') ??
+        (openedToggleBtn && openedToggleBtn.isConnected ? openedToggleBtn : null);
+      if (closeToggle && !isRunSettingsPanelCollapsed()) {
+        closeToggle.click();
+        await sleep(50, signal);
+      }
+    }
+    focusPromptComposer();
+  }
 }
 
 export async function dismissQuotaModal(): Promise<boolean> {
@@ -2473,8 +2853,10 @@ export const aistudioActions: AiStudioActions = {
   navigateToLibrary,
   navigateToPrompt,
   scrubPromptBoxOverlays,
+  getAvailableModels,
   listAvailableModels,
   switchModel,
+  switchModelByQuery,
   dismissQuotaModal,
   rerunLastTurn,
   renameCurrentChat,

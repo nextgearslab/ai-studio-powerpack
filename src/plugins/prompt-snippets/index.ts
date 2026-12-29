@@ -1,14 +1,18 @@
 import type { PluginContext, PowerpackPlugin } from '../../core/types';
 import {
   cloneDefaultSnippets,
-  detectSlashCommand,
+  detectSlashTrigger,
   expandSnippetContent,
-  filterSnippets,
+  filterSlashCommands,
+  filterSlashModels,
   normalizeStoredSnippets,
   normalizeTrigger,
   restoreMissingDefaultSnippets,
+  stripSlashRange,
   type PromptSnippet,
-  type SlashCommandMatch,
+  type SlashCommandEntry,
+  type SlashModelItem,
+  type SlashTriggerMatch,
 } from './logic';
 import {
   PROMPT_SNIPPETS_CSS,
@@ -42,7 +46,7 @@ class PromptSnippetsController {
   private manager: SnippetManagerDialog | null = null;
 
   private activeTextarea: HTMLTextAreaElement | null = null;
-  private activeMatch: SlashCommandMatch | null = null;
+  private activeMatch: SlashTriggerMatch | null = null;
   private dismissedKey: string | null = null;
 
   async init(ctx: PluginContext<PromptSnippetsSettings>): Promise<void> {
@@ -53,7 +57,10 @@ class PromptSnippetsController {
     ctx.ui.addStyleSheet(STYLE_ID, PROMPT_SNIPPETS_CSS);
 
     this.popover = new SnippetAutocompletePopover({
-      onSelect: (snippet) => this.insertFromAutocomplete(snippet),
+      onSelectCommand: (entry) => this.selectCommandFromAutocomplete(entry),
+      onSelectModel: (model) => {
+        void this.selectModelFromAutocomplete(model);
+      },
       onOpenManager: () => this.openManager(),
     });
     ctx.ui.mountFloatingPanel(POPOVER_PANEL_ID, this.popover.getElement());
@@ -168,12 +175,22 @@ class PromptSnippetsController {
           !e.altKey &&
           !e.shiftKey
         ) {
-          const selected = this.popover.getActiveSnippet();
-          if (!selected) return;
+          if (this.popover.getMode() === 'model') {
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+            const selectedModel = this.popover.getActiveModel();
+            if (selectedModel) {
+              void this.selectModelFromAutocomplete(selectedModel);
+            }
+            return;
+          }
+          const selectedCmd = this.popover.getActiveCommand();
+          if (!selectedCmd) return;
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();
-          this.insertFromAutocomplete(selected);
+          this.selectCommandFromAutocomplete(selectedCmd);
           return;
         }
         if (e.key === 'Escape') {
@@ -368,7 +385,8 @@ class PromptSnippetsController {
   }
 
   private evaluateTextarea(textarea: HTMLTextAreaElement): void {
-    if (!this.popover || !this.settings.enableSlashAutocomplete) {
+    const ctx = this.ctx;
+    if (!ctx || !this.popover || !this.settings.enableSlashAutocomplete) {
       this.hidePopover();
       return;
     }
@@ -379,7 +397,7 @@ class PromptSnippetsController {
       return;
     }
 
-    const match = detectSlashCommand(textarea.value, caret);
+    const match = detectSlashTrigger(textarea.value, caret);
     if (!match) {
       this.dismissedKey = null;
       if (this.popover.isOpen() || this.activeMatch !== null) {
@@ -388,26 +406,36 @@ class PromptSnippetsController {
       return;
     }
 
-    const key = `${match.start}:${match.query}`;
+    const key = `${match.mode}:${match.start}:${match.query}`;
     if (this.dismissedKey === key) {
       this.hidePopover();
       return;
     }
 
-    const matches = filterSnippets(this.snippets, match.query);
-    if (matches.length === 0) {
+    if (match.mode === 'model') {
+      const available = ctx.adapter.actions.getAvailableModels();
+      const currentModelId = ctx.adapter.selectors.readModelForMeter('unknown');
+      const models = filterSlashModels(available, match.query, currentModelId);
+      this.activeTextarea = textarea;
+      this.activeMatch = match;
+      this.popover.showModels(models, textarea);
+      return;
+    }
+
+    const entries = filterSlashCommands(this.snippets, match.query);
+    if (entries.length === 0) {
       this.hidePopover();
       return;
     }
 
     this.activeTextarea = textarea;
     this.activeMatch = match;
-    this.popover.show(matches, textarea);
+    this.popover.showCommands(entries, textarea);
   }
 
   private dismissCurrentMatch(): void {
     if (this.activeMatch) {
-      this.dismissedKey = `${this.activeMatch.start}:${this.activeMatch.query}`;
+      this.dismissedKey = `${this.activeMatch.mode}:${this.activeMatch.start}:${this.activeMatch.query}`;
     }
     this.hidePopover();
   }
@@ -418,15 +446,35 @@ class PromptSnippetsController {
     this.activeMatch = null;
   }
 
-  private insertFromAutocomplete(snippet: PromptSnippet): void {
+  private selectCommandFromAutocomplete(entry: SlashCommandEntry): void {
     const ctx = this.ctx;
     const ta = this.activeTextarea;
     const match = this.activeMatch;
+    if (!ctx || !ta || !match) {
+      this.hidePopover();
+      return;
+    }
+
+    if (entry.kind === 'action') {
+      this.dismissedKey = null;
+      ctx.adapter.actions.replacePromptRange(
+        ta,
+        match.start,
+        match.end,
+        entry.action.expandTo,
+        entry.action.expandTo.length
+      );
+      try {
+        ta.focus();
+      } catch {}
+      // Immediately transition into Model Picker mode without closing the popup
+      this.evaluateTextarea(ta);
+      return;
+    }
+
     this.hidePopover();
     this.dismissedKey = null;
-    if (!ctx || !ta || !match) return;
-
-    const expanded = expandSnippetContent(snippet.content);
+    const expanded = expandSnippetContent(entry.snippet.content);
     ctx.adapter.actions.replacePromptRange(
       ta,
       match.start,
@@ -437,6 +485,65 @@ class PromptSnippetsController {
     try {
       ta.focus();
     } catch {}
+  }
+
+  private async selectModelFromAutocomplete(model: SlashModelItem): Promise<void> {
+    const ctx = this.ctx;
+    const ta = this.activeTextarea;
+    const match = this.activeMatch;
+    this.hidePopover();
+    this.dismissedKey = null;
+    if (!ctx || !ta || !match) return;
+
+    const stripped = stripSlashRange(ta.value, match.start, match.end);
+    ctx.adapter.actions.replacePromptRange(
+      ta,
+      0,
+      ta.value.length,
+      stripped.text,
+      stripped.caret
+    );
+    try {
+      ta.focus();
+    } catch {}
+
+    let result: { ok: boolean; modelLabel?: string; alreadyActive?: boolean; reason?: string };
+    try {
+      result = await ctx.adapter.actions.switchModelByQuery({
+        id: model.id,
+        label: model.label,
+      });
+    } catch (err) {
+      result = {
+        ok: false,
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    if (!this.ctx) return;
+
+    const liveTa = ta.isConnected ? ta : ctx.adapter.actions.getPromptInputElement(document);
+    if (liveTa && liveTa.isConnected) {
+      try {
+        liveTa.focus();
+        if (liveTa.value === stripped.text) {
+          liveTa.setSelectionRange(stripped.caret, stripped.caret);
+        }
+      } catch {}
+    }
+
+    const displayName = result.modelLabel || model.label;
+    if (result.ok && result.alreadyActive) {
+      ctx.ui.toast(`Already using ${displayName}`, { level: 'info', durationMs: 2200 });
+    } else if (result.ok) {
+      ctx.ui.toast(`Switched to ${displayName}`, { level: 'info', durationMs: 2400 });
+    } else {
+      const reasonSuffix = result.reason ? ` (${result.reason})` : '';
+      ctx.ui.toast(`Could not switch to ${displayName}${reasonSuffix}`, {
+        level: 'warn',
+        durationMs: 3200,
+      });
+    }
   }
 
   private insertDirectlyIntoPrompt(snippet: PromptSnippet): void {

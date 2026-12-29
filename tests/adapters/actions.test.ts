@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  clearObservedModelsCache,
   dismissQuotaModal,
+  getAvailableModels,
   getLastResponseText,
   listAvailableModels,
   renameCurrentChat,
   rerunLastTurn,
   setPromptText,
   switchModel,
+  switchModelByQuery,
   waitForStreamComplete,
 } from '../../src/adapters/aistudio/actions';
 import {
@@ -208,6 +211,116 @@ describe('AI Studio Adapter Actions', () => {
     expect(normalizeModelId('gemini-argon')).toBe('gemini-4-argon');
     expect(normalizeModelId('Gemini Helium')).toBe('gemini-helium');
     expect(normalizeModelId('gemini-3-neon')).toBe('gemini-3-neon');
+  });
+
+  it('getAvailableModels merges built-in catalog with active/observed models and switchModelByQuery handles collapsed Run Settings panel', async () => {
+    clearObservedModelsCache();
+    document.body.textContent = '';
+
+    // Mount prompt textarea so we can assert focus restoration
+    const box = document.createElement('ms-prompt-box');
+    const ta = document.createElement('textarea');
+    ta.setAttribute('placeholder', 'Type something');
+    box.appendChild(ta);
+
+    // Mount collapsed Run Settings panel with a toggle button
+    const toggleBtn = document.createElement('button');
+    toggleBtn.setAttribute('aria-label', 'Open run settings');
+    toggleBtn.setAttribute('aria-expanded', 'false');
+
+    const panel = document.createElement('ms-sliding-right-panel');
+    panel.className = 'collapsed';
+    panel.setAttribute('aria-expanded', 'false');
+
+    const overlay = document.createElement('div');
+    overlay.className = 'cdk-overlay-container';
+
+    let currentLabel = 'Gemini 4 Neon';
+    let isPanelOpen = false;
+    let triggerBtn: HTMLButtonElement | null = null;
+
+    const renderPanelContent = () => {
+      panel.textContent = '';
+      if (!isPanelOpen) {
+        panel.className = 'collapsed';
+        panel.setAttribute('aria-expanded', 'false');
+        toggleBtn.setAttribute('aria-label', 'Open run settings');
+        toggleBtn.setAttribute('aria-expanded', 'false');
+        triggerBtn = null;
+        return;
+      }
+      panel.className = 'open';
+      panel.setAttribute('aria-expanded', 'true');
+      toggleBtn.setAttribute('aria-label', 'Close run settings');
+      toggleBtn.setAttribute('aria-expanded', 'true');
+
+      const modelWrap = document.createElement('ms-model-selector');
+      triggerBtn = document.createElement('button');
+      triggerBtn.textContent = currentLabel;
+      triggerBtn.addEventListener('click', () => {
+        overlay.textContent = '';
+        for (const [id, label] of [
+          ['gemini-4-neon', 'Gemini 4 Neon'],
+          ['gemini-helium', 'Gemini Helium'],
+          ['gemini-4-experimental-custom', 'Gemini 4 Experimental Custom'],
+        ]) {
+          const opt = document.createElement('mat-option');
+          opt.setAttribute('data-model-id', id);
+          opt.textContent = label;
+          opt.addEventListener('click', () => {
+            currentLabel = label;
+            if (triggerBtn) triggerBtn.textContent = label;
+            overlay.textContent = '';
+          });
+          overlay.appendChild(opt);
+        }
+      });
+      modelWrap.appendChild(triggerBtn);
+      panel.appendChild(modelWrap);
+    };
+
+    toggleBtn.addEventListener('click', () => {
+      isPanelOpen = !isPanelOpen;
+      renderPanelContent();
+    });
+
+    document.body.append(box, toggleBtn, panel, overlay);
+
+    // Instant synchronous catalog works even while Run Settings panel is collapsed
+    const initial = getAvailableModels();
+    expect(initial.some((m) => m.id === 'gemini-4-neon')).toBe(true);
+    expect(initial.some((m) => m.id === 'gemini-helium')).toBe(true);
+    expect(initial.some((m) => m.id === 'gemini-3.8-flash')).toBe(true);
+
+    // Switching expands panel, picks Gemini Helium, caches newly observed model, restores collapsed state, and refocuses prompt
+    const switched = await switchModelByQuery({
+      id: 'gemini-helium',
+      label: 'Gemini Helium',
+    });
+    expect(switched).toEqual({
+      ok: true,
+      modelLabel: 'Gemini Helium',
+    });
+    expect(currentLabel).toBe('Gemini Helium');
+    expect(isPanelOpen).toBe(false);
+    expect(document.activeElement).toBe(ta);
+
+    // Live model observed during switch is now cached synchronously in getAvailableModels()
+    const afterSwitch = getAvailableModels();
+    expect(afterSwitch.some((m) => m.id === 'gemini-4-experimental-custom')).toBe(true);
+
+    // Calling again for already-active model detects alreadyActive and restores collapsed state
+    const alreadyRes = await switchModelByQuery({
+      id: 'gemini-helium',
+      label: 'Gemini Helium',
+    });
+    expect(alreadyRes).toEqual({
+      ok: true,
+      modelLabel: 'Gemini Helium',
+      alreadyActive: true,
+    });
+    expect(isPanelOpen).toBe(false);
+    expect(document.activeElement).toBe(ta);
   });
 });
 

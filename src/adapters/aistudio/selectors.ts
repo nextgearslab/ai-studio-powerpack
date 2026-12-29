@@ -1623,6 +1623,13 @@ export function readActiveModelLabel(): string | null {
       const txt = (opt?.textContent || '').replace(/\s+/g, ' ').trim();
       if (txt) return txt;
     }
+    const titleEl = ctrl.querySelector<HTMLElement>(
+      '.title, .model-title, [class*="model-name"], h3, h4'
+    );
+    if (titleEl && !isOwnUiNode(titleEl)) {
+      const titleTxt = (titleEl.textContent || '').replace(/\s+/g, ' ').trim();
+      if (titleTxt && titleTxt.length <= 64) return titleTxt;
+    }
     const raw = (ctrl.textContent || '').replace(/\s+/g, ' ').trim();
     if (raw && raw.length <= 120) return raw;
   }
@@ -1916,6 +1923,69 @@ export function isRunSettingsPanelCollapsed(doc: Document = document): boolean {
   }
 
   return false;
+}
+
+const RUN_SETTINGS_TOGGLE_SELECTOR = [
+  'button[aria-label*="run settings" i]',
+  '[role="button"][aria-label*="run settings" i]',
+  'button[title*="run settings" i]',
+  'button[mattooltip*="run settings" i]',
+  'button[aria-label*="model settings" i]',
+  '[role="button"][aria-label*="model settings" i]',
+].join(', ');
+
+/**
+ * Locates the visible toggle button that expands or collapses AI Studio's right-hand
+ * Run Settings panel.
+ */
+export function findRunSettingsToggleButton(
+  intent?: 'open' | 'close',
+  doc: Document = document
+): HTMLElement | null {
+  const candidates = Array.from(
+    doc.querySelectorAll<HTMLElement>(RUN_SETTINGS_TOGGLE_SELECTOR)
+  ).filter((el) => {
+    if (isOwnUiNode(el)) return false;
+    if (el instanceof HTMLButtonElement && el.disabled) return false;
+    if (el.getAttribute('aria-disabled') === 'true') return false;
+    if (isElementVisiblyHidden(el, doc)) return false;
+    return true;
+  });
+
+  if (candidates.length === 0) return null;
+
+  const getMeta = (el: HTMLElement): string =>
+    [
+      el.getAttribute('aria-label'),
+      el.getAttribute('title'),
+      el.getAttribute('mattooltip'),
+      el.textContent,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+
+  if (intent === 'open') {
+    const exactOpen = candidates.find((el) => {
+      const meta = getMeta(el);
+      return (
+        el.getAttribute('aria-expanded') === 'false' ||
+        /\b(open|show|expand)\b/.test(meta)
+      );
+    });
+    if (exactOpen) return exactOpen;
+  } else if (intent === 'close') {
+    const exactClose = candidates.find((el) => {
+      const meta = getMeta(el);
+      return (
+        el.getAttribute('aria-expanded') === 'true' ||
+        /\b(close|hide|collapse)\b/.test(meta)
+      );
+    });
+    if (exactClose) return exactClose;
+  }
+
+  return candidates.find((el) => /\btoggle\b/.test(getMeta(el))) ?? candidates[0] ?? null;
 }
 
 const TOKEN_COUNTER_HOST_SELECTOR =
@@ -2799,6 +2869,8 @@ export const aistudioSelectors: AiStudioSelectors = {
   readModelForMeter,
   readActiveModelLabel,
   findModelSelectorControl,
+  isRunSettingsPanelCollapsed,
+  findRunSettingsToggleButton,
   readTokenCountFromDom,
   extractResetCountdownText,
   findLockoutAlertSignals,

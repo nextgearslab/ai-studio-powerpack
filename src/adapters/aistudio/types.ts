@@ -126,6 +126,14 @@ export interface TurnErrorInfo {
 export interface AvailableModelOption {
   id: string;
   label: string;
+  aliases?: string[];
+}
+
+export interface SwitchModelByQueryResult {
+  ok: boolean;
+  modelLabel?: string;
+  alreadyActive?: boolean;
+  reason?: string;
 }
 
 export interface RerunLastTurnOptions {
@@ -351,6 +359,8 @@ export interface AiStudioSelectors {
   readModelForMeter(fallback?: string): string;
   readActiveModelLabel(): string | null;
   findModelSelectorControl(): HTMLElement | null;
+  isRunSettingsPanelCollapsed(doc?: Document): boolean;
+  findRunSettingsToggleButton(intent?: 'open' | 'close', doc?: Document): HTMLElement | null;
   readTokenCountFromDom(): number | null;
   extractResetCountdownText(text: string): string | undefined;
   findLockoutAlertSignals(): LockoutAlertSignal[];
@@ -407,8 +417,13 @@ export interface AiStudioActions {
   navigateToLibrary(): boolean;
   navigateToPrompt(chatId: string): boolean;
   scrubPromptBoxOverlays(killClass: string): number;
+  getAvailableModels(): AvailableModelOption[];
   listAvailableModels(opts?: { signal?: AbortSignal }): Promise<AvailableModelOption[]>;
   switchModel(targetModelId: string, opts?: { signal?: AbortSignal }): Promise<boolean>;
+  switchModelByQuery(
+    target: { id: string; label: string },
+    opts?: { signal?: AbortSignal }
+  ): Promise<SwitchModelByQueryResult>;
   dismissQuotaModal(): Promise<boolean>;
   rerunLastTurn(opts?: RerunLastTurnOptions): Promise<boolean>;
   renameCurrentChat(

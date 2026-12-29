@@ -1,6 +1,12 @@
 import { clearChildren, h } from '../../core/ui/dom';
 import { getViewportSize } from '../../core/ui/position';
-import { CURSOR_TOKEN, normalizeTrigger, type PromptSnippet } from './logic';
+import {
+  CURSOR_TOKEN,
+  normalizeTrigger,
+  type PromptSnippet,
+  type SlashCommandEntry,
+  type SlashModelItem,
+} from './logic';
 
 export const PROMPT_SNIPPETS_CSS = `
 /* Floating Slash-Command Autocomplete Popover */
@@ -78,6 +84,87 @@ export const PROMPT_SNIPPETS_CSS = `
   font-size: 11px;
   font-weight: 600;
   flex-shrink: 0;
+}
+
+.aispp-snip-chip-action {
+  background: rgba(197, 138, 249, 0.16);
+  border-color: rgba(197, 138, 249, 0.42);
+  color: #d7aefb;
+}
+
+.aispp-snip-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.aispp-snip-badge-action {
+  margin-left: auto;
+  background: rgba(197, 138, 249, 0.14);
+  border: 1px solid rgba(197, 138, 249, 0.34);
+  color: #d7aefb;
+}
+
+.aispp-snip-badge-current {
+  background: rgba(129, 201, 149, 0.16);
+  border: 1px solid rgba(129, 201, 149, 0.4);
+  color: #81c995;
+}
+
+.aispp-snip-model-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.aispp-snip-model-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.aispp-snip-model-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--aispp-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aispp-snip-model-id {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--aispp-border-soft);
+  color: var(--aispp-muted);
+  font-family: var(--aispp-mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 185px;
+  flex-shrink: 0;
+}
+
+.aispp-snip-pop-empty {
+  padding: 10px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--aispp-muted);
 }
 
 .aispp-snip-pop-title {
@@ -357,17 +444,28 @@ function formatSingleLinePreview(content: string): string {
     .trim();
 }
 
+export type PopoverMode = 'command' | 'model';
+
 export interface SnippetPopoverCallbacks {
-  onSelect: (snippet: PromptSnippet) => void;
+  onSelectCommand: (entry: SlashCommandEntry) => void;
+  onSelectModel: (model: SlashModelItem) => void;
   onOpenManager: () => void;
 }
+
+const COMMAND_FOOTER_HINT = '↑↓ navigate · Tab/Enter insert · Esc dismiss';
+const MODEL_FOOTER_HINT = '↑↓ navigate · Tab/Enter switch model · Esc dismiss';
 
 export class SnippetAutocompletePopover {
   private readonly callbacks: SnippetPopoverCallbacks;
   private readonly rootEl: HTMLDivElement;
   private readonly listEl: HTMLDivElement;
-  private items: PromptSnippet[] = [];
+  private readonly footerHintEl: HTMLSpanElement;
+  private readonly manageBtn: HTMLButtonElement;
+  private mode: PopoverMode = 'command';
+  private commandItems: SlashCommandEntry[] = [];
+  private modelItems: SlashModelItem[] = [];
   private activeIndex = 0;
+  private lastRenderSig = '';
   private openState = false;
 
   constructor(callbacks: SnippetPopoverCallbacks) {
@@ -376,10 +474,12 @@ export class SnippetAutocompletePopover {
     this.listEl = h('div', {
       className: 'aispp-snip-pop-list',
       role: 'listbox',
-      'aria-label': 'Prompt snippets',
+      'aria-label': 'Slash commands and prompt snippets',
     });
 
-    const manageBtn = h(
+    this.footerHintEl = h('span', {}, COMMAND_FOOTER_HINT);
+
+    this.manageBtn = h(
       'button',
       {
         type: 'button',
@@ -398,8 +498,8 @@ export class SnippetAutocompletePopover {
     const footer = h(
       'div',
       { className: 'aispp-snip-pop-foot' },
-      h('span', {}, '↑↓ navigate · Tab/Enter insert · Esc dismiss'),
-      manageBtn
+      this.footerHintEl,
+      this.manageBtn
     );
 
     this.rootEl = h(
@@ -421,25 +521,75 @@ export class SnippetAutocompletePopover {
     return this.rootEl;
   }
 
+  getMode(): PopoverMode {
+    return this.mode;
+  }
+
   isOpen(): boolean {
     return this.openState;
   }
 
-  getActiveSnippet(): PromptSnippet | null {
-    return this.items[this.activeIndex] ?? null;
+  getActiveCommand(): SlashCommandEntry | null {
+    if (this.mode !== 'command') return null;
+    return this.commandItems[this.activeIndex] ?? null;
   }
 
-  show(snippets: readonly PromptSnippet[], anchorTextarea: HTMLTextAreaElement): void {
-    if (snippets.length === 0) {
+  getActiveModel(): SlashModelItem | null {
+    if (this.mode !== 'model') return null;
+    return this.modelItems[this.activeIndex] ?? null;
+  }
+
+  showCommands(entries: readonly SlashCommandEntry[], anchorTextarea: HTMLTextAreaElement): void {
+    if (entries.length === 0) {
       this.hide();
       return;
     }
 
-    this.items = [...snippets];
-    this.activeIndex = Math.min(this.activeIndex, this.items.length - 1);
-    if (this.activeIndex < 0) this.activeIndex = 0;
+    const sig = `cmd:${entries.map((e) => (e.kind === 'action' ? `a:${e.action.id}` : `s:${e.snippet.id}`)).join(',')}`;
+    if (this.mode !== 'command' || sig !== this.lastRenderSig) {
+      this.activeIndex = 0;
+    } else {
+      this.activeIndex = Math.max(0, Math.min(this.activeIndex, entries.length - 1));
+    }
 
-    this.renderItems();
+    this.mode = 'command';
+    this.lastRenderSig = sig;
+    this.commandItems = [...entries];
+    this.modelItems = [];
+
+    this.listEl.setAttribute('aria-label', 'Slash commands and prompt snippets');
+    this.footerHintEl.textContent = COMMAND_FOOTER_HINT;
+    this.manageBtn.hidden = false;
+
+    this.renderCommandItems();
+    this.openState = true;
+    this.rootEl.hidden = false;
+    this.reposition(anchorTextarea);
+  }
+
+  showModels(
+    models: readonly SlashModelItem[],
+    anchorTextarea: HTMLTextAreaElement
+  ): void {
+    const sig = `model:${models.map((m) => `${m.id}:${m.active ? '1' : '0'}`).join(',')}`;
+    if (this.mode !== 'model' || sig !== this.lastRenderSig) {
+      this.activeIndex = 0;
+    } else if (models.length > 0) {
+      this.activeIndex = Math.max(0, Math.min(this.activeIndex, models.length - 1));
+    } else {
+      this.activeIndex = 0;
+    }
+
+    this.mode = 'model';
+    this.lastRenderSig = sig;
+    this.commandItems = [];
+    this.modelItems = [...models];
+
+    this.listEl.setAttribute('aria-label', 'Switch AI Studio model');
+    this.footerHintEl.textContent = MODEL_FOOTER_HINT;
+    this.manageBtn.hidden = true;
+
+    this.renderModelItems();
     this.openState = true;
     this.rootEl.hidden = false;
     this.reposition(anchorTextarea);
@@ -449,12 +599,14 @@ export class SnippetAutocompletePopover {
     if (!this.openState) return;
     this.openState = false;
     this.rootEl.hidden = true;
-    this.items = [];
+    this.commandItems = [];
+    this.modelItems = [];
+    this.lastRenderSig = '';
     this.activeIndex = 0;
   }
 
   moveSelection(delta: number): void {
-    const count = this.items.length;
+    const count = this.mode === 'model' ? this.modelItems.length : this.commandItems.length;
     if (!this.openState || count === 0) return;
     this.activeIndex = ((this.activeIndex + delta) % count + count) % count;
 
@@ -491,10 +643,31 @@ export class SnippetAutocompletePopover {
     this.rootEl.style.top = `${Math.round(Math.max(pad, top))}px`;
   }
 
-  private renderItems(): void {
+  private renderCommandItems(): void {
     clearChildren(this.listEl);
-    this.items.forEach((snippet, idx) => {
+    this.commandItems.forEach((entry, idx) => {
       const isActive = idx === this.activeIndex;
+      const isAction = entry.kind === 'action';
+
+      const topRow = isAction
+        ? h(
+            'div',
+            { className: 'aispp-snip-pop-top' },
+            h('span', { className: 'aispp-snip-chip aispp-snip-chip-action' }, `/${entry.action.trigger}`),
+            h('span', { className: 'aispp-snip-pop-title' }, entry.action.title),
+            h('span', { className: 'aispp-snip-badge aispp-snip-badge-action' }, entry.action.badge)
+          )
+        : h(
+            'div',
+            { className: 'aispp-snip-pop-top' },
+            h('span', { className: 'aispp-snip-chip' }, `/${entry.snippet.trigger}`),
+            h('span', { className: 'aispp-snip-pop-title' }, entry.snippet.title)
+          );
+
+      const previewText = isAction
+        ? entry.action.description
+        : formatSingleLinePreview(entry.snippet.content);
+
       const btn = h(
         'button',
         {
@@ -502,7 +675,7 @@ export class SnippetAutocompletePopover {
           role: 'option',
           'aria-selected': String(isActive),
           className: `aispp-snip-pop-item${isActive ? ' is-active' : ''}`,
-          dataset: { idx: String(idx) },
+          dataset: { idx: String(idx), kind: entry.kind },
           onMousedown: (e: Event) => e.preventDefault(),
           onPointerenter: () => {
             if (this.activeIndex !== idx) {
@@ -513,16 +686,67 @@ export class SnippetAutocompletePopover {
           onClick: (e: Event) => {
             e.preventDefault();
             e.stopPropagation();
-            this.callbacks.onSelect(snippet);
+            this.callbacks.onSelectCommand(entry);
+          },
+        },
+        topRow,
+        h('div', { className: 'aispp-snip-pop-preview' }, previewText)
+      );
+      this.listEl.appendChild(btn);
+    });
+  }
+
+  private renderModelItems(): void {
+    clearChildren(this.listEl);
+    if (this.modelItems.length === 0) {
+      this.listEl.appendChild(
+        h('div', { className: 'aispp-snip-pop-empty', role: 'status' }, 'No matching models')
+      );
+      return;
+    }
+
+    this.modelItems.forEach((model, idx) => {
+      const isSelected = idx === this.activeIndex;
+      const rightChildren: HTMLElement[] = [
+        h('span', { className: 'aispp-snip-model-id' }, model.id),
+      ];
+      if (model.active) {
+        rightChildren.push(
+          h('span', { className: 'aispp-snip-badge aispp-snip-badge-current' }, 'Active')
+        );
+      }
+
+      const btn = h(
+        'button',
+        {
+          type: 'button',
+          role: 'option',
+          'aria-selected': String(isSelected),
+          className: `aispp-snip-pop-item${isSelected ? ' is-active' : ''}`,
+          dataset: { idx: String(idx), modelId: model.id },
+          onMousedown: (e: Event) => e.preventDefault(),
+          onPointerenter: () => {
+            if (this.activeIndex !== idx) {
+              this.activeIndex = idx;
+              this.moveSelection(0);
+            }
+          },
+          onClick: (e: Event) => {
+            e.preventDefault();
+            e.stopPropagation();
+            this.callbacks.onSelectModel(model);
           },
         },
         h(
           'div',
-          { className: 'aispp-snip-pop-top' },
-          h('span', { className: 'aispp-snip-chip' }, `/${snippet.trigger}`),
-          h('span', { className: 'aispp-snip-pop-title' }, snippet.title)
-        ),
-        h('div', { className: 'aispp-snip-pop-preview' }, formatSingleLinePreview(snippet.content))
+          { className: 'aispp-snip-model-row' },
+          h(
+            'div',
+            { className: 'aispp-snip-model-main' },
+            h('span', { className: 'aispp-snip-model-name' }, model.label)
+          ),
+          ...rightChildren
+        )
       );
       this.listEl.appendChild(btn);
     });

@@ -7,6 +7,9 @@ export {
   aistudioSelectors,
 };
 export {
+  BUILTIN_AI_STUDIO_MODELS,
+  clearObservedModelsCache,
+  getAvailableModels,
   getPromptInputElement,
   getSystemInstructionsInput,
   mountComposerMicButton,
@@ -16,6 +19,7 @@ export {
   removeSidebarPinnedSection,
   replacePromptRange,
   setSystemInstructionsValue,
+  switchModelByQuery,
 } from './actions';
 export {
   hydrateAndReadAllTurns,
@@ -24,6 +28,7 @@ export {
 } from './transcript';
 export {
   countTurnActionButtons,
+  findRunSettingsToggleButton,
   getChatTurnCount,
   getHeaderTokenCount,
   getHeaderTokenCounterStatus,
@@ -33,6 +38,7 @@ export {
   isLockoutRelatedMutation,
   isMutatingChatControl,
   isPromptBoxRelatedMutation,
+  isRunSettingsPanelCollapsed,
   isSidebarRelatedMutation,
   isStreamingContentMutation,
   readChatTitleFromDom,

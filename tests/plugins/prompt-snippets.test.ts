@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { aistudioAdapter, replacePromptRange } from '../../src/adapters/aistudio';
+import {
+  BUILTIN_AI_STUDIO_MODELS,
+  aistudioAdapter,
+  replacePromptRange,
+} from '../../src/adapters/aistudio';
 import { EventBus } from '../../src/core/event-bus';
 import { PluginManager } from '../../src/core/plugin-manager';
 import { StorageManager, type StorageBackend } from '../../src/core/storage';
@@ -8,9 +12,13 @@ import { plugin as promptSnippetsPlugin } from '../../src/plugins/prompt-snippet
 import {
   DEFAULT_SNIPPETS,
   detectSlashCommand,
+  detectSlashTrigger,
   expandSnippetContent,
+  filterSlashCommands,
+  filterSlashModels,
   filterSnippets,
   normalizeTrigger,
+  stripSlashRange,
   type PromptSnippet,
 } from '../../src/plugins/prompt-snippets/logic';
 
@@ -144,6 +152,145 @@ describe('Prompt Snippets pure logic', () => {
       'explain',
     ]);
   });
+
+  it('detectSlashTrigger parses command mode, /model argument mode, mid-prompt triggers, and rejects URLs', () => {
+    // Command / snippet mode
+    expect(detectSlashTrigger('/m', 2)).toEqual({
+      mode: 'command',
+      query: 'm',
+      start: 0,
+      end: 2,
+    });
+    expect(detectSlashTrigger('/model', 6)).toEqual({
+      mode: 'command',
+      query: 'model',
+      start: 0,
+      end: 6,
+    });
+
+    // Model argument mode (empty, filtered, multi-token, mid-prompt, after newline)
+    expect(detectSlashTrigger('/model ', 7)).toEqual({
+      mode: 'model',
+      command: 'model',
+      query: '',
+      start: 0,
+      end: 7,
+    });
+    expect(detectSlashTrigger('/model hel', 10)).toEqual({
+      mode: 'model',
+      command: 'model',
+      query: 'hel',
+      start: 0,
+      end: 10,
+    });
+    expect(detectSlashTrigger('/model 2.5 flash', 16)).toEqual({
+      mode: 'model',
+      command: 'model',
+      query: '2.5 flash',
+      start: 0,
+      end: 16,
+    });
+    expect(detectSlashTrigger('hello /model neon', 17)).toEqual({
+      mode: 'model',
+      command: 'model',
+      query: 'neon',
+      start: 6,
+      end: 17,
+    });
+    expect(detectSlashTrigger('explain this\n/model 3.8', 23)).toEqual({
+      mode: 'model',
+      command: 'model',
+      query: '3.8',
+      start: 13,
+      end: 23,
+    });
+
+    // Non-triggers: URLs, paths, newline breaks, other words
+    expect(detectSlashTrigger('https://a.com/model', 19)).toBeNull();
+    expect(detectSlashTrigger('https://a.com/model neon', 24)).toBeNull();
+    expect(detectSlashTrigger('path/to/model neon', 18)).toBeNull();
+    expect(detectSlashTrigger('/model\nhel', 10)).toBeNull();
+    expect(detectSlashTrigger('/models neon', 12)).toBeNull();
+  });
+
+  it('filterSlashCommands includes /model built-in action alongside snippets', () => {
+    const all = filterSlashCommands(DEFAULT_SNIPPETS, '');
+    expect(all[0]).toMatchObject({ kind: 'action', action: { trigger: 'model', badge: 'Action' } });
+    expect(all).toHaveLength(1 + DEFAULT_SNIPPETS.length);
+
+    const onlyModel = filterSlashCommands(DEFAULT_SNIPPETS, 'm');
+    expect(onlyModel).toHaveLength(1);
+    expect(onlyModel[0]).toMatchObject({ kind: 'action', action: { trigger: 'model' } });
+
+    const onlyBug = filterSlashCommands(DEFAULT_SNIPPETS, 'bug');
+    expect(onlyBug).toHaveLength(1);
+    expect(onlyBug[0]).toMatchObject({ kind: 'snippet', snippet: { trigger: 'bugfix' } });
+  });
+
+  it('filterSlashModels ranks fuzzy queries cleanly, flags active model, and handles no-match', () => {
+    const models = BUILTIN_AI_STUDIO_MODELS;
+
+    const hel = filterSlashModels(models, 'hel', 'gemini-4-neon');
+    expect(hel[0]?.id).toBe('gemini-helium');
+    expect(hel[0]?.active).toBe(false);
+
+    const neon = filterSlashModels(models, 'neon', 'gemini-4-neon');
+    expect(neon[0]?.id).toBe('gemini-4-neon');
+    expect(neon[0]?.active).toBe(true);
+
+    const hyd = filterSlashModels(models, 'hyd', 'unknown');
+    expect(hyd[0]?.id).toBe('gemini-4-hydrogen');
+
+    const car = filterSlashModels(models, 'car', 'unknown');
+    expect(car[0]?.id).toBe('gemini-4-carbon');
+
+    const flash38 = filterSlashModels(models, '3.8', 'unknown');
+    expect(flash38[0]?.id).toBe('gemini-3.8-flash');
+
+    const v25 = filterSlashModels(models, '2.5', 'gemini-2.5-flash');
+    expect(v25.map((m) => m.id)).toEqual([
+      'gemini-2.5-pro',
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+    ]);
+    expect(v25.find((m) => m.id === 'gemini-2.5-flash')?.active).toBe(true);
+    expect(v25.find((m) => m.id === 'gemini-2.5-pro')?.active).toBe(false);
+
+    const multi = filterSlashModels(models, '2.5 flash', 'unknown');
+    expect(multi[0]?.id).toBe('gemini-2.5-flash');
+
+    // Empty query returns full list with active model clearly flagged (including alias normalization)
+    const empty = filterSlashModels(models, '', 'gemini-neon');
+    expect(empty.length).toBe(models.length);
+    expect(empty.filter((m) => m.active).map((m) => m.id)).toEqual(['gemini-4-neon']);
+
+    // No match returns []
+    expect(filterSlashModels(models, 'zzz-nonexistent', 'gemini-4-neon')).toEqual([]);
+  });
+
+  it('stripSlashRange removes only the matched span, cleans stray spaces, and computes exact caret', () => {
+    expect(stripSlashRange('/model hel', 0, 10)).toEqual({ text: '', caret: 0 });
+    expect(stripSlashRange('explain this /model hel', 13, 23)).toEqual({
+      text: 'explain this',
+      caret: 12,
+    });
+    expect(stripSlashRange('explain /model hel this', 8, 18)).toEqual({
+      text: 'explain this',
+      caret: 8,
+    });
+    expect(stripSlashRange('/model hel explain this', 0, 10)).toEqual({
+      text: 'explain this',
+      caret: 0,
+    });
+    expect(stripSlashRange('line 1\n/model hel', 7, 17)).toEqual({
+      text: 'line 1\n',
+      caret: 7,
+    });
+    expect(stripSlashRange('line 1 /model hel\nline 2', 7, 17)).toEqual({
+      text: 'line 1\nline 2',
+      caret: 6,
+    });
+  });
 });
 
 describe('Adapter replacePromptRange & Prompt Snippets integration', () => {
@@ -253,5 +400,140 @@ describe('Adapter replacePromptRange & Prompt Snippets integration', () => {
     expect(ui.panels.size).toBe(0);
     expect(ui.dialogs.size).toBe(0);
     expect(ui.quickActions.size).toBe(0);
+  });
+
+  it('expands /model into model picker without closing popup, switches model on Enter/Tab, and handles no-match', async () => {
+    const ta = mountPromptTextarea();
+    const bus = new EventBus();
+    const storage = new StorageManager(createMemoryBackend());
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+
+    const switchSpy = vi.fn(async (target: { id: string; label: string }) => ({
+      ok: true,
+      modelLabel: target.label,
+      alreadyActive: target.id === 'gemini-4-neon',
+    }));
+
+    const adapter = {
+      selectors: {
+        ...aistudioAdapter.selectors,
+        readModelForMeter: vi.fn(() => 'gemini-4-neon'),
+      },
+      actions: {
+        ...aistudioAdapter.actions,
+        getAvailableModels: vi.fn(() => [...BUILTIN_AI_STUDIO_MODELS]),
+        switchModelByQuery: switchSpy,
+      },
+    };
+
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter });
+    manager.register(promptSnippetsPlugin);
+    await manager.boot();
+
+    const popover = ui.panels.get('prompt-snippets:snippet-popover');
+    expect(popover).toBeDefined();
+
+    // 1. Type "/m" -> shows /model with Action badge
+    ta.value = '/m';
+    ta.selectionStart = 2;
+    ta.selectionEnd = 2;
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+
+    expect(popover?.hidden).toBe(false);
+    expect(popover?.textContent).toContain('/model');
+    expect(popover?.textContent).toContain('Action');
+
+    // 2. Press Tab on /model -> expands to "/model " and stays open in Model Picker mode
+    const expandEv = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+      cancelable: true,
+    });
+    ta.dispatchEvent(expandEv);
+
+    expect(expandEv.defaultPrevented).toBe(true);
+    expect(ta.value).toBe('/model ');
+    expect(ta.selectionStart).toBe(7);
+    expect(popover?.hidden).toBe(false);
+    expect(popover?.textContent).toContain('Gemini 4 Neon');
+    expect(popover?.textContent).toContain('Active');
+    expect(popover?.textContent).toContain('switch model');
+
+    // 3. Type "hel" mid-prompt -> filters to Gemini Helium; Enter strips token & calls switchModelByQuery
+    ta.value = 'explain this /model hel';
+    ta.selectionStart = ta.value.length;
+    ta.selectionEnd = ta.value.length;
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+
+    expect(popover?.hidden).toBe(false);
+    expect(popover?.textContent).toContain('Gemini Helium');
+    expect(popover?.textContent).toContain('gemini-helium');
+
+    const selectEv = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+    ta.dispatchEvent(selectEv);
+
+    expect(selectEv.defaultPrevented).toBe(true);
+    expect(popover?.hidden).toBe(true);
+    expect(ta.value).toBe('explain this');
+    expect(ta.selectionStart).toBe(12);
+
+    // Wait for async switchModelByQuery microtask
+    await vi.waitFor(() => {
+      expect(switchSpy).toHaveBeenCalledWith({
+        id: 'gemini-helium',
+        label: 'Gemini Helium',
+      });
+      expect(ui.toast).toHaveBeenCalledWith(
+        'Switched to Gemini Helium',
+        expect.objectContaining({ level: 'info' })
+      );
+    });
+
+    // 4. Selecting already-active model displays "Already using ..." toast
+    ta.value = '/model neon';
+    ta.selectionStart = ta.value.length;
+    ta.selectionEnd = ta.value.length;
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const alreadyEv = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+      cancelable: true,
+    });
+    ta.dispatchEvent(alreadyEv);
+
+    expect(alreadyEv.defaultPrevented).toBe(true);
+    expect(ta.value).toBe('');
+    await vi.waitFor(() => {
+      expect(ui.toast).toHaveBeenCalledWith(
+        'Already using Gemini 4 Neon',
+        expect.objectContaining({ level: 'info' })
+      );
+    });
+
+    // 5. No-match query keeps popup open with "No matching models" and blocks Enter submission
+    ta.value = '/model zzznotarealmodel';
+    ta.selectionStart = ta.value.length;
+    ta.selectionEnd = ta.value.length;
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+
+    expect(popover?.hidden).toBe(false);
+    expect(popover?.textContent).toContain('No matching models');
+
+    const blockedEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+    ta.dispatchEvent(blockedEnter);
+    expect(blockedEnter.defaultPrevented).toBe(true);
   });
 });
