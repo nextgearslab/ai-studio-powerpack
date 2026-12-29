@@ -28,6 +28,9 @@ export {
 } from './transcript';
 export {
   countTurnActionButtons,
+  findModelCarouselRows,
+  findModelDrawerSearchInput,
+  findModelSelectionDrawer,
   findRunSettingsToggleButton,
   getChatTurnCount,
   getHeaderTokenCount,
@@ -36,12 +39,15 @@ export {
   getUnsentPromptText,
   hasCompletedModelTurnFooter,
   isLockoutRelatedMutation,
+  isModelSelectionDrawerOpen,
   isMutatingChatControl,
   isPromptBoxRelatedMutation,
   isRunSettingsPanelCollapsed,
   isSidebarRelatedMutation,
   isStreamingContentMutation,
+  readCarouselRowModelInfo,
   readChatTitleFromDom,
+  stripModelBadgeText,
 } from './selectors';
 export {
   LIBRARY_BADGES_ATTR,

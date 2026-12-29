@@ -36,6 +36,10 @@ import {
   findChatTitleEditButton,
   findLeftSidebar,
   findLockoutAlertSignals,
+  findModelCarouselRows,
+  findModelDrawerCloseButton,
+  findModelDrawerSearchInput,
+  findModelSelectionDrawer,
   findModelSelectorControl,
   findModelTurnActionBar,
   findModelTurns,
@@ -60,13 +64,16 @@ import {
   hasCompletedModelTurnFooter,
   inspectTurnError,
   isGenerating,
+  isModelSelectionDrawerOpen,
   isNewChatPath,
   isRunSettingsPanelCollapsed,
   isStreamingContentMutation,
   normalizeModelId,
   readActiveModelLabel,
+  readCarouselRowModelInfo,
   readModelForMeter,
   readThinkingLevel,
+  stripModelBadgeText,
 } from './selectors';
 import type {
   AiStudioActions,
@@ -1437,6 +1444,11 @@ export const BUILTIN_AI_STUDIO_MODELS: readonly AvailableModelOption[] = [
     aliases: ['omni', '1.2', 'omni-1.2', 'omni-flash'],
   },
   {
+    id: 'gemini-decision-2',
+    label: 'Gemini Decision 2',
+    aliases: ['decision', 'decision-2', 'gemini-decision'],
+  },
+  {
     id: 'gemini-2.5-pro',
     label: 'Gemini 2.5 Pro',
     aliases: ['2.5-pro', '2.5', 'pro'],
@@ -1474,7 +1486,7 @@ function formatFallbackModelLabel(id: string): string {
 
 function resolveModelDisplayLabel(id: string, candidateLabel?: string | null): string {
   const builtin = BUILTIN_MODELS_BY_ID.get(id);
-  const trimmed = (candidateLabel || '').replace(/\s+/g, ' ').trim();
+  const trimmed = stripModelBadgeText(candidateLabel || '');
   if (
     trimmed &&
     trimmed.length <= 64 &&
@@ -1504,17 +1516,24 @@ function recordObservedModel(opt: AvailableModelOption): AvailableModelOption | 
   return merged;
 }
 
-const MODEL_OPTION_SELECTOR = [
+const LEGACY_MODEL_OPTION_SELECTOR = [
   '.cdk-overlay-container mat-option',
   '.cdk-overlay-container [role="option"]',
   '.cdk-overlay-container [role="menuitem"]',
-  '.cdk-overlay-container ms-model-carousel-row',
   '.cdk-overlay-container button.model-option',
   '.cdk-overlay-container [class*="model-option"]',
   '.cdk-overlay-container [class*="model-card"]',
   '.cdk-overlay-container [data-model-id]',
   'mat-option[data-model-id]',
 ].join(', ');
+
+interface LiveModelOptionCandidate {
+  id: string;
+  label: string;
+  clickTarget: HTMLElement;
+  rowEl: HTMLElement;
+  isCarouselRow: boolean;
+}
 
 function readOptionModelInfo(el: HTMLElement): AvailableModelOption | null {
   if (el.closest('#aispp-shadow-host, [data-aispp-root="1"]')) return null;
@@ -1532,32 +1551,66 @@ function readOptionModelInfo(el: HTMLElement): AvailableModelOption | null {
   const titleNode = el.querySelector<HTMLElement>(
     '.title, .model-title, [class*="model-name"], h3, h4, strong'
   );
-  const titleTxt = titleNode ? (titleNode.textContent || '').replace(/\s+/g, ' ').trim() : '';
+  const titleTxt = titleNode ? stripModelBadgeText(titleNode.textContent || '') : '';
 
   const firstLine =
     titleTxt ||
-    (el.textContent || '')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find(Boolean) ||
+    stripModelBadgeText(
+      (el.textContent || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find(Boolean) || ''
+    ) ||
     id;
   const label = firstLine.length <= 64 ? firstLine : resolveModelDisplayLabel(id, firstLine);
   return { id, label };
 }
 
-function queryOverlayModelOptionElements(): HTMLElement[] {
-  const raw = Array.from(document.querySelectorAll<HTMLElement>(MODEL_OPTION_SELECTOR)).filter(
-    (el) => !el.closest('#aispp-shadow-host, [data-aispp-root="1"]')
+function queryLiveModelOptionCandidates(): LiveModelOptionCandidate[] {
+  // Primary path: AI Studio's live `ms-model-carousel.in-model-selector` drawer rows -> `button.content-button`
+  const carouselRows = findModelCarouselRows();
+  if (carouselRows.length > 0) {
+    const out: LiveModelOptionCandidate[] = [];
+    for (const row of carouselRows) {
+      const info = readCarouselRowModelInfo(row);
+      if (info) {
+        out.push({
+          id: info.id,
+          label: info.label,
+          clickTarget: info.clickTarget,
+          rowEl: info.rowEl,
+          isCarouselRow: true,
+        });
+      }
+    }
+    if (out.length > 0) return out;
+  }
+
+  // Fallback path: legacy `.cdk-overlay-container` `[role="option"]` / `mat-option` markup
+  const raw = Array.from(document.querySelectorAll<HTMLElement>(LEGACY_MODEL_OPTION_SELECTOR)).filter(
+    (el) => !el.closest('#aispp-shadow-host, [data-aispp-root="1"]') && !el.closest('ms-model-carousel')
   );
-  // Prefer innermost matching nodes when containers and buttons both match
-  return raw.filter((el) => !raw.some((other) => other !== el && el.contains(other)));
+  const innermost = raw.filter((el) => !raw.some((other) => other !== el && el.contains(other)));
+  const legacy: LiveModelOptionCandidate[] = [];
+  for (const el of innermost) {
+    const info = readOptionModelInfo(el);
+    if (info) {
+      legacy.push({
+        id: info.id,
+        label: info.label,
+        clickTarget: el,
+        rowEl: el,
+        isCarouselRow: false,
+      });
+    }
+  }
+  return legacy;
 }
 
 function observeCurrentlyRenderedModels(): void {
-  const overlayEls = queryOverlayModelOptionElements();
-  for (const el of overlayEls) {
-    const info = readOptionModelInfo(el);
-    if (info) recordObservedModel(info);
+  const candidates = queryLiveModelOptionCandidates();
+  for (const c of candidates) {
+    recordObservedModel({ id: c.id, label: c.label });
   }
 
   const ctrl = findModelSelectorControl();
@@ -1625,7 +1678,20 @@ export function getAvailableModels(): AvailableModelOption[] {
 }
 
 function closeOverlayMenuCleanly(ctrl?: HTMLElement | null): void {
+  const drawer = findModelSelectionDrawer();
+  if (drawer) {
+    drawer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  }
   document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+
+  if (isModelSelectionDrawerOpen()) {
+    const closeBtn = findModelDrawerCloseButton();
+    if (closeBtn) {
+      closeBtn.click();
+      return;
+    }
+  }
+
   const backdrop = document.querySelector<HTMLElement>('.cdk-overlay-backdrop-showing, .cdk-overlay-backdrop');
   if (backdrop) {
     backdrop.click();
@@ -1664,29 +1730,26 @@ export async function listAvailableModels(
     return dedupe(out);
   }
 
-  const alreadyOpen = queryOverlayModelOptionElements();
+  const alreadyOpen = queryLiveModelOptionCandidates();
   let openedByUs = false;
-  let optionEls = alreadyOpen;
+  let candidates = alreadyOpen;
 
-  if (optionEls.length === 0) {
+  if (candidates.length === 0) {
     ctrl.click();
     openedByUs = true;
     const start = Date.now();
-    while (Date.now() - start < 1200) {
+    while (Date.now() - start < 1500) {
       if (signal?.aborted) break;
-      optionEls = queryOverlayModelOptionElements();
-      if (optionEls.length > 0) break;
+      candidates = queryLiveModelOptionCandidates();
+      if (candidates.length > 0) break;
       await sleep(75, signal);
     }
   }
 
   const found: AvailableModelOption[] = [];
-  for (const el of optionEls) {
-    const info = readOptionModelInfo(el);
-    if (info) {
-      recordObservedModel(info);
-      found.push(info);
-    }
+  for (const c of candidates) {
+    const recorded = recordObservedModel({ id: c.id, label: c.label });
+    found.push(recorded ?? { id: c.id, label: c.label });
   }
 
   if (openedByUs) {
@@ -1695,6 +1758,110 @@ export async function listAvailableModels(
   }
 
   return dedupe(found);
+}
+
+function isTargetModelCurrentlyActive(targetId: string, targetLabel?: string | null): boolean {
+  const currentId = readModelForMeter('unknown');
+  if (currentId !== 'unknown' && currentId === targetId) {
+    return true;
+  }
+  const activeLabelRaw = readActiveModelLabel();
+  if (!activeLabelRaw) return false;
+
+  const cleanActive = stripModelBadgeText(activeLabelRaw);
+  const cleanActiveLower = cleanActive.toLowerCase();
+  if (normalizeModelId(cleanActive) === targetId) {
+    return true;
+  }
+  const parsedFromLabel = extractModelIdFromText(activeLabelRaw);
+  if (parsedFromLabel && parsedFromLabel === targetId) {
+    return true;
+  }
+  const cleanTargetLabel = stripModelBadgeText(
+    targetLabel || BUILTIN_MODELS_BY_ID.get(targetId)?.label || ''
+  ).toLowerCase();
+  if (cleanTargetLabel && cleanActiveLower === cleanTargetLabel) {
+    return true;
+  }
+  return false;
+}
+
+function findMatchingModelCandidate(
+  candidates: readonly LiveModelOptionCandidate[],
+  targetId: string,
+  targetLabel?: string | null
+): LiveModelOptionCandidate | null {
+  // Pass 1: Exact normalized model ID match against span.model-subtitle / extracted ID
+  const byId = candidates.find((c) => normalizeModelId(c.id) === targetId);
+  if (byId) return byId;
+
+  // Pass 2: Normalized display label match (stripping badges like "• New" / "Paid")
+  const cleanTargetLabel = stripModelBadgeText(
+    targetLabel || BUILTIN_MODELS_BY_ID.get(targetId)?.label || ''
+  ).toLowerCase();
+  if (cleanTargetLabel) {
+    const byLabel = candidates.find((c) => {
+      const cleanCand = stripModelBadgeText(c.label).toLowerCase();
+      return cleanCand === cleanTargetLabel || normalizeModelId(cleanCand) === targetId;
+    });
+    if (byLabel) return byLabel;
+  }
+
+  // Pass 3: Alias / substring fallback
+  const builtin = BUILTIN_MODELS_BY_ID.get(targetId);
+  const aliases = (builtin?.aliases ?? []).map((a) => a.toLowerCase());
+  const spacedId = targetId.replace(/-/g, ' ');
+  return (
+    candidates.find((c) => {
+      const candId = c.id.toLowerCase();
+      const candLabel = stripModelBadgeText(c.label).toLowerCase();
+      const rowTxt = (c.clickTarget.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (candId.includes(targetId) || candLabel.includes(spacedId) || rowTxt.includes(targetId)) {
+        return true;
+      }
+      if (cleanTargetLabel && (candLabel.includes(cleanTargetLabel) || rowTxt.includes(cleanTargetLabel))) {
+        return true;
+      }
+      return aliases.some(
+        (alias) => alias.length >= 4 && (candId === alias || candLabel === alias)
+      );
+    }) ?? null
+  );
+}
+
+async function searchDrawerForCandidate(
+  targetId: string,
+  targetLabel: string | undefined,
+  signal?: AbortSignal
+): Promise<LiveModelOptionCandidate | null> {
+  const searchInput = findModelDrawerSearchInput();
+  if (!searchInput) return null;
+
+  const cleanLabel = stripModelBadgeText(targetLabel || '');
+  const queries: string[] = [targetId];
+  if (cleanLabel && cleanLabel.toLowerCase() !== targetId.toLowerCase()) {
+    queries.push(cleanLabel);
+  }
+
+  for (const query of queries) {
+    if (signal?.aborted) return null;
+    writeInputValueSync(searchInput, query);
+
+    const waitMs = query === targetId ? 900 : 700;
+    const waitStart = Date.now();
+    while (Date.now() - waitStart < waitMs) {
+      if (signal?.aborted) return null;
+      const candidates = queryLiveModelOptionCandidates();
+      for (const c of candidates) {
+        recordObservedModel({ id: c.id, label: c.label });
+      }
+      const match = findMatchingModelCandidate(candidates, targetId, targetLabel);
+      if (match) return match;
+      await sleep(50, signal);
+    }
+  }
+
+  return null;
 }
 
 async function switchModelDetailed(
@@ -1715,7 +1882,7 @@ async function switchModelDetailed(
     return { ok: false, reason: 'Cancelled' };
   }
 
-  if (readModelForMeter('unknown') === target) {
+  if (isTargetModelCurrentlyActive(target, opts.targetLabel)) {
     return {
       ok: true,
       alreadyActive: true,
@@ -1728,113 +1895,144 @@ async function switchModelDetailed(
     return { ok: false, reason: 'Model selector not found on this page' };
   }
 
-  const targetLabelLower = (opts.targetLabel || '').trim().toLowerCase();
-  const matchesTarget = (opt: AvailableModelOption | null, el: HTMLElement): boolean => {
-    if (opt && opt.id === target) return true;
-    const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-    const spaced = target.replace(/-/g, ' ');
-    if (txt.includes(target) || txt.includes(spaced)) return true;
-    if (targetLabelLower && txt.includes(targetLabelLower)) return true;
-    return false;
-  };
-
   if (ctrl.tagName === 'SELECT') {
     const sel = ctrl as HTMLSelectElement;
-    let matchOpt: HTMLOptionElement | null = null;
-    let matchInfo: AvailableModelOption | null = null;
+    const selectCandidates: LiveModelOptionCandidate[] = [];
     for (const o of Array.from(sel.options)) {
       const info = readOptionModelInfo(o);
-      if (info) recordObservedModel(info);
-      if (!matchOpt && matchesTarget(info, o)) {
-        matchOpt = o;
-        matchInfo = info;
+      if (info) {
+        recordObservedModel(info);
+        selectCandidates.push({
+          id: info.id,
+          label: info.label,
+          clickTarget: o,
+          rowEl: o,
+          isCarouselRow: false,
+        });
       }
     }
-    if (!matchOpt) {
+    const match = findMatchingModelCandidate(selectCandidates, target, opts.targetLabel);
+    if (!match) {
       return { ok: false, reason: 'Model not available in AI Studio selector' };
     }
-    sel.value = matchOpt.value;
+    const optEl = match.clickTarget as HTMLOptionElement;
+    sel.value = optEl.value;
     sel.dispatchEvent(new Event('input', { bubbles: true }));
     sel.dispatchEvent(new Event('change', { bubbles: true }));
     await sleep(100, signal);
-    const verified = readModelForMeter('unknown') === target || sel.value === matchOpt.value;
+    const verified = isTargetModelCurrentlyActive(target, match.label) || sel.value === optEl.value;
     return verified
       ? {
           ok: true,
-          matchedLabel: resolveModelDisplayLabel(target, matchInfo?.label ?? opts.targetLabel),
+          matchedLabel: resolveModelDisplayLabel(target, match.label || opts.targetLabel),
         }
       : { ok: false, reason: 'Model switch did not take effect' };
   }
 
-  const prevLabel = readActiveModelLabel();
-  let optionEls = queryOverlayModelOptionElements();
-  if (optionEls.length === 0) {
+  let openedByUs = false;
+  let candidates = queryLiveModelOptionCandidates();
+  if (candidates.length === 0) {
     ctrl.click();
+    openedByUs = true;
     const start = Date.now();
-    while (Date.now() - start < 1500) {
+    let drawerWithSearchSince: number | null = null;
+    while (Date.now() - start < 1800) {
       if (signal?.aborted) {
         closeOverlayMenuCleanly(ctrl);
         return { ok: false, reason: 'Cancelled' };
       }
-      optionEls = queryOverlayModelOptionElements();
-      if (optionEls.length > 0) break;
-      await sleep(75, signal);
+      candidates = queryLiveModelOptionCandidates();
+      if (candidates.length > 0) break;
+      if (isModelSelectionDrawerOpen() && findModelDrawerSearchInput()) {
+        if (drawerWithSearchSince === null) {
+          drawerWithSearchSince = Date.now();
+        } else if (Date.now() - drawerWithSearchSince >= 250) {
+          break;
+        }
+      }
+      await sleep(60, signal);
     }
   }
 
-  if (optionEls.length === 0) {
-    closeOverlayMenuCleanly(ctrl);
-    return { ok: false, reason: 'Model picker dropdown did not open' };
+  if (candidates.length === 0 && !isModelSelectionDrawerOpen()) {
+    if (openedByUs) closeOverlayMenuCleanly(ctrl);
+    return { ok: false, reason: 'Model picker drawer did not open' };
   }
 
-  let matchEl: HTMLElement | null = null;
-  let matchInfo: AvailableModelOption | null = null;
-  for (const el of optionEls) {
-    const info = readOptionModelInfo(el);
-    if (info) recordObservedModel(info);
-    if (!matchEl && matchesTarget(info, el)) {
-      matchEl = el;
-      matchInfo = info;
+  for (const c of candidates) {
+    recordObservedModel({ id: c.id, label: c.label });
+  }
+
+  // Fast path: target is already present in the rendered list
+  let match = findMatchingModelCandidate(candidates, target, opts.targetLabel);
+
+  // Search-input fallback: type target model ID/label into drawer search box when not visible on current tab
+  if (!match) {
+    match = await searchDrawerForCandidate(target, opts.targetLabel, signal);
+  }
+
+  if (!match) {
+    if (openedByUs || isModelSelectionDrawerOpen()) {
+      closeOverlayMenuCleanly(ctrl);
     }
-  }
-
-  if (!matchEl) {
-    closeOverlayMenuCleanly(ctrl);
     return { ok: false, reason: 'Model is not available in AI Studio’s current list' };
   }
 
-  matchEl.click();
-
-  const verifyStart = Date.now();
-  while (Date.now() - verifyStart < 1500) {
-    if (signal?.aborted) return { ok: false, reason: 'Cancelled' };
-    const currentId = readModelForMeter('unknown');
-    if (currentId === target) {
-      return {
-        ok: true,
-        matchedLabel: resolveModelDisplayLabel(target, matchInfo?.label ?? opts.targetLabel),
-      };
+  // Scroll the exact `button.content-button` (or legacy option) into view and click cleanly
+  if (typeof match.clickTarget.scrollIntoView === 'function') {
+    try {
+      match.clickTarget.scrollIntoView({ block: 'nearest' });
+    } catch {
+      // Ignore in environments without scrollIntoView options support
     }
-    const nextLabel = readActiveModelLabel();
-    if (nextLabel && nextLabel !== prevLabel) {
-      const parsedNext = extractModelIdFromText(nextLabel);
-      if (parsedNext === target) {
+  }
+  match.clickTarget.click();
+
+  const resolvedTargetLabel = resolveModelDisplayLabel(target, match.label || opts.targetLabel);
+  const verifyStart = Date.now();
+  let matchedDomSince: number | null = null;
+
+  while (Date.now() - verifyStart < 2000) {
+    if (signal?.aborted) return { ok: false, reason: 'Cancelled' };
+
+    const domMatched = isTargetModelCurrentlyActive(target, match.label || opts.targetLabel);
+    const drawerOpen = isModelSelectionDrawerOpen();
+
+    if (domMatched) {
+      if (!drawerOpen) {
         return {
           ok: true,
-          matchedLabel: resolveModelDisplayLabel(target, matchInfo?.label ?? nextLabel),
+          matchedLabel: resolvedTargetLabel,
+        };
+      }
+      if (matchedDomSince === null) {
+        matchedDomSince = Date.now();
+      } else if (Date.now() - matchedDomSince >= 350) {
+        closeOverlayMenuCleanly(ctrl);
+        return {
+          ok: true,
+          matchedLabel: resolvedTargetLabel,
         };
       }
     }
-    await sleep(80, signal);
+
+    await sleep(60, signal);
   }
 
-  const finalMatched = readModelForMeter('unknown') === target;
-  return finalMatched
-    ? {
-        ok: true,
-        matchedLabel: resolveModelDisplayLabel(target, matchInfo?.label ?? opts.targetLabel),
-      }
-    : { ok: false, reason: 'Timed out waiting for AI Studio to switch model' };
+  if (isTargetModelCurrentlyActive(target, match.label || opts.targetLabel)) {
+    if (isModelSelectionDrawerOpen()) {
+      closeOverlayMenuCleanly(ctrl);
+    }
+    return {
+      ok: true,
+      matchedLabel: resolvedTargetLabel,
+    };
+  }
+
+  if (openedByUs || isModelSelectionDrawerOpen()) {
+    closeOverlayMenuCleanly(ctrl);
+  }
+  return { ok: false, reason: 'Timed out waiting for AI Studio to switch model' };
 }
 
 export async function switchModel(
@@ -1867,8 +2065,7 @@ export async function switchModelByQuery(
   const fallbackLabel = resolveModelDisplayLabel(targetId, target?.label);
 
   // Fast path: already using this model
-  const activeBefore = readModelForMeter('unknown');
-  if (activeBefore !== 'unknown' && activeBefore === targetId) {
+  if (isTargetModelCurrentlyActive(targetId, target?.label)) {
     focusPromptComposer();
     return {
       ok: true,
@@ -1906,8 +2103,7 @@ export async function switchModelByQuery(
       return { ok: false, reason: 'Cancelled' };
     }
 
-    const activeNow = readModelForMeter('unknown');
-    if (activeNow !== 'unknown' && activeNow === targetId) {
+    if (isTargetModelCurrentlyActive(targetId, target?.label)) {
       return {
         ok: true,
         modelLabel: fallbackLabel,

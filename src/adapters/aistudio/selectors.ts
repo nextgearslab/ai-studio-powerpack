@@ -1471,13 +1471,38 @@ export function detectPlanFromDom(): 'FREE' | 'PRO' | 'ULTRA' | null {
 }
 
 const CANONICAL_MODEL_SLUG_EXACT_RE =
-  /^(?:gemini|gemma|learnlm|imagen|veo)-(?:[0-9][0-9a-z._-]*|(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|live|carbon|neon|argon|hydrogen|helium)[0-9a-z._-]*)$/i;
+  /^(?:gemini|gemma|learnlm|imagen|veo)-(?:[0-9][0-9a-z._-]*|(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|live|carbon|neon|argon|hydrogen|helium|decision|omni)[0-9a-z._-]*)$/i;
 
 const CANONICAL_MODEL_SLUG_INLINE_RE =
-  /\b((?:gemini|gemma|learnlm|imagen|veo)-(?:[0-9][0-9a-z._-]*|(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|live|carbon|neon|argon|hydrogen|helium)[0-9a-z._-]*))\b/i;
+  /\b((?:gemini|gemma|learnlm|imagen|veo)-(?:[0-9][0-9a-z._-]*|(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|live|carbon|neon|argon|hydrogen|helium|decision|omni)[0-9a-z._-]*))\b/i;
+
+const MODEL_BADGE_EXACT_RE =
+  /^(?:[•·|–—-]\s*)?(?:new|paid|preview|free|beta|deprecated|legacy|updated|popular|recommended)(?:\s*[•·|–—-])?$/i;
+
+const MODEL_BADGE_TRAILING_RE =
+  /(?:\s*[•·|]\s*(?:new|paid|preview|free|beta|deprecated|legacy|updated|popular|recommended)\b|\s+(?:new|paid)\b)+\s*$/i;
+
+/**
+ * Strips optional badge pills/bullets (e.g. `• New`, `• Paid`, `Preview`) from a model
+ * display label and normalizes whitespace.
+ */
+export function stripModelBadgeText(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  let cleaned = raw.replace(/\s+/g, ' ').trim();
+  let prev = '';
+  while (cleaned !== prev) {
+    prev = cleaned;
+    cleaned = cleaned
+      .replace(MODEL_BADGE_TRAILING_RE, '')
+      .replace(/\s*[•·]\s*$/g, '')
+      .trim();
+  }
+  return cleaned;
+}
 
 function collectElementTextChunks(root: Element): string[] {
   const chunks: string[] = [];
+  const rootInsideCarousel = Boolean(root.closest('ms-model-carousel'));
   const walk = (node: Node): void => {
     if (node.nodeType === Node.TEXT_NODE) {
       const t = (node.textContent || '').trim();
@@ -1488,6 +1513,7 @@ function collectElementTextChunks(root: Element): string[] {
     const el = node as Element;
     if (el.tagName === 'STYLE' || el.tagName === 'SCRIPT' || el.tagName === 'SVG') return;
     if (isOwnUiNode(el)) return;
+    if (!rootInsideCarousel && el.tagName === 'MS-MODEL-CAROUSEL') return;
     for (const child of el.childNodes) {
       walk(child);
     }
@@ -1498,6 +1524,19 @@ function collectElementTextChunks(root: Element): string[] {
 
 export function extractCanonicalSlugFromElement(el: Element | null): string | null {
   if (!el || isOwnUiNode(el)) return null;
+
+  // Pass 0: Prefer explicit model subtitle elements (e.g. `span.model-subtitle`, `.subtitle`)
+  const rootInsideCarousel = Boolean(el.closest('ms-model-carousel'));
+  const subtitleEls = el.querySelectorAll('span.model-subtitle, .model-subtitle, .subtitle');
+  for (const subEl of subtitleEls) {
+    if (isOwnUiNode(subEl)) continue;
+    if (!rootInsideCarousel && subEl.closest('ms-model-carousel')) continue;
+    const subTxt = (subEl.textContent || '').trim();
+    if (subTxt && /^[a-z0-9][a-z0-9._/-]*$/i.test(subTxt) && subTxt.includes('-')) {
+      return normalizeModelId(subTxt);
+    }
+  }
+
   const chunks = collectElementTextChunks(el);
   if (chunks.length === 0) return null;
 
@@ -1541,7 +1580,7 @@ export function extractModelIdFromText(txt: string): string | null {
   }
 
   const dispMatch = txt.match(
-    /\bgemini(?:\s+[0-9]+(?:\.[0-9]+)?)?(?:\s+(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|carbon|neon|argon|hydrogen|helium|[0-9]{2,4}))+/i
+    /\bgemini(?:\s+[0-9]+(?:\.[0-9]+)?)?(?:\s+(?:flash-lite|flash|pro|ultra|lite|nano|exp|preview|thinking|experimental|carbon|neon|argon|hydrogen|helium|decision|omni|[0-9]+(?:\.[0-9]+)?))+/i
   );
   if (dispMatch) {
     return normalizeModelId(dispMatch[0].replace(/\s+/g, '-'));
@@ -1585,18 +1624,18 @@ export function findModelSelectorControl(): HTMLElement | null {
   for (const sel of interactiveSelectors) {
     const nodes = document.querySelectorAll<HTMLElement>(sel);
     for (const node of nodes) {
-      if (isOwnUiNode(node)) continue;
+      if (isOwnUiNode(node) || node.closest('ms-model-carousel')) continue;
       return node;
     }
   }
 
   for (const sel of MODEL_SELECTOR_CANDIDATES) {
     const node = document.querySelector<HTMLElement>(sel);
-    if (!node || isOwnUiNode(node)) continue;
+    if (!node || isOwnUiNode(node) || node.closest('ms-model-carousel')) continue;
     const inner = node.querySelector<HTMLElement>(
       'button, select, mat-select, [role="combobox"], [role="button"]'
     );
-    if (inner && !isOwnUiNode(inner)) return inner;
+    if (inner && !isOwnUiNode(inner) && !inner.closest('ms-model-carousel')) return inner;
     if (sel !== 'ms-run-settings') return node;
   }
 
@@ -1606,12 +1645,55 @@ export function findModelSelectorControl(): HTMLElement | null {
       'button, select, mat-select, [role="combobox"], [role="button"]'
     );
     for (const el of candidates) {
-      if (isOwnUiNode(el)) continue;
+      if (isOwnUiNode(el) || el.closest('ms-model-carousel')) continue;
       if (extractModelIdFromText(el.textContent || '')) return el;
     }
   }
 
   return null;
+}
+
+function extractCleanHeaderTitle(container: Element, excludeSlug?: string | null): string {
+  const parts: string[] = [];
+  const slugLower = (excludeSlug || '').trim().toLowerCase();
+
+  const walk = (node: Node): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!t || t === '•' || t === '·' || MODEL_BADGE_EXACT_RE.test(t)) return;
+      if (slugLower && t.toLowerCase() === slugLower) return;
+      parts.push(t);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node as Element;
+    if (isOwnUiNode(el)) return;
+    const tag = el.tagName;
+    if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'SVG' || tag === 'MAT-ICON' || tag === 'BUTTON') {
+      return;
+    }
+    if (
+      el.matches(
+        'span.model-subtitle, .model-subtitle, .subtitle, [class*="badge" i], [class*="pill" i], [class*="tag" i], [class*="chip" i]'
+      )
+    ) {
+      return;
+    }
+    const leafTxt = el.children.length === 0 ? (el.textContent || '').trim() : '';
+    if (leafTxt && (leafTxt === '•' || leafTxt === '·' || MODEL_BADGE_EXACT_RE.test(leafTxt))) {
+      return;
+    }
+    for (const child of el.childNodes) {
+      walk(child);
+    }
+  };
+
+  walk(container);
+  let joined = stripModelBadgeText(parts.join(' '));
+  if (slugLower && joined.toLowerCase().endsWith(slugLower) && joined.length > slugLower.length) {
+    joined = stripModelBadgeText(joined.slice(0, joined.length - slugLower.length));
+  }
+  return joined;
 }
 
 export function readActiveModelLabel(): string | null {
@@ -1620,21 +1702,181 @@ export function readActiveModelLabel(): string | null {
     if (ctrl.tagName === 'SELECT') {
       const sel = ctrl as HTMLSelectElement;
       const opt = sel.options[sel.selectedIndex];
-      const txt = (opt?.textContent || '').replace(/\s+/g, ' ').trim();
+      const txt = stripModelBadgeText(opt?.textContent || '');
       if (txt) return txt;
     }
+    const activeSlug = extractCanonicalSlugFromElement(ctrl);
     const titleEl = ctrl.querySelector<HTMLElement>(
-      '.title, .model-title, [class*="model-name"], h3, h4'
+      '.title, .model-title, .row-header-text, [class*="model-name"], h3, h4'
     );
     if (titleEl && !isOwnUiNode(titleEl)) {
-      const titleTxt = (titleEl.textContent || '').replace(/\s+/g, ' ').trim();
+      const titleTxt = extractCleanHeaderTitle(titleEl, activeSlug);
       if (titleTxt && titleTxt.length <= 64) return titleTxt;
     }
-    const raw = (ctrl.textContent || '').replace(/\s+/g, ' ').trim();
+    const cleanCtrl = extractCleanHeaderTitle(ctrl, activeSlug);
+    if (cleanCtrl && cleanCtrl.length <= 120) return cleanCtrl;
+    const raw = stripModelBadgeText(ctrl.textContent || '');
     if (raw && raw.length <= 120) return raw;
   }
   const fallback = readModelForMeter('unknown');
   return fallback !== 'unknown' ? fallback : null;
+}
+
+export interface ModelCarouselRowInfo {
+  id: string;
+  label: string;
+  clickTarget: HTMLButtonElement;
+  rowEl: HTMLElement;
+}
+
+/**
+ * Locates AI Studio's open `Model selection` drawer (`ms-model-carousel.in-model-selector`).
+ */
+export function findModelSelectionDrawer(doc: Document = document): HTMLElement | null {
+  const primary = Array.from(
+    doc.querySelectorAll<HTMLElement>('ms-model-carousel.in-model-selector')
+  ).filter((el) => !isOwnUiNode(el) && !isElementVisiblyHidden(el, doc));
+  if (primary.length > 0) return primary[0];
+
+  const fallback = Array.from(doc.querySelectorAll<HTMLElement>('ms-model-carousel')).filter(
+    (el) =>
+      !isOwnUiNode(el) &&
+      !isElementVisiblyHidden(el, doc) &&
+      Boolean(el.querySelector('ms-model-carousel-row'))
+  );
+  return fallback[0] ?? null;
+}
+
+export function isModelSelectionDrawerOpen(doc: Document = document): boolean {
+  return Boolean(findModelSelectionDrawer(doc));
+}
+
+/**
+ * Returns rendered `ms-model-carousel-row` elements inside AI Studio's open `Model selection` drawer.
+ */
+export function findModelCarouselRows(doc: Document = document): HTMLElement[] {
+  const drawer = findModelSelectionDrawer(doc);
+  if (!drawer) return [];
+  return Array.from(drawer.querySelectorAll<HTMLElement>('ms-model-carousel-row')).filter(
+    (row) => !isOwnUiNode(row) && !isElementVisiblyHidden(row, doc)
+  );
+}
+
+/**
+ * Parses a single `ms-model-carousel-row` from AI Studio's `Model selection` drawer:
+ * - Clickable target is strictly `button.content-button` (never the outer row or star/copy/docs buttons).
+ * - Model ID comes from `.row-header-text span.model-subtitle` (trimmed, lowercased, normalized).
+ * - Display label comes from `.row-header-text` excluding `.model-subtitle` and badge pills (`New`, `Paid`, `•`).
+ */
+export function readCarouselRowModelInfo(row: HTMLElement): ModelCarouselRowInfo | null {
+  if (!row || isOwnUiNode(row)) return null;
+  const contentBtn = row.querySelector<HTMLButtonElement>('button.content-button');
+  if (!contentBtn || isOwnUiNode(contentBtn) || contentBtn.disabled) return null;
+
+  const subtitleEl =
+    contentBtn.querySelector<HTMLElement>('.row-header-text span.model-subtitle, span.model-subtitle, .model-subtitle') ??
+    row.querySelector<HTMLElement>('.row-header-text span.model-subtitle, span.model-subtitle, .model-subtitle');
+  const rawSubtitle = (subtitleEl?.textContent || '').trim().toLowerCase();
+
+  const id =
+    (rawSubtitle ? normalizeModelId(rawSubtitle) : null) ||
+    extractModelIdFromElement(contentBtn);
+  if (!id || id === 'unknown') return null;
+
+  const headerTextEl =
+    contentBtn.querySelector<HTMLElement>('.row-header-text') ??
+    row.querySelector<HTMLElement>('.row-header-text');
+
+  let label = headerTextEl ? extractCleanHeaderTitle(headerTextEl, rawSubtitle || id) : '';
+  if (!label) {
+    label = extractCleanHeaderTitle(contentBtn, rawSubtitle || id);
+  }
+  if (!label || label.length > 64) {
+    label = id;
+  }
+
+  return {
+    id,
+    label,
+    clickTarget: contentBtn,
+    rowEl: row,
+  };
+}
+
+/**
+ * Locates the search input inside AI Studio's open `Model selection` drawer.
+ */
+export function findModelDrawerSearchInput(doc: Document = document): HTMLInputElement | null {
+  const drawer = findModelSelectionDrawer(doc);
+  const scopes: ParentNode[] = [];
+  if (drawer) {
+    scopes.push(drawer);
+    const drawerHost = drawer.closest<HTMLElement>(
+      '.cdk-overlay-pane, [role="dialog"], mat-dialog-container, ms-sliding-right-panel, ms-right-side-panel'
+    );
+    if (drawerHost && drawerHost !== drawer) {
+      scopes.push(drawerHost);
+    }
+  }
+  scopes.push(doc);
+
+  const selectors = [
+    'input[ms-input][placeholder*="Search for a model" i]',
+    'input[placeholder*="Search for a model" i]',
+    'input[ms-input][aria-label="Search" i]',
+    'input[placeholder*="model" i]',
+  ];
+
+  for (const scope of scopes) {
+    for (const sel of selectors) {
+      const inputs = Array.from(scope.querySelectorAll<HTMLInputElement>(sel));
+      for (const input of inputs) {
+        if (isOwnUiNode(input) || input.disabled || input.readOnly) continue;
+        if (isElementVisiblyHidden(input, doc)) continue;
+        if (scope === doc && !input.closest('ms-model-carousel, .cdk-overlay-container, [role="dialog"]')) {
+          if (!/search for a model/i.test(input.getAttribute('placeholder') || '')) {
+            continue;
+          }
+        }
+        return input;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Locates a close/dismiss button for an open `Model selection` drawer if present.
+ */
+export function findModelDrawerCloseButton(doc: Document = document): HTMLElement | null {
+  const drawer = findModelSelectionDrawer(doc);
+  if (!drawer) return null;
+  const host =
+    drawer.closest<HTMLElement>(
+      '.cdk-overlay-pane, [role="dialog"], mat-dialog-container'
+    ) ?? drawer;
+  const buttons = Array.from(host.querySelectorAll<HTMLElement>('button')).filter(
+    (b) =>
+      !isOwnUiNode(b) &&
+      !b.closest('ms-model-carousel-row') &&
+      !(b instanceof HTMLButtonElement && b.disabled) &&
+      !isElementVisiblyHidden(b, doc)
+  );
+  return (
+    buttons.find((b) => {
+      const meta = [
+        b.getAttribute('aria-label'),
+        b.getAttribute('title'),
+        b.getAttribute('mattooltip'),
+        b.className,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return /\b(close|dismiss)\b/.test(meta);
+    }) ?? null
+  );
 }
 
 export function readModelForMeter(fallback = 'unknown'): string {

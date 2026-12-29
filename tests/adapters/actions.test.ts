@@ -18,6 +18,7 @@ import {
   formatPrefixedChatTitle,
   inspectTurnError,
   normalizeModelId,
+  readActiveModelLabel,
   readModelForMeter,
 } from '../../src/adapters/aistudio/selectors';
 
@@ -321,6 +322,294 @@ describe('AI Studio Adapter Actions', () => {
     });
     expect(isPanelOpen).toBe(false);
     expect(document.activeElement).toBe(ta);
+  });
+
+  describe('ms-model-carousel.in-model-selector drawer switching & scraping', () => {
+    interface CarouselModelFixture {
+      id: string;
+      title: string;
+      badges?: string[];
+      inlineBulletBadge?: string;
+      initiallyVisible?: boolean;
+    }
+
+    function setupCarouselDrawerFixture(opts: {
+      initialActive: { id: string; title: string; badge?: string };
+      models: CarouselModelFixture[];
+    }) {
+      clearObservedModelsCache();
+      document.body.textContent = '';
+
+      const box = document.createElement('ms-prompt-box');
+      const ta = document.createElement('textarea');
+      ta.setAttribute('placeholder', 'Type something');
+      box.appendChild(ta);
+
+      const runSettings = document.createElement('ms-run-settings');
+      const modelSelector = document.createElement('ms-model-selector');
+      const cardBtn = document.createElement('button');
+      cardBtn.className = 'model-selector-card';
+
+      const cardTitle = document.createElement('div');
+      cardTitle.className = 'title';
+      cardTitle.textContent = opts.initialActive.badge
+        ? `${opts.initialActive.title} • ${opts.initialActive.badge}`
+        : opts.initialActive.title;
+      const cardSub = document.createElement('div');
+      cardSub.className = 'subtitle';
+      cardSub.textContent = opts.initialActive.id;
+      cardBtn.append(cardTitle, cardSub);
+      modelSelector.appendChild(cardBtn);
+      runSettings.appendChild(modelSelector);
+      document.body.append(box, runSettings);
+
+      const rowClickSpies = new Map<string, ReturnType<typeof vi.fn>>();
+      const contentBtnClickSpies = new Map<string, ReturnType<typeof vi.fn>>();
+      const siblingBtnClickSpies = new Map<string, ReturnType<typeof vi.fn>>();
+      let searchInputEl: HTMLInputElement | null = null;
+      let drawerEl: HTMLElement | null = null;
+
+      const buildRow = (m: CarouselModelFixture): HTMLElement => {
+        const row = document.createElement('ms-model-carousel-row');
+        const rowSpy = vi.fn();
+        rowClickSpies.set(m.id, rowSpy);
+        row.addEventListener('click', rowSpy);
+
+        const contentBtn = document.createElement('button');
+        contentBtn.type = 'button';
+        contentBtn.className = 'content-button';
+        const contentSpy = vi.fn(() => {
+          cardTitle.textContent = m.inlineBulletBadge
+            ? `${m.title} • ${m.inlineBulletBadge}`
+            : m.title;
+          cardSub.textContent = m.id;
+          drawerEl?.remove();
+          drawerEl = null;
+        });
+        contentBtnClickSpies.set(m.id, contentSpy);
+        contentBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          contentSpy();
+        });
+
+        const rowHeader = document.createElement('div');
+        rowHeader.className = 'row-header has-star-button';
+        const headerText = document.createElement('div');
+        headerText.className = 'row-header-text';
+
+        const titleSpan = document.createElement('span');
+        titleSpan.className = 'model-title';
+        titleSpan.textContent = m.inlineBulletBadge
+          ? `${m.title} • ${m.inlineBulletBadge}`
+          : m.title;
+        headerText.appendChild(titleSpan);
+
+        for (const badge of m.badges ?? []) {
+          const dot = document.createElement('span');
+          dot.textContent = '•';
+          const pill = document.createElement('span');
+          pill.className = 'badge';
+          pill.textContent = badge;
+          headerText.append(dot, pill);
+        }
+
+        const subtitle = document.createElement('span');
+        subtitle.className = 'model-subtitle';
+        subtitle.textContent = m.id;
+        headerText.appendChild(subtitle);
+
+        rowHeader.appendChild(headerText);
+        contentBtn.appendChild(rowHeader);
+
+        // Sibling utility buttons (star / copy / docs) that MUST NEVER be clicked
+        const siblingSpy = vi.fn();
+        siblingBtnClickSpies.set(m.id, siblingSpy);
+
+        const starBtn = document.createElement('button');
+        starBtn.type = 'button';
+        starBtn.className = 'star-button';
+        starBtn.setAttribute('aria-label', 'Favorite model');
+        starBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          siblingSpy('star');
+        });
+
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'copy-button';
+        copyBtn.setAttribute('aria-label', 'Copy model ID');
+        copyBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          siblingSpy('copy');
+        });
+
+        const docsBtn = document.createElement('button');
+        docsBtn.type = 'button';
+        docsBtn.className = 'docs-button';
+        docsBtn.setAttribute('aria-label', 'Model documentation');
+        docsBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          siblingSpy('docs');
+        });
+
+        row.append(contentBtn, starBtn, copyBtn, docsBtn);
+        return row;
+      };
+
+      const openDrawer = () => {
+        if (drawerEl && drawerEl.isConnected) return;
+        drawerEl = document.createElement('ms-model-carousel');
+        drawerEl.className = 'in-model-selector';
+        drawerEl.setAttribute('role', 'region');
+
+        const searchInput = document.createElement('input');
+        searchInput.setAttribute('ms-input', '');
+        searchInput.setAttribute('placeholder', 'Search for a model or agent');
+        searchInput.setAttribute('aria-label', 'Search');
+        searchInputEl = searchInput;
+
+        const optionsContainer = document.createElement('div');
+        optionsContainer.className = 'model-options-container';
+        const listContainer = document.createElement('div');
+        listContainer.className = 'model-list-container';
+        optionsContainer.appendChild(listContainer);
+
+        const renderRows = (query: string) => {
+          listContainer.textContent = '';
+          const q = query.trim().toLowerCase();
+          const filtered = q
+            ? opts.models.filter(
+                (m) => m.id.toLowerCase().includes(q) || m.title.toLowerCase().includes(q)
+              )
+            : opts.models.filter((m) => m.initiallyVisible !== false);
+          for (const m of filtered) {
+            listContainer.appendChild(buildRow(m));
+          }
+        };
+
+        searchInput.addEventListener('input', () => {
+          renderRows(searchInput.value);
+        });
+
+        renderRows('');
+        drawerEl.append(searchInput, optionsContainer);
+        document.body.appendChild(drawerEl);
+      };
+
+      cardBtn.addEventListener('click', openDrawer);
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && drawerEl) {
+          drawerEl.remove();
+          drawerEl = null;
+        }
+      });
+
+      return {
+        ta,
+        cardTitle,
+        cardSub,
+        rowClickSpies,
+        contentBtnClickSpies,
+        siblingBtnClickSpies,
+        getSearchInput: () => searchInputEl,
+        isDrawerOpen: () => Boolean(drawerEl && drawerEl.isConnected),
+      };
+    }
+
+    it('fast path clicks ONLY button.content-button (never outer row or star/copy/docs buttons) and verifies switch', async () => {
+      const fixture = setupCarouselDrawerFixture({
+        initialActive: { id: 'gemini-4-neon', title: 'Gemini Neon', badge: 'New' },
+        models: [
+          { id: 'gemini-4-neon', title: 'Gemini 4 Neon', badges: ['New'] },
+          { id: 'gemini-helium', title: 'Gemini Helium', inlineBulletBadge: 'New' },
+          { id: 'gemini-4-carbon', title: 'Gemini 4 Carbon', badges: ['Paid'] },
+        ],
+      });
+
+      // Active label strips "• New" cleanly and already-active check matches gemini-4-neon alias
+      expect(readActiveModelLabel()).toBe('Gemini Neon');
+      const already = await switchModelByQuery({ id: 'gemini-4-neon', label: 'Gemini 4 Neon' });
+      expect(already).toEqual({
+        ok: true,
+        modelLabel: 'Gemini 4 Neon',
+        alreadyActive: true,
+      });
+
+      const res = await switchModelByQuery({ id: 'gemini-helium', label: 'Gemini Helium' });
+      expect(res).toEqual({
+        ok: true,
+        modelLabel: 'Gemini Helium',
+      });
+
+      // ONLY button.content-button for gemini-helium was clicked (never outer row or star/copy/docs)
+      expect(fixture.contentBtnClickSpies.get('gemini-helium')).toHaveBeenCalledTimes(1);
+      expect(fixture.rowClickSpies.get('gemini-helium')).not.toHaveBeenCalled();
+      expect(fixture.siblingBtnClickSpies.get('gemini-helium')).not.toHaveBeenCalled();
+
+      expect(readModelForMeter('unknown')).toBe('gemini-helium');
+      expect(readActiveModelLabel()).toBe('Gemini Helium');
+      expect(fixture.isDrawerOpen()).toBe(false);
+      expect(document.activeElement).toBe(fixture.ta);
+    });
+
+    it('uses search-input fallback when target model is absent from initial tab and clicks button.content-button', async () => {
+      const fixture = setupCarouselDrawerFixture({
+        initialActive: { id: 'gemini-4-neon', title: 'Gemini 4 Neon' },
+        models: [
+          { id: 'gemini-4-neon', title: 'Gemini 4 Neon', initiallyVisible: true },
+          { id: 'gemini-helium', title: 'Gemini Helium', initiallyVisible: true },
+          {
+            id: 'gemini-decision-2',
+            title: 'Gemini Decision 2',
+            badges: ['New', 'Paid'],
+            initiallyVisible: false,
+          },
+        ],
+      });
+
+      const res = await switchModelByQuery({
+        id: 'gemini-decision-2',
+        label: 'Gemini Decision 2',
+      });
+      expect(res).toEqual({
+        ok: true,
+        modelLabel: 'Gemini Decision 2',
+      });
+
+      expect(fixture.getSearchInput()?.value).toBe('gemini-decision-2');
+      expect(fixture.contentBtnClickSpies.get('gemini-decision-2')).toHaveBeenCalledTimes(1);
+      expect(fixture.rowClickSpies.get('gemini-decision-2')).not.toHaveBeenCalled();
+      expect(fixture.siblingBtnClickSpies.get('gemini-decision-2')).not.toHaveBeenCalled();
+      expect(readModelForMeter('unknown')).toBe('gemini-decision-2');
+      expect(fixture.isDrawerOpen()).toBe(false);
+      expect(document.activeElement).toBe(fixture.ta);
+    });
+
+    it('scrapes ms-model-carousel-row models via listAvailableModels, strips badges cleanly, and caches exact span.model-subtitle IDs', async () => {
+      const fixture = setupCarouselDrawerFixture({
+        initialActive: { id: 'gemini-4-neon', title: 'Gemini 4 Neon' },
+        models: [
+          { id: 'gemini-helium', title: 'Gemini Helium', inlineBulletBadge: 'New' },
+          { id: 'gemini-4-carbon', title: 'Gemini 4 Carbon', badges: ['Paid'] },
+          { id: 'gemini-decision-2', title: 'Gemini Decision 2', badges: ['New', 'Paid'] },
+          { id: 'gemini-3.8-flash', title: 'Gemini 3.8 Flash', badges: ['Preview'] },
+        ],
+      });
+
+      const listed = await listAvailableModels();
+      expect(listed.map((m) => ({ id: m.id, label: m.label }))).toEqual([
+        { id: 'gemini-helium', label: 'Gemini Helium' },
+        { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon' },
+        { id: 'gemini-decision-2', label: 'Gemini Decision 2' },
+        { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+      ]);
+      expect(fixture.isDrawerOpen()).toBe(false);
+
+      // All scraped models are cached synchronously in getAvailableModels() with clean labels
+      const cached = getAvailableModels();
+      expect(cached.find((m) => m.id === 'gemini-decision-2')?.label).toBe('Gemini Decision 2');
+      expect(cached.find((m) => m.id === 'gemini-helium')?.label).toBe('Gemini Helium');
+    });
   });
 });
 
