@@ -491,10 +491,18 @@ describe('AI Studio /library adapter', () => {
     expect(popover?.querySelector('.aispp-lineage-step-chip')?.textContent).toBe('3 chats · 16 turns');
 
     const summaryText = popover?.querySelector('.aispp-ho-pop-summary')?.textContent ?? '';
-    expect(summaryText).toContain('128.0K max size');
+    expect(summaryText).toContain('256.0K total size');
+    expect(summaryText).not.toContain('max size');
     expect(summaryText).toContain('510.0K quota');
     expect(summaryText).toContain('Active 1h 15m');
     expect(summaryText).toContain('~$1.50');
+
+    const totalSizeChip = Array.from(
+      popover?.querySelectorAll('.aispp-ho-pop-summary .aispp-lineage-stat-chip') ?? []
+    ).find((el) => el.textContent?.includes('256.0K total size'));
+    expect(totalSizeChip?.getAttribute('title')).toBe(
+      "Sum of each chat's size across 3 chats (largest single chat: 128.0K)"
+    );
 
     const items = Array.from(popover?.querySelectorAll<HTMLElement>('.aispp-lineage-tl-item') ?? []);
     expect(items).toHaveLength(3);

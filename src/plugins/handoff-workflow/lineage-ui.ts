@@ -134,8 +134,17 @@ export function formatTooltipDateTime(ts?: number): string {
 }
 
 export const CONTEXT_SIZE_TOOLTIP = 'Chat length (context window) shown at the top of AI Studio';
-export const CHAIN_MAX_SIZE_TOOLTIP =
-  'Largest chat length (context window) across steps in this chain';
+
+export function buildChainTotalSizeTitle(
+  chatCount: number,
+  maxContextTokens: number
+): string {
+  const chatLabel = `${chatCount} ${chatCount === 1 ? 'chat' : 'chats'}`;
+  if (maxContextTokens > 0) {
+    return `Sum of each chat's size across ${chatLabel} (largest single chat: ${formatCompactTokens(maxContextTokens)})`;
+  }
+  return `Sum of each chat's size across ${chatLabel}`;
+}
 
 export function buildTokenBreakdownTitle(
   inTok: number,
@@ -1508,15 +1517,15 @@ export class LineageMapModal {
           )
         );
       }
-      if (rollup.peakContextTokens > 0) {
+      if (rollup.totalContextTokens > 0) {
         summaryItems.push(
           h(
             'span',
             {
               className: 'aispp-lineage-stat-chip',
-              title: CHAIN_MAX_SIZE_TOOLTIP,
+              title: buildChainTotalSizeTitle(rollup.chatCount, rollup.maxContextTokens),
             },
-            `${formatCompactTokens(rollup.peakContextTokens)} max size`
+            `${formatCompactTokens(rollup.totalContextTokens)} total size`
           )
         );
       }

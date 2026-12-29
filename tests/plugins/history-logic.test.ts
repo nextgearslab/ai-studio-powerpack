@@ -516,12 +516,15 @@ describe('handoff-workflow history-logic: popover model, title stripping, teleme
 
     // Summary chips formatted in plain English with tooltips
     expect(model!.summaryChips.map((c) => c.label)).toEqual([
-      '145.5K max size',
+      '291.7K total size',
       '620.0K quota',
       'Active 1h 15m',
       '~$1.60',
     ]);
-    expect(model!.summaryChips[0].tooltip).toContain('context window');
+    expect(model!.summaryChips[0].kind).toBe('total-size');
+    expect(model!.summaryChips[0].tooltip).toBe(
+      "Sum of each chat's size across 3 chats (largest single chat: 145.5K)"
+    );
     expect(model!.summaryChips[1].tooltip).toContain('In: 530.0K');
 
     // Chronological #1 -> #2 -> #3 order

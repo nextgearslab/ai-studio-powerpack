@@ -289,6 +289,8 @@ describe('handoff-workflow chat-stats pure telemetry engine', () => {
     expect(rollup.trackedChatCount).toBe(2);
     expect(rollup.totalTurns).toBe(3);
     expect(rollup.peakContextTokens).toBe(128_400);
+    expect(rollup.maxContextTokens).toBe(128_400);
+    expect(rollup.totalContextTokens).toBe(80_000 + 128_400);
     expect(rollup.totalInputTokens).toBe(40_000 + 80_000 + 128_400);
     expect(rollup.totalOutputTokens).toBe(5_000 + 8_000 + 12_000);
     expect(rollup.totalThinkingTokens).toBe(5_000 + 2_000 + 4_000);

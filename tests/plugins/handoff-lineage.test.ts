@@ -1190,7 +1190,8 @@ describe('handoff-workflow lineage-ui DOM behavior', () => {
     expect(summaryStrip).toBeTruthy();
     expect(summaryStrip.textContent).toContain('3 chats');
     expect(summaryStrip.textContent).toContain('44 turns');
-    expect(summaryStrip.textContent).toContain('128.4K max size');
+    expect(summaryStrip.textContent).toContain('224.8K total size');
+    expect(summaryStrip.textContent).not.toContain('max size');
     expect(summaryStrip.textContent).toContain('1.82M quota used');
     expect(summaryStrip.textContent).not.toContain('peak ctx');
     expect(summaryStrip.textContent).not.toContain('total tok');
@@ -1198,6 +1199,13 @@ describe('handoff-workflow lineage-ui DOM behavior', () => {
     expect(summaryStrip.textContent).toContain('~$2.65');
     expect(summaryStrip.textContent).toContain('neon');
     expect(summaryStrip.textContent).toContain('helium');
+
+    const summaryTotalSizeChip = Array.from(
+      summaryStrip.querySelectorAll('.aispp-lineage-stat-chip')
+    ).find((el) => el.textContent?.includes('224.8K total size'))!;
+    expect(summaryTotalSizeChip.getAttribute('title')).toBe(
+      "Sum of each chat's size across 3 chats (largest single chat: 128.4K)"
+    );
 
     const summaryQuotaChip = Array.from(
       summaryStrip.querySelectorAll('.aispp-lineage-stat-chip')

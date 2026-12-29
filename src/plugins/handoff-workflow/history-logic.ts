@@ -27,11 +27,11 @@ import {
   type OrderedChainStep,
 } from './lineage';
 import {
-  CHAIN_MAX_SIZE_TOOLTIP,
   CONTEXT_SIZE_TOOLTIP,
   DAY_MS,
   SHORT_MONTHS,
   buildChainSpanTitle,
+  buildChainTotalSizeTitle,
   buildPromptHref,
   buildTokenBreakdownTitle,
   findHistoryBrief,
@@ -152,7 +152,7 @@ export interface HistoryRowViewModel {
 }
 
 export interface HistoryPopoverSummaryChip {
-  kind: 'max-size' | 'quota' | 'active' | 'cost';
+  kind: 'total-size' | 'quota' | 'active' | 'cost';
   label: string;
   tooltip?: string;
 }
@@ -1014,11 +1014,11 @@ export function buildHistoryChainPopoverModel(
       : chatPart;
 
   const summaryChips: HistoryPopoverSummaryChip[] = [];
-  if (rollup.peakContextTokens > 0) {
+  if (rollup.totalContextTokens > 0) {
     summaryChips.push({
-      kind: 'max-size',
-      label: `${formatCompactTokens(rollup.peakContextTokens)} max size`,
-      tooltip: CHAIN_MAX_SIZE_TOOLTIP,
+      kind: 'total-size',
+      label: `${formatCompactTokens(rollup.totalContextTokens)} total size`,
+      tooltip: buildChainTotalSizeTitle(rollup.chatCount, rollup.maxContextTokens),
     });
   }
   if (rollup.totalTokens > 0) {

@@ -66,6 +66,8 @@ export interface ChainTelemetryRollup {
   trackedChatCount: number;
   totalTurns: number;
   peakContextTokens: number;
+  maxContextTokens: number;
+  totalContextTokens: number;
   totalTokens: number;
   totalInputTokens: number;
   totalOutputTokens: number;
@@ -531,6 +533,7 @@ export function computeChainTelemetryRollup(
   let trackedChatCount = 0;
   let totalTurns = 0;
   let peakContextTokens = 0;
+  let totalContextTokens = 0;
   let totalTokens = 0;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
@@ -549,6 +552,7 @@ export function computeChainTelemetryRollup(
     if (merged.peakContextTokens > peakContextTokens) {
       peakContextTokens = merged.peakContextTokens;
     }
+    totalContextTokens += merged.peakContextTokens;
     totalTokens += merged.totalTokens;
     totalInputTokens += merged.totalInputTokens;
     totalOutputTokens += merged.totalOutputTokens;
@@ -572,6 +576,7 @@ export function computeChainTelemetryRollup(
   const hasAnyStats =
     totalTurns > 0 ||
     peakContextTokens > 0 ||
+    totalContextTokens > 0 ||
     totalTokens > 0 ||
     totalActiveMs > 0 ||
     roundedCost > 0 ||
@@ -582,6 +587,8 @@ export function computeChainTelemetryRollup(
     trackedChatCount,
     totalTurns,
     peakContextTokens,
+    maxContextTokens: peakContextTokens,
+    totalContextTokens,
     totalTokens,
     totalInputTokens,
     totalOutputTokens,
