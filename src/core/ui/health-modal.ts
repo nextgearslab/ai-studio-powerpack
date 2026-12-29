@@ -1,6 +1,7 @@
 import { BUILD_COMMIT, BUILD_TIME, formatCompactBuildTag, formatVersionWithBuild } from '../build-info';
 import type {
   DiagnosticReportMeta,
+  DomPickerResult,
   HealthAnomaly,
   HealthCategory,
   HealthCheckSnapshot,
@@ -26,6 +27,8 @@ export interface HealthModalOptions {
   health: HealthMonitorApi;
   ui: ShadowHostManager;
   getReportMeta: (includeDomSnapshot: boolean) => DiagnosticReportMeta;
+  /** Optional 1-click sanitized DOM element picker callback injected by the entrypoint. */
+  onPickElement?: () => Promise<DomPickerResult>;
 }
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
@@ -112,10 +115,12 @@ export class HealthDiagnosticsModal {
   private readonly health: HealthMonitorApi;
   private readonly ui: ShadowHostManager;
   private readonly getReportMeta: (includeDomSnapshot: boolean) => DiagnosticReportMeta;
+  private readonly onPickElement: (() => Promise<DomPickerResult>) | null;
 
   private dialogEl: HTMLDialogElement | null = null;
   private statusBadgeEl: HTMLSpanElement | null = null;
   private buildMetaEl: HTMLSpanElement | null = null;
+  private pickBtn: HTMLButtonElement | null = null;
   private runBtn: HTMLButtonElement | null = null;
   private copyBtn: HTMLButtonElement | null = null;
   private liveTabBtn: HTMLButtonElement | null = null;
@@ -124,12 +129,15 @@ export class HealthDiagnosticsModal {
   private unsubHealth: (() => void) | null = null;
   private copyResetTimerId: number | null = null;
   private copiedFeedback = false;
+  private picking = false;
+  private disposed = false;
   private activeTab: HealthModalTab = 'live';
 
   constructor(opts: HealthModalOptions) {
     this.health = opts.health;
     this.ui = opts.ui;
     this.getReportMeta = opts.getReportMeta;
+    this.onPickElement = opts.onPickElement ?? null;
 
     this.unsubHealth = this.health.subscribe((summary) => {
       if (this.dialogEl?.open) {
@@ -177,6 +185,7 @@ export class HealthDiagnosticsModal {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.unsubHealth?.();
     this.unsubHealth = null;
     if (this.copyResetTimerId !== null) {
@@ -187,6 +196,7 @@ export class HealthDiagnosticsModal {
     this.dialogEl = null;
     this.statusBadgeEl = null;
     this.buildMetaEl = null;
+    this.pickBtn = null;
     this.runBtn = null;
     this.copyBtn = null;
     this.liveTabBtn = null;
@@ -207,6 +217,22 @@ export class HealthDiagnosticsModal {
 
     this.buildMetaEl = h('span', { className: 'aispp-health-build-meta' }, '');
     this.syncBuildMeta();
+
+    this.pickBtn = this.onPickElement
+      ? h(
+          'button',
+          {
+            type: 'button',
+            className: 'aispp-btn aispp-btn-sm',
+            dataset: { action: 'pick-element' },
+            title: 'Click any page element to copy its sanitized DOM structure',
+            onClick: () => {
+              void this.handlePickElement();
+            },
+          },
+          '🎯 Pick Element'
+        )
+      : null;
 
     this.runBtn = h(
       'button',
@@ -259,7 +285,14 @@ export class HealthDiagnosticsModal {
         this.buildMetaEl,
         this.statusBadgeEl
       ),
-      h('div', { className: 'aispp-health-head-actions' }, this.runBtn, this.copyBtn, closeBtn)
+      h(
+        'div',
+        { className: 'aispp-health-head-actions' },
+        this.pickBtn,
+        this.runBtn,
+        this.copyBtn,
+        closeBtn
+      )
     );
 
     this.liveTabBtn = h(
@@ -361,6 +394,51 @@ export class HealthDiagnosticsModal {
     if (this.activeTab === tab) return;
     this.activeTab = tab;
     this.render(this.health.getSummary());
+  }
+
+  private async handlePickElement(): Promise<void> {
+    if (!this.onPickElement || this.picking) return;
+    this.picking = true;
+    const wasOpen = this.isOpen();
+    const prevTab = this.activeTab;
+
+    if (wasOpen) {
+      this.close();
+    }
+
+    try {
+      const result = await this.onPickElement();
+      if (this.disposed) return;
+
+      if (!result.canceled && result.payloadJson) {
+        const copied = await copyTextToClipboard(result.payloadJson);
+        if (copied) {
+          const levels = result.levels ?? 0;
+          this.ui.toast(`Copied sanitized DOM structure (${levels} levels)`, {
+            level: 'info',
+            durationMs: 2800,
+          });
+        } else {
+          this.ui.toast('Clipboard copy unavailable in this browser context', {
+            level: 'warn',
+            durationMs: 2600,
+          });
+        }
+      }
+    } catch {
+      if (!this.disposed) {
+        this.ui.toast('Element picker could not inspect target', {
+          level: 'warn',
+          durationMs: 2600,
+        });
+      }
+    } finally {
+      this.picking = false;
+      if (!this.disposed && wasOpen && this.dialogEl) {
+        this.open(prevTab);
+        this.pickBtn?.focus();
+      }
+    }
   }
 
   private async handleCopyReport(): Promise<void> {
@@ -667,6 +745,15 @@ export class HealthDiagnosticsModal {
       metaParts.push(`build ${buildTag}`);
     }
 
+    const traceDetails = event.trace
+      ? h(
+          'details',
+          { className: 'aispp-health-snapshot-details' },
+          h('summary', { className: 'aispp-health-snapshot-summary' }, 'Structural Trace'),
+          h('pre', { className: 'aispp-health-snapshot-pre' }, event.trace)
+        )
+      : null;
+
     const snapshotDetails = event.domSnapshot
       ? h(
           'details',
@@ -707,6 +794,7 @@ export class HealthDiagnosticsModal {
           ? h('div', { className: 'aispp-health-row-hint' }, event.details)
           : null,
         h('div', { className: 'aispp-health-row-meta' }, metaParts.join(' • ')),
+        traceDetails,
         snapshotDetails
       ),
       copyCardBtn
@@ -746,7 +834,15 @@ export class HealthDiagnosticsModal {
         check.details
           ? h('div', { className: 'aispp-health-row-detail' }, check.details)
           : null,
-        check.hint ? h('div', { className: 'aispp-health-row-hint' }, check.hint) : null
+        check.hint ? h('div', { className: 'aispp-health-row-hint' }, check.hint) : null,
+        check.trace
+          ? h(
+              'details',
+              { className: 'aispp-health-snapshot-details' },
+              h('summary', { className: 'aispp-health-snapshot-summary' }, 'Structural Trace'),
+              h('pre', { className: 'aispp-health-snapshot-pre' }, check.trace)
+            )
+          : null
       ),
       isIssue && !isDismissed
         ? h(

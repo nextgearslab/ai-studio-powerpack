@@ -114,6 +114,8 @@ export interface HealthCheckResult {
   status: HealthSeverity;
   details?: string;
   hint?: string;
+  /** Compact, strictly PII-free structural trace captured at failure/warning time (<= 600 chars). */
+  trace?: string;
 }
 
 export interface HealthCheckDefinition {
@@ -133,6 +135,7 @@ export interface HealthCheckSnapshot {
   status: HealthCheckStatus;
   details?: string;
   hint?: string;
+  trace?: string;
   ts: number;
   retried?: boolean;
 }
@@ -183,6 +186,7 @@ export interface PersistedHealthEvent {
   severity: 'warn' | 'fail';
   message: string;
   details?: string;
+  trace?: string;
   route: string;
   version: string;
   buildCommit?: string;
@@ -191,6 +195,12 @@ export interface PersistedHealthEvent {
   lastSeenAt: number;
   count: number;
   domSnapshot?: string;
+}
+
+export interface DomPickerResult {
+  canceled: boolean;
+  levels?: number;
+  payloadJson?: string;
 }
 
 export interface HealthMonitorApi {

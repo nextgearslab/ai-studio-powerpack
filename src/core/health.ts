@@ -8,6 +8,7 @@ import {
   normalizePersistedHealthHistory,
   recordHealthHistoryEvent,
   scrubHealthRoute,
+  scrubHealthTrace,
   type RecordHealthHistoryInput,
 } from './health-history';
 import type { StorageManager } from './storage';
@@ -36,7 +37,7 @@ const PROMPT_ID_PATH_RE =
 const WINDOWS_USER_PATH_RE = /[A-Za-z]:\\Users\\[^\\\s"'`<>|]+(?:\\[^\s"'`<>|]*)?/gi;
 const WINDOWS_USER_FWD_PATH_RE = /[A-Za-z]:\/Users\/[^/\s"'`<>|]+(?:\/[^\s"'`<>|]*)?/gi;
 const POSIX_HOME_PATH_RE = /(?:\/Users\/|\/home\/)[^/\s"'`<>|]+(?:\/[^\s"'`<>|]*)?/g;
-const EXT_ORIGIN_RE = /(?:chrome-extension:\/\/[a-z]{32}|moz-extension:\/\/[a-f0-9-]+)\//gi;
+const EXT_ORIGIN_RE = /(?:chrome-extension|moz-extension):\/\/[a-z0-9-]+\/?/gi;
 
 /**
  * Strictly redacts PII, real prompt IDs, email addresses, and local user filesystem paths
@@ -424,6 +425,7 @@ export class HealthMonitor implements HealthMonitorApi {
           status: res.status,
           details: res.details !== undefined ? sanitizeDiagnosticText(res.details) : undefined,
           hint: res.hint !== undefined ? sanitizeDiagnosticText(res.hint) : undefined,
+          trace: res.trace !== undefined ? scrubHealthTrace(res.trace) : undefined,
           ts: this.now(),
         };
       } catch (err) {
@@ -522,6 +524,7 @@ export class HealthMonitor implements HealthMonitorApi {
             severity: isFail ? 'fail' : 'warn',
             message: snap.details || `${snap.name} reported ${snap.status}`,
             details: snap.hint,
+            trace: snap.trace,
             route,
             version,
             buildCommit: BUILD_COMMIT,
@@ -686,6 +689,9 @@ export class HealthMonitor implements HealthMonitorApi {
         if (check.hint) {
           lines.push(`  - Hint: ${check.hint}`);
         }
+        if (check.trace) {
+          lines.push(`  - Trace: \`${check.trace.replace(/`/g, "'")}\``);
+        }
       }
       lines.push('');
       lines.push(
@@ -741,6 +747,9 @@ export class HealthMonitor implements HealthMonitorApi {
         lines.push(
           `- ${icon} **${ev.label}** (\`${ev.sourceId}\` · \`${ev.kind}\`)${countTag} @ ${at} on \`${ev.route}\`: ${ev.message}`
         );
+        if (ev.trace) {
+          lines.push(`  - Trace: \`${ev.trace.replace(/`/g, "'")}\``);
+        }
       }
     }
 

@@ -27,9 +27,11 @@ import {
 } from './selectors';
 
 const OWN_UI_SELECTOR = '#aispp-shadow-host, [data-aispp-root="1"]';
-const MATERIAL_ICON_SELECTOR =
-  'mat-icon, .material-symbols-outlined, .material-symbols-rounded, .material-icons';
-const ICON_LIGATURE_RE = /^[a-z][a-z0-9_]{1,39}$/;
+export const ICON_ELEMENT_SELECTOR =
+  'mat-icon, .material-symbols-outlined, .material-symbols-rounded, .material-icons, .google-symbols';
+const ICON_LIGATURE_RE = /^[a-z][a-z0-9_-]{1,39}$/;
+const NG_VOLATILE_CLASS_RE = /^_ng(?:content|host)(?:-|$)/i;
+const MAX_PROBE_TRACE_CHARS = 600;
 
 const STATIC_PROMPT_SEGMENTS = new Set([
   'new_chat',
@@ -80,9 +82,13 @@ export interface AiStudioHealthProbeOptions {
   getHref?: () => string;
 }
 
-function isOwnNode(el: Element | null): boolean {
+export function isOwnDiagnosticNode(el: Element | null): boolean {
   if (!el) return false;
   return Boolean(el.closest(OWN_UI_SELECTOR));
+}
+
+function isOwnNode(el: Element | null): boolean {
+  return isOwnDiagnosticNode(el);
 }
 
 /**
@@ -122,13 +128,102 @@ export function getSanitizedRoutePattern(pathname?: string): string {
   return sanitizeDiagnosticText(segments.join('/') || '/');
 }
 
-function sanitizeControlAriaLabel(raw: string | null): string | null {
+export function sanitizeControlAriaLabel(raw: string | null): string | null {
   if (!raw) return null;
   const trimmed = raw.replace(/\s+/g, ' ').trim();
   if (!trimmed) return null;
   if (/google\s+account/i.test(trimmed)) return 'Google Account';
   const scrubbed = sanitizeDiagnosticText(trimmed);
   return scrubbed.length > 50 ? `${scrubbed.slice(0, 47)}...` : scrubbed;
+}
+
+/**
+ * Returns a trimmed class list string stripped of volatile Angular `_ngcontent-*`/`_nghost-*` tokens.
+ */
+export function sanitizeElementClasses(el: Element | null, maxLen = 60): string {
+  if (!el) return '';
+  const raw = el.getAttribute('class') || '';
+  if (!raw) return '';
+  const tokens = raw
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0 && !NG_VOLATILE_CLASS_RE.test(t));
+  if (tokens.length === 0) return '';
+  const joined = sanitizeDiagnosticText(tokens.join(' ')).trim();
+  if (joined.length <= maxLen) return joined;
+  return `${joined.slice(0, Math.max(0, maxLen - 3)).trimEnd()}...`;
+}
+
+/**
+ * Formats an element as compact `tag.cls1.cls2` stripping volatile Angular classes.
+ */
+export function formatCompactElementTag(el: Element | null, maxClasses = 2): string {
+  if (!el) return 'none';
+  const tag = el.tagName.toLowerCase();
+  const raw = el.getAttribute('class') || '';
+  const classes = raw
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0 && !NG_VOLATILE_CLASS_RE.test(t))
+    .slice(0, maxClasses)
+    .map((t) => (t.length > 32 ? `${t.slice(0, 29)}...` : t));
+  return classes.length > 0 ? `${tag}.${classes.join('.')}` : tag;
+}
+
+function readSingleIconLigature(iconNode: Element): string | null {
+  const candidates = [
+    iconNode.getAttribute('fonticon'),
+    iconNode.getAttribute('svgicon'),
+    iconNode.textContent,
+  ];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const cleaned = raw.trim();
+    if (ICON_LIGATURE_RE.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts icon ligatures ONLY from known Material / Google icon elements.
+ * NEVER reads arbitrary element textContent.
+ */
+export function extractIconLigaturesFromElement(el: Element, includeSelf = true): string[] {
+  const icons: string[] = [];
+  const pushIfValid = (node: Element) => {
+    const ligature = readSingleIconLigature(node);
+    if (ligature && !icons.includes(ligature)) {
+      icons.push(ligature);
+    }
+  };
+
+  if (includeSelf && el.matches(ICON_ELEMENT_SELECTOR)) {
+    pushIfValid(el);
+  }
+  const iconNodes = el.querySelectorAll(ICON_ELEMENT_SELECTOR);
+  for (const iconNode of iconNodes) {
+    pushIfValid(iconNode);
+  }
+  return icons;
+}
+
+function capTrace(raw: string, maxLen = MAX_PROBE_TRACE_CHARS): string {
+  const cleaned = sanitizeDiagnosticText(raw).replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, Math.max(0, maxLen - 3)).trimEnd()}...`;
+}
+
+function uniqueElements(items: Array<Element | null | undefined>): Element[] {
+  const seen = new Set<Element>();
+  const out: Element[] = [];
+  for (const item of items) {
+    if (!item || seen.has(item) || isOwnNode(item)) continue;
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
 }
 
 function collectControlDescriptors(roots: Element[], maxItems: number): string[] {
@@ -147,15 +242,7 @@ function collectControlDescriptors(roots: Element[], maxItems: number): string[]
       const tag = ctrl.tagName.toLowerCase();
       const role = ctrl.getAttribute('role')?.trim();
       const aria = sanitizeControlAriaLabel(ctrl.getAttribute('aria-label'));
-
-      const icons: string[] = [];
-      const iconNodes = ctrl.querySelectorAll(MATERIAL_ICON_SELECTOR);
-      for (const iconNode of iconNodes) {
-        const ligature = (iconNode.textContent || '').trim();
-        if (ICON_LIGATURE_RE.test(ligature) && !icons.includes(ligature)) {
-          icons.push(ligature);
-        }
-      }
+      const icons = extractIconLigaturesFromElement(ctrl, true);
 
       if (!aria && icons.length === 0 && !role) continue;
 
@@ -173,6 +260,130 @@ function collectControlDescriptors(roots: Element[], maxItems: number): string[]
   }
 
   return out;
+}
+
+function collectTurnButtonDescriptors(roots: Element[], maxItems = 12): string[] {
+  const seenDescs = new Set<string>();
+  const out: string[] = [];
+
+  const scanPass = (skipThoughtChunk: boolean): void => {
+    const excludedSelector = skipThoughtChunk
+      ? 'ms-code-block, pre, ms-thought-chunk'
+      : 'ms-code-block, pre';
+
+    for (const root of roots) {
+      if (isOwnNode(root)) continue;
+      const controls = root.querySelectorAll('button, [role="button"]');
+      for (const ctrl of controls) {
+        if (isOwnNode(ctrl)) continue;
+        if (ctrl.closest(excludedSelector)) continue;
+
+        const tag = ctrl.tagName.toLowerCase();
+        const role = ctrl.getAttribute('role')?.trim();
+        const aria = sanitizeControlAriaLabel(ctrl.getAttribute('aria-label'));
+        const icons = extractIconLigaturesFromElement(ctrl, true);
+        const cls = sanitizeElementClasses(ctrl, 48);
+        const parentDesc = formatCompactElementTag(ctrl.parentElement);
+        const grandParentDesc = formatCompactElementTag(ctrl.parentElement?.parentElement ?? null);
+
+        const parts: string[] = [tag];
+        if (role && role !== 'button') parts.push(`role=${role}`);
+        if (aria) parts.push(`aria="${aria}"`);
+        if (icons.length > 0) parts.push(`icon=${icons.join(',')}`);
+        if (cls) parts.push(`cls="${cls}"`);
+        parts.push(`in=${parentDesc} > ${grandParentDesc}`);
+
+        const desc = parts.join(' ');
+        if (!seenDescs.has(desc)) {
+          seenDescs.add(desc);
+          out.push(desc);
+          if (out.length >= maxItems) return;
+        }
+      }
+    }
+  };
+
+  scanPass(true);
+  if (out.length === 0) {
+    scanPass(false);
+  }
+  return out;
+}
+
+interface TurnStructuralStats {
+  total: number;
+  rendered: number;
+  withButtons: number;
+  modelTurns: number;
+  turnOptionsCount: number;
+  activityStepsCount: number;
+  lastModelTurn: Element | null;
+  lastTurnWithButtons: Element | null;
+  lastModelRole: string;
+  lastModelCls: string;
+  lastModelChildTags: string[];
+}
+
+function findModelTurnsInDoc(doc: Document, allTurns: Element[]): Element[] {
+  if (doc === document) {
+    return findModelTurns();
+  }
+  return allTurns.filter((t) =>
+    Boolean(
+      t.querySelector('[data-turn-role="Model"], .chat-turn-container.model, .model-prompt-container') ||
+        (t.getAttribute('data-turn-role') || '').toLowerCase() === 'model'
+    )
+  );
+}
+
+function collectTurnStats(doc: Document): TurnStructuralStats {
+  const allTurns = Array.from(doc.querySelectorAll('ms-chat-turn')).filter((el) => !isOwnNode(el));
+  const rendered = allTurns.filter((t) => t.childElementCount > 0).length;
+  const turnsWithButtons = allTurns.filter((t) =>
+    Array.from(t.querySelectorAll('button')).some((b) => !isOwnNode(b))
+  );
+  const turnOptionsCount = Array.from(doc.querySelectorAll('ms-chat-turn-options')).filter(
+    (el) => !isOwnNode(el)
+  ).length;
+  const activityStepsCount = Array.from(doc.querySelectorAll('ms-agent-activity-steps')).filter(
+    (el) => !isOwnNode(el)
+  ).length;
+
+  const modelTurns = findModelTurnsInDoc(doc, allTurns);
+  const lastModelTurn = modelTurns.length > 0 ? modelTurns[modelTurns.length - 1] : null;
+  const lastTurnWithButtons =
+    turnsWithButtons.length > 0 ? turnsWithButtons[turnsWithButtons.length - 1] : null;
+
+  const roleHolder = lastModelTurn
+    ? lastModelTurn.hasAttribute('data-turn-role')
+      ? lastModelTurn
+      : lastModelTurn.querySelector('[data-turn-role]')
+    : null;
+  const lastModelRole = sanitizeDiagnosticText(roleHolder?.getAttribute('data-turn-role') || '').trim() || 'none';
+  const lastModelCls =
+    sanitizeElementClasses(lastModelTurn, 60) ||
+    sanitizeElementClasses(roleHolder, 60) ||
+    'none';
+  const lastModelChildTags = lastModelTurn
+    ? Array.from(lastModelTurn.children)
+        .filter((c) => !isOwnNode(c))
+        .slice(0, 6)
+        .map((c) => formatCompactElementTag(c))
+    : [];
+
+  return {
+    total: allTurns.length,
+    rendered,
+    withButtons: turnsWithButtons.length,
+    modelTurns: modelTurns.length,
+    turnOptionsCount,
+    activityStepsCount,
+    lastModelTurn,
+    lastTurnWithButtons,
+    lastModelRole,
+    lastModelCls,
+    lastModelChildTags,
+  };
 }
 
 /**
@@ -223,14 +434,28 @@ export function collectSanitizedDomHints(
     doc.querySelectorAll('ms-prompt-box, ms-prompt-input-wrapper, ms-chunk-input, footer')
   ).filter((el) => !isOwnNode(el));
 
-  const modelTurns = doc === document ? findModelTurns() : Array.from(doc.querySelectorAll('ms-chat-turn'));
-  const lastModelTurn = modelTurns.length > 0 ? modelTurns[modelTurns.length - 1] : null;
-  const footerRoots = lastModelTurn ? [lastModelTurn] : [];
+  const turnStats = collectTurnStats(doc);
+  const footerRoots = uniqueElements([turnStats.lastModelTurn, turnStats.lastTurnWithButtons]);
+  let footerControls = collectTurnButtonDescriptors(footerRoots, 12);
+  if (footerControls.length === 0 && turnStats.turnOptionsCount > 0) {
+    const optionsEls = Array.from(doc.querySelectorAll('ms-chat-turn-options')).filter(
+      (el) => !isOwnNode(el)
+    );
+    if (optionsEls.length > 0) {
+      footerControls = collectTurnButtonDescriptors([optionsEls[optionsEls.length - 1]], 12);
+    }
+  }
 
   const headerControls = collectControlDescriptors(headerRoots, 12);
   const composerControls = collectControlDescriptors(composerRoots, 12);
-  const footerControls = collectControlDescriptors(footerRoots, 12);
   const rightPanelInfo = getRightPanelVisibilityInfo(doc);
+
+  const footerSummary =
+    footerControls.length > 0
+      ? footerControls.join(' | ')
+      : turnStats.total > 0
+        ? `no-buttons (turns=${turnStats.total} rendered=${turnStats.rendered} options=${turnStats.turnOptionsCount} activitySteps=${turnStats.activityStepsCount} lastModelChildren=${turnStats.lastModelChildTags.join(',') || 'none'})`
+        : 'none';
 
   const lines: string[] = [
     `route: ${route}`,
@@ -242,7 +467,8 @@ export function collectSanitizedDomHints(
     }`,
     `header-controls: ${headerControls.length > 0 ? headerControls.join(' | ') : 'none'}`,
     `composer-controls: ${composerControls.length > 0 ? composerControls.join(' | ') : 'none'}`,
-    `turn-footer-controls: ${footerControls.length > 0 ? footerControls.join(' | ') : 'none'}`,
+    `turn-stats: total=${turnStats.total} rendered=${turnStats.rendered} withButtons=${turnStats.withButtons} modelTurns=${turnStats.modelTurns} options=${turnStats.turnOptionsCount} activitySteps=${turnStats.activityStepsCount} lastModelRole=${turnStats.lastModelRole} lastModelCls="${turnStats.lastModelCls}"`,
+    `turn-footer-controls: ${footerSummary}`,
   ];
 
   return sanitizeDiagnosticText(lines.join('\n'));
@@ -320,11 +546,30 @@ export function registerAiStudioHealthProbes(
             details: `Matched <${el.tagName.toLowerCase()}>${parentMs?.startsWith('ms-') ? ` inside <${parentMs}>` : ''}`,
           };
         }
-        const rawInputs = doc.querySelectorAll('textarea, [contenteditable="true"]').length;
+        const rawInputNodes = Array.from(
+          doc.querySelectorAll('textarea, [contenteditable="true"]')
+        ).filter((n) => !isOwnNode(n));
+        const inputTrace = rawInputNodes
+          .slice(0, 4)
+          .map(
+            (n) =>
+              `${formatCompactElementTag(n)} in=${formatCompactElementTag(n.parentElement)} > ${formatCompactElementTag(n.parentElement?.parentElement ?? null)}`
+          )
+          .join(' ; ');
+        const composerTags = Array.from(
+          doc.querySelectorAll('ms-prompt-box, ms-prompt-input-wrapper, ms-chunk-input, footer')
+        )
+          .filter((n) => !isOwnNode(n))
+          .slice(0, 4)
+          .map((n) => formatCompactElementTag(n))
+          .join(',');
         return {
           status: 'error',
           details: 'Prompt textarea selector did not match any composer input',
-          hint: `Found ${rawInputs} raw textarea/contenteditable node(s) on route ${getSanitizedRoutePattern(getPathname())}`,
+          hint: `Found ${rawInputNodes.length} raw textarea/contenteditable node(s) on route ${getSanitizedRoutePattern(getPathname())}`,
+          trace: capTrace(
+            `route=${getSanitizedRoutePattern(getPathname())} composers=${composerTags || 'none'} rawInputs(${rawInputNodes.length})=${inputTrace || 'none'}`
+          ),
         };
       },
     })
@@ -348,10 +593,14 @@ export function registerAiStudioHealthProbes(
           doc.querySelectorAll('ms-prompt-box, ms-prompt-input-wrapper, footer')
         ).filter((el) => !isOwnNode(el));
         const hints = collectControlDescriptors(composerRoots, 6);
+        const btnTrace = collectTurnButtonDescriptors(composerRoots, 8);
         return {
           status: 'error',
           details: 'Run/Stop button selector did not match',
           hint: hints.length > 0 ? `Composer controls: ${hints.join(' | ')}` : 'No composer buttons detected',
+          trace: capTrace(
+            `composerRoots=${composerRoots.map((r) => formatCompactElementTag(r)).join(',') || 'none'} | btns=${btnTrace.join(' ; ') || 'none'}`
+          ),
         };
       },
     })
@@ -383,14 +632,21 @@ export function registerAiStudioHealthProbes(
             status: 'warn',
             details: 'Model selector control matched, but active model ID could not be parsed',
             hint: `Control tag: <${ctrl.tagName.toLowerCase()}>`,
+            trace: capTrace(
+              `ctrl=${formatCompactElementTag(ctrl)} in=${formatCompactElementTag(ctrl.parentElement)} > ${formatCompactElementTag(ctrl.parentElement?.parentElement ?? null)}`
+            ),
           };
         }
         const hasPanel = Boolean(findRunSettingsPanel());
+        const rightPanel = getRightPanelVisibilityInfo(doc);
         return {
           status: 'warn',
           details: hasPanel
             ? 'Run Settings panel is mounted, but model selector control did not match'
             : 'Model selector not found (Run Settings panel may be collapsed or selector drifted)',
+          trace: capTrace(
+            `hasPanel=${hasPanel} rightPanelOpen=${rightPanel.open} panels=${rightPanel.panels}`
+          ),
         };
       },
     })
@@ -423,9 +679,16 @@ export function registerAiStudioHealthProbes(
               details: 'Left sidebar is collapsed',
             };
           }
+          const navHosts = Array.from(
+            doc.querySelectorAll('nav, aside, ms-navbar, mat-sidenav, ms-header, header')
+          )
+            .filter((el) => !isOwnNode(el))
+            .slice(0, 6)
+            .map((el) => formatCompactElementTag(el));
           return {
             status: 'warn',
             details: 'Left sidebar container did not match expected navigation selectors',
+            trace: capTrace(`navHosts=${navHosts.join(',') || 'none'}`),
           };
         }
         const navItems = Array.from(
@@ -454,6 +717,12 @@ export function registerAiStudioHealthProbes(
         return {
           status: 'warn',
           details: 'Sidebar container found, but 0 navigation items matched',
+          trace: capTrace(
+            `sidebar=${formatCompactElementTag(sidebar)} childCount=${sidebar.childElementCount} children=${Array.from(sidebar.children)
+              .slice(0, 5)
+              .map((c) => formatCompactElementTag(c))
+              .join(',') || 'none'}`
+          ),
         };
       },
     })
@@ -476,15 +745,29 @@ export function registerAiStudioHealthProbes(
         }
         const totalTurns = getChatTurnCount(doc);
         const userTurns = findUserTurns().length;
+        const turnStats = collectTurnStats(doc);
+        const roles = Array.from(
+          new Set(
+            Array.from(doc.querySelectorAll('ms-chat-turn [data-turn-role], ms-chat-turn[data-turn-role]'))
+              .filter((el) => !isOwnNode(el))
+              .map((el) => sanitizeDiagnosticText(el.getAttribute('data-turn-role') || '').trim())
+              .filter(Boolean)
+          )
+        ).slice(0, 6);
+        const trace = capTrace(
+          `turns=${turnStats.total} rendered=${turnStats.rendered} withBtn=${turnStats.withButtons} user=${userTurns} roles=${roles.join(',') || 'none'} opts=${turnStats.turnOptionsCount} steps=${turnStats.activityStepsCount}`
+        );
         if (totalTurns > userTurns) {
           return {
             status: 'error',
             details: `Found ${totalTurns} chat turn(s) (${userTurns} user) but 0 matched model turn selectors`,
+            trace,
           };
         }
         return {
           status: 'warn',
           details: `Found ${totalTurns} turn(s), all classified as user turns (0 model turns matched)`,
+          trace,
         };
       },
     })
@@ -529,7 +812,17 @@ export function registerAiStudioHealthProbes(
           };
         }
 
+        const turnStats = collectTurnStats(doc);
+        const traceRoots = uniqueElements([latestCompletedTurn, turnStats.lastTurnWithButtons]);
         const footerHints = collectControlDescriptors([latestCompletedTurn], 8);
+        const turnBtnDescs = collectTurnButtonDescriptors(traceRoots, 12);
+        const btnSummary =
+          turnBtnDescs.length > 0
+            ? turnBtnDescs.join(' ; ')
+            : `none (children=${turnStats.lastModelChildTags.join(',') || 'none'})`;
+        const trace = capTrace(
+          `turns=${turnStats.total} rendered=${turnStats.rendered} withBtn=${turnStats.withButtons} model=${turnStats.modelTurns} opts=${turnStats.turnOptionsCount} steps=${turnStats.activityStepsCount} lastRole=${turnStats.lastModelRole} lastCls="${turnStats.lastModelCls}" | btns=${btnSummary}`
+        );
         return {
           status: 'warn',
           details:
@@ -539,7 +832,10 @@ export function registerAiStudioHealthProbes(
           hint:
             footerHints.length > 0
               ? `Last turn controls: ${footerHints.join(' | ')}`
-              : 'No action buttons found inside last model turn',
+              : turnBtnDescs.length > 0
+                ? `Detected buttons: ${turnBtnDescs.slice(0, 4).join(' | ')}`
+                : 'No action buttons found inside last model turn',
+          trace,
         };
       },
     })
@@ -573,17 +869,29 @@ export function registerAiStudioHealthProbes(
             details: 'Chat title matched (token counter panel collapsed)',
           };
         }
+        const rightPanel = getRightPanelVisibilityInfo(doc);
+        const headerTags = Array.from(
+          doc.querySelectorAll('ms-prompt-header, ms-header, ms-token-status, ms-token-count')
+        )
+          .filter((el) => !isOwnNode(el))
+          .slice(0, 6)
+          .map((el) => formatCompactElementTag(el));
+        const trace = capTrace(
+          `hasTitle=${hasTitle} tokenFound=${tokenStatus.found} tokenLoading=${tokenStatus.loading} rightPanelOpen=${rightPanel.open} panels=${rightPanel.panels} nodes=${headerTags.join(',') || 'none'}`
+        );
         if (hasTitle || tokenStatus.found) {
           return {
             status: 'warn',
             details: hasTitle
               ? 'Chat title element matched, but token counter was not found'
               : 'Token counter readable, but chat title element did not match',
+            trace,
           };
         }
         return {
           status: 'warn',
           details: 'Neither chat title element nor token counter matched',
+          trace,
         };
       },
     })

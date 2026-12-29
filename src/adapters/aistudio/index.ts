@@ -107,6 +107,16 @@ export {
   registerAiStudioHealthProbes,
   type AiStudioHealthProbeOptions,
 } from './health-probes';
+export {
+  cancelActiveDomPicker,
+  extractSanitizedElementTree,
+  startSanitizedDomPicker,
+  type DomPickerOptions,
+  type ExtractElementTreeOptions,
+  type SanitizedPickerButtonDescriptor,
+  type SanitizedPickerNode,
+  type SanitizedPickerPayload,
+} from './dom-picker';
 export * from './types';
 
 export const aistudioAdapter: AiStudioAdapter = {

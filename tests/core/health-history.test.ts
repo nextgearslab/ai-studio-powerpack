@@ -213,6 +213,114 @@ describe('health-history pure helpers', () => {
     expect(full).toContain('Sample Plugin Error');
     expect(full).toContain('DOM Snapshot: captured');
   });
+
+  it('redacts PII/extension origins in trace, updates missing trace on 30-min dedupe, and preserves trace in Diagnostic Report after route change', async () => {
+    const t0 = 1_700_000_000_000;
+
+    // 1. Initial entry without trace, then duplicate within 30 min WITH trace -> updates trace & scrubs PII
+    const first = recordHealthHistoryEvent([], {
+      kind: 'check-warn',
+      sourceId: 'dom:turn-footer',
+      label: 'Model Turn Action Footer',
+      category: 'dom',
+      severity: 'warn',
+      message: '0/2 model turns expose footer',
+      route: '/prompts/1AbCdEfGhIjKlMnOpQr',
+      version: '1.2.0',
+      now: t0,
+    });
+    expect(first.event.trace).toBeUndefined();
+
+    const second = recordHealthHistoryEvent(first.next, {
+      kind: 'check-warn',
+      sourceId: 'dom:turn-footer',
+      label: 'Model Turn Action Footer',
+      category: 'dom',
+      severity: 'warn',
+      message: '0/2 model turns expose footer',
+      trace:
+        'btns=button aria="Rate" icon=thumb_up in=div.bar > ms-chat-turn-options src=chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef/content.js moz-extension://1234-abcd/bg.js https://aistudio.google.com/prompts/9XyZ1234567890Ab?token=secret dev@example.test',
+      route: '/prompts/9ZyXwVuTsRqPoNmLkJi',
+      version: '1.2.0',
+      now: t0 + 5 * 60 * 1000,
+    });
+    expect(second.next).toHaveLength(1);
+    expect(second.event.count).toBe(2);
+    expect(second.event.trace).toContain('in=div.bar > ms-chat-turn-options');
+    expect(second.event.trace).toContain('ext://content.js');
+    expect(second.event.trace).toContain('ext://bg.js');
+    expect(second.event.trace).toContain('/prompts/<redacted>');
+    expect(second.event.trace).toContain('<redacted-email>');
+    expect(second.event.trace).not.toContain('chrome-extension://');
+    expect(second.event.trace).not.toContain('moz-extension://');
+    expect(second.event.trace).not.toContain('9XyZ1234567890Ab');
+    expect(second.event.trace).not.toContain('token=secret');
+    expect(second.event.trace).not.toContain('dev@example.test');
+
+    // Duplicate without trace preserves existing trace
+    const third = recordHealthHistoryEvent(second.next, {
+      kind: 'check-warn',
+      sourceId: 'dom:turn-footer',
+      label: 'Model Turn Action Footer',
+      category: 'dom',
+      severity: 'warn',
+      message: '0/2 model turns expose footer',
+      route: '/prompts/9ZyXwVuTsRqPoNmLkJi',
+      version: '1.2.0',
+      now: t0 + 10 * 60 * 1000,
+    });
+    expect(third.event.count).toBe(3);
+    expect(third.event.trace).toBe(second.event.trace);
+
+    // 2. End-to-end HealthMonitor: warning fires on chat route, user navigates away to /prompts/new_chat,
+    //    and Markdown Diagnostic Report STILL contains the persisted trace under Persisted Issue History!
+    const backend = createMemoryBackend();
+    const storage = new StorageManager(backend);
+    let currentRoute = '/prompts/1AbCdEfGhIjKlMnOpQr';
+    const health = new HealthMonitor({
+      retryDelayMs: 0,
+      storage,
+      getVersion: () => '1.2.0',
+      getRoute: () => currentRoute,
+    });
+    await health.loadHistory();
+
+    let onChat = true;
+    health.registerCheck({
+      id: 'dom:turn-footer',
+      name: 'Model Turn Action Footer',
+      category: 'dom',
+      applies: () => onChat,
+      run: () => ({
+        status: 'warn',
+        details: '0/1 model turn exposes footer',
+        trace: 'turns=1 withBtn=1 | btns=button aria="Feedback" icon=spark in=div.new-bar > ms-chat-turn-options',
+      }),
+    });
+
+    await health.runAllChecks();
+    await health.flushHistory();
+
+    // User navigates away to /prompts/new_chat where dom:turn-footer is now skipped
+    onChat = false;
+    currentRoute = '/prompts/new_chat';
+    await health.runAllChecks();
+
+    const reportAfterNav = health.buildDiagnosticReport({
+      version: '1.2.0',
+      routePattern: '/prompts/new_chat',
+      enabledPlugins: ['read-aloud'],
+    });
+
+    expect(reportAfterNav).toContain('## Persisted Issue History (Last 5)');
+    expect(reportAfterNav).toContain('dom:turn-footer');
+    expect(reportAfterNav).toContain(
+      'Trace: `turns=1 withBtn=1 | btns=button aria="Feedback" icon=spark in=div.new-bar > ms-chat-turn-options`'
+    );
+
+    health.dispose();
+    storage.dispose();
+  });
 });
 
 describe('HealthMonitor persistence across reloads & Diagnostics modal history tab', () => {

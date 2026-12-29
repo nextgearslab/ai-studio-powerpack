@@ -4,6 +4,7 @@ import type { PersistedHealthEvent, PersistedHealthEventKind } from './types';
 export const MAX_HEALTH_HISTORY_ENTRIES = 75;
 export const HEALTH_HISTORY_DEDUPE_WINDOW_MS = 30 * 60 * 1000;
 export const MAX_EVENT_DOM_SNAPSHOT_CHARS = 1800;
+export const MAX_EVENT_TRACE_CHARS = 600;
 
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const PROMPT_ID_PATH_RE =
@@ -14,7 +15,7 @@ const WINDOWS_USER_PATH_RE = /[A-Za-z]:\\Users\\[^\\\s"'`<>|]+(?:\\[^\s"'`<>|]*)
 const WINDOWS_USER_FWD_PATH_RE = /[A-Za-z]:\/Users\/[^/\s"'`<>|]+(?:\/[^\s"'`<>|]*)?/gi;
 const WINDOWS_ABS_PATH_RE = /[A-Za-z]:\\(?:[^\\\s"'`<>|]+\\)+[^\s"'`<>|]*/g;
 const POSIX_HOME_PATH_RE = /(?:\/Users\/|\/home\/)[^/\s"'`<>|]+(?:\/[^\s"'`<>|]*)?/g;
-const EXT_ORIGIN_RE = /(?:chrome-extension:\/\/[a-z]{32}|moz-extension:\/\/[a-f0-9-]+)\//gi;
+const EXT_ORIGIN_RE = /(?:chrome-extension|moz-extension):\/\/[a-z0-9-]+\/?/gi;
 const LONG_QUOTED_TEXT_RE = /(["'`])[^"'`\n]{120,}\1/g;
 
 const STATIC_PROMPT_SEGMENTS = new Set([
@@ -112,6 +113,15 @@ export function scrubHealthDomSnapshot(raw: string | null | undefined): string |
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+export function scrubHealthTrace(raw: string | null | undefined): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const cleaned = scrubHealthText(raw, {
+    preserveNewlines: false,
+    maxLength: MAX_EVENT_TRACE_CHARS,
+  });
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 export function buildHealthFingerprint(
   kind: PersistedHealthEventKind,
   sourceId: string,
@@ -135,6 +145,7 @@ export interface RecordHealthHistoryInput {
   severity: 'warn' | 'fail';
   message: string;
   details?: string;
+  trace?: string;
   route: string;
   version: string;
   buildCommit?: string;
@@ -193,6 +204,7 @@ export function normalizePersistedHealthHistory(raw: unknown): PersistedHealthEv
       severity,
       message,
       details: item.details ? scrubHealthText(item.details, { maxLength: 600 }) || undefined : undefined,
+      trace: scrubHealthTrace(item.trace),
       route,
       version: typeof item.version === 'string' && item.version.trim() ? item.version.trim() : 'unknown',
       buildCommit:
@@ -239,6 +251,7 @@ export function recordHealthHistoryEvent(
       ? input.buildTime.trim()
       : BUILD_TIME || undefined;
   const domSnapshot = scrubHealthDomSnapshot(input.domSnapshot);
+  const trace = scrubHealthTrace(input.trace);
   const fingerprint = buildHealthFingerprint(input.kind, sourceId, message);
 
   const list = [...history];
@@ -260,6 +273,7 @@ export function recordHealthHistoryEvent(
       severity: input.severity === 'fail' ? 'fail' : existing.severity,
       message,
       details: details ?? existing.details,
+      trace: existing.trace ?? trace,
       version,
       buildCommit,
       buildTime: buildTime ?? existing.buildTime,
@@ -282,6 +296,7 @@ export function recordHealthHistoryEvent(
       severity: input.severity,
       message,
       details,
+      trace,
       route,
       version,
       buildCommit,
@@ -320,6 +335,7 @@ export function mergePersistedHealthHistories(
       severity: ev.severity,
       message: ev.message,
       details: ev.details,
+      trace: ev.trace,
       route: ev.route,
       version: ev.version,
       buildCommit: ev.buildCommit,
@@ -382,6 +398,16 @@ export function formatSingleIncidentReport(event: PersistedHealthEvent): string 
     lines.push('', '## Details', event.details);
   }
 
+  if (event.trace && event.trace.trim().length > 0) {
+    lines.push(
+      '',
+      '## Structural Trace (at Failure Time)',
+      '```text',
+      event.trace.trim(),
+      '```'
+    );
+  }
+
   if (event.domSnapshot && event.domSnapshot.trim().length > 0) {
     lines.push(
       '',
@@ -436,6 +462,9 @@ export function formatHistoryReport(
       lines.push(`  - Message: ${ev.message}`);
       if (ev.details) {
         lines.push(`  - Details: ${ev.details}`);
+      }
+      if (ev.trace) {
+        lines.push(`  - Trace: \`${ev.trace.replace(/`/g, "'")}\``);
       }
       lines.push(
         `  - Meta: Route \`${ev.route}\` · v${ev.version}${evBuildTag ? ` · build ${evBuildTag}` : ''} · Last ${lastIso}${ev.count > 1 ? ` · First ${firstIso}` : ''}`

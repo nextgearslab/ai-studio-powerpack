@@ -3,6 +3,7 @@ import {
   collectSanitizedDomHints,
   getSanitizedRoutePattern,
   registerAiStudioHealthProbes,
+  startSanitizedDomPicker,
 } from '../adapters/aistudio';
 import { getUrlModel, isNewChatPath } from '../adapters/aistudio/selectors';
 import { IsolatedBridgeClient } from '../core/bridge';
@@ -188,6 +189,7 @@ async function bootstrap(): Promise<void> {
         domSnapshot: includeDomSnapshot ? collectSanitizedDomHints(document) : undefined,
       };
     },
+    onPickElement: () => startSanitizedDomPicker(),
   });
 
   const syncHealthPillBadge = (summary: HealthSummary): void => {

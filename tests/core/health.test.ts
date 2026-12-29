@@ -477,6 +477,85 @@ describe('AI Studio sanitized DOM hints & route-aware probes', () => {
     dispose();
   });
 
+  it('dom:turn-footer emits a PII-free structural trace with real button aria, icon, cls, parent, and grandparent when expected footer selectors miss', async () => {
+    const turn = document.createElement('ms-chat-turn');
+    turn.className = 'model-turn _nghost-abc-1';
+    const roleWrap = document.createElement('div');
+    roleWrap.setAttribute('data-turn-role', 'Model');
+    roleWrap.className = 'chat-turn-container model _ngcontent-abc-1';
+
+    const secretPara = document.createElement('p');
+    secretPara.textContent = 'SUPER CONFIDENTIAL CLIENT CONTRACT NUMBER 55443322';
+
+    const optsHost = document.createElement('ms-chat-turn-options');
+    optsHost.className = 'options-tray _ngcontent-abc-1';
+    const actionsRow = document.createElement('div');
+    actionsRow.className = 'drifted-actions-bar _ngcontent-abc-1';
+
+    const rateBtn = document.createElement('button');
+    rateBtn.className = 'mdc-icon-button _ngcontent-abc-1';
+    rateBtn.setAttribute('aria-label', 'Rate answer');
+    const rateIcon = document.createElement('span');
+    rateIcon.className = 'google-symbols';
+    rateIcon.textContent = 'sentiment_satisfied';
+    const arbitraryLabel = document.createElement('span');
+    arbitraryLabel.textContent = 'PRIVATE_BUTTON_PROSE_DO_NOT_LEAK';
+    rateBtn.append(rateIcon, arbitraryLabel);
+
+    const exportBtn = document.createElement('button');
+    exportBtn.className = 'export-btn _ngcontent-abc-1';
+    exportBtn.setAttribute('aria-label', 'Export snippet');
+    const exportIcon = document.createElement('span');
+    exportIcon.className = 'material-symbols-outlined';
+    exportIcon.textContent = 'ios_share';
+    exportBtn.appendChild(exportIcon);
+
+    actionsRow.append(rateBtn, exportBtn);
+    optsHost.appendChild(actionsRow);
+    roleWrap.append(secretPara, optsHost);
+    turn.appendChild(roleWrap);
+
+    const activitySteps = document.createElement('ms-agent-activity-steps');
+    turn.appendChild(activitySteps);
+    document.body.appendChild(turn);
+
+    const health = new HealthMonitor({ retryDelayMs: 0 });
+    const dispose = registerAiStudioHealthProbes(health, {
+      doc: document,
+      getPathname: () => '/prompts/1AbCdEfGhIjKlMnOpQr',
+      getHref: () => 'https://aistudio.google.com/prompts/1AbCdEfGhIjKlMnOpQr',
+    });
+
+    const summary = await health.runAllChecks();
+    const check = summary.checks.find((c) => c.id === 'dom:turn-footer');
+    expect(check?.status).toBe('warn');
+    expect(check?.trace).toBeTruthy();
+    expect(check!.trace!.length).toBeLessThanOrEqual(600);
+    expect(check?.trace).toContain('aria="Rate answer"');
+    expect(check?.trace).toContain('icon=sentiment_satisfied');
+    expect(check?.trace).toContain('aria="Export snippet"');
+    expect(check?.trace).toContain('icon=ios_share');
+    expect(check?.trace).toContain('in=div.drifted-actions-bar > ms-chat-turn-options.options-tray');
+    expect(check?.trace).toContain('opts=1');
+    expect(check?.trace).toContain('steps=1');
+    expect(check?.trace).not.toContain('_ngcontent');
+    expect(check?.trace).not.toContain('_nghost');
+    expect(check?.trace).not.toContain('SUPER CONFIDENTIAL CLIENT CONTRACT');
+    expect(check?.trace).not.toContain('PRIVATE_BUTTON_PROSE_DO_NOT_LEAK');
+
+    // collectSanitizedDomHints also reports turn stats & button descriptors (never dead-ending at none)
+    const snapshot = collectSanitizedDomHints(document, '/prompts/1AbCdEfGhIjKlMnOpQr');
+    expect(snapshot).toContain(
+      'turn-stats: total=1 rendered=1 withButtons=1 modelTurns=1 options=1 activitySteps=1 lastModelRole=Model lastModelCls="model-turn"'
+    );
+    expect(snapshot).toContain('aria="Rate answer" icon=sentiment_satisfied');
+    expect(snapshot).toContain('in=div.drifted-actions-bar > ms-chat-turn-options.options-tray');
+    expect(snapshot).not.toContain('SUPER CONFIDENTIAL CLIENT CONTRACT');
+    expect(snapshot).not.toContain('PRIVATE_BUTTON_PROSE_DO_NOT_LEAK');
+
+    dispose();
+  });
+
   it('dom:sidebar-nav recognizes native <a> links and current AI Studio nav labels cleanly', async () => {
     const nav = document.createElement('nav');
     vi.spyOn(nav, 'getBoundingClientRect').mockReturnValue({
@@ -1039,6 +1118,79 @@ describe('Bridge ping/pong heartbeat & PluginManager/Modal integration', () => {
     await manager.disposeAll();
     storage.dispose();
     errSpy.mockRestore();
+  });
+
+  it('renders Pick Element button in HealthDiagnosticsModal, invokes injected callback, copies JSON, and restores modal state', async () => {
+    const storage = new StorageManager(createMemoryBackend());
+    const health = new HealthMonitor({ retryDelayMs: 0 });
+    const ui = new ShadowHostManager(storage);
+    await ui.mount();
+
+    const writeTextSpy = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextSpy },
+    });
+    const toastSpy = vi.spyOn(ui, 'toast');
+
+    let resolvePick: ((res: { canceled: boolean; levels?: number; payloadJson?: string }) => void) | null =
+      null;
+    const onPickElement = vi.fn(
+      () =>
+        new Promise<{ canceled: boolean; levels?: number; payloadJson?: string }>((resolve) => {
+          resolvePick = resolve;
+        })
+    );
+
+    const modal = new HealthDiagnosticsModal({
+      health,
+      ui,
+      getReportMeta: () => ({
+        version: '1.2.0',
+        routePattern: '/prompts/new_chat',
+        enabledPlugins: [],
+      }),
+      onPickElement,
+    });
+
+    modal.open();
+    expect(modal.isOpen()).toBe(true);
+
+    const shadow = document.getElementById('aispp-shadow-host')?.shadowRoot;
+    const pickBtn = shadow?.querySelector<HTMLButtonElement>('button[data-action="pick-element"]');
+    expect(pickBtn).toBeTruthy();
+    expect(pickBtn?.textContent).toContain('Pick Element');
+
+    // Clicking Pick Element closes modal during pick mode and invokes injected callback
+    pickBtn?.click();
+    expect(onPickElement).toHaveBeenCalledTimes(1);
+    expect(modal.isOpen()).toBe(false);
+
+    // Resolving pick copies JSON, shows toast, and reopens modal
+    const sampleJson = JSON.stringify({ route: '/prompts/new_chat', levels: 4, chain: [] });
+    resolvePick!({ canceled: false, levels: 4, payloadJson: sampleJson });
+    await vi.waitFor(() => {
+      expect(modal.isOpen()).toBe(true);
+    });
+    expect(writeTextSpy).toHaveBeenCalledWith(sampleJson);
+    expect(toastSpy).toHaveBeenCalledWith(
+      'Copied sanitized DOM structure (4 levels)',
+      expect.objectContaining({ level: 'info' })
+    );
+
+    // Canceling pick does not write to clipboard, still cleanly restores modal
+    writeTextSpy.mockClear();
+    pickBtn?.click();
+    expect(modal.isOpen()).toBe(false);
+    resolvePick!({ canceled: true });
+    await vi.waitFor(() => {
+      expect(modal.isOpen()).toBe(true);
+    });
+    expect(writeTextSpy).not.toHaveBeenCalled();
+
+    modal.dispose();
+    health.dispose();
+    storage.dispose();
   });
 
   it('falls back to injected BUILD_VERSION in default HealthMonitor version provider when chrome.runtime.getManifest is unavailable or throws', async () => {
