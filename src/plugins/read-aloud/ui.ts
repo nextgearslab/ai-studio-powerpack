@@ -6,6 +6,8 @@ import {
   hasMeasuredLayout,
   listenViewportResize,
   observeElementResize,
+  registerFloatingWidget,
+  resolveFloatingWidgets,
   type EdgePosition,
 } from '../../core/ui/position';
 import {
@@ -23,6 +25,8 @@ import {
 } from './speech';
 
 const PANEL_ID = 'player-dock';
+const READ_ALOUD_WIDGET_ID = 'read-aloud-dock';
+const READ_ALOUD_WIDGET_PRIORITY = 40;
 const DOCK_FALLBACK_SIZE = { width: 416, height: 84 } as const;
 const DEFAULT_DOCK_POS: EdgePosition = {
   anchorX: 'right',
@@ -77,6 +81,7 @@ export class ReadAloudUi {
   private dockEl: HTMLDivElement | null = null;
   private unbindResize: (() => void) | null = null;
   private unbindElementResize: (() => void) | null = null;
+  private unregisterCollisionWidget: (() => void) | null = null;
   private pendingClampRafId: number | null = null;
   private barEl: HTMLDivElement | null = null;
   private playPauseBtn: HTMLButtonElement | null = null;
@@ -645,6 +650,15 @@ export class ReadAloudUi {
     this.dockEl = h('div', { className: 'aispp-ra-dock' }, this.popoverEl, this.barEl);
     this.ui.mountFloatingPanel(PANEL_ID, this.dockEl);
     this.mounted = true;
+    this.unregisterCollisionWidget?.();
+    this.unregisterCollisionWidget = registerFloatingWidget({
+      id: READ_ALOUD_WIDGET_ID,
+      element: this.dockEl,
+      priority: READ_ALOUD_WIDGET_PRIORITY,
+      fallbackSize: DOCK_FALLBACK_SIZE,
+      getDesiredPosition: () => DEFAULT_DOCK_POS,
+      applyDesired: () => this.applyDockOwnPosition(),
+    });
     this.unbindElementResize?.();
     this.unbindElementResize = observeElementResize(this.dockEl, () => {
       this.applyDockPosition();
@@ -656,12 +670,18 @@ export class ReadAloudUi {
     }, this.timers);
   }
 
-  private applyDockPosition(): void {
+  private applyDockOwnPosition(): void {
     if (!this.dockEl) return;
     applyDefaultEdgePosition(this.dockEl, DEFAULT_DOCK_POS, {
       fallbackSize: DOCK_FALLBACK_SIZE,
       margin: DEFAULT_VIEWPORT_MARGIN,
     });
+  }
+
+  private applyDockPosition(): void {
+    if (!this.dockEl) return;
+    this.applyDockOwnPosition();
+    resolveFloatingWidgets();
     if (!hasMeasuredLayout(this.dockEl) && this.pendingClampRafId === null && typeof window.requestAnimationFrame === 'function') {
       this.pendingClampRafId = window.requestAnimationFrame(() => {
         this.pendingClampRafId = null;
@@ -678,6 +698,8 @@ export class ReadAloudUi {
       window.cancelAnimationFrame(this.pendingClampRafId);
       this.pendingClampRafId = null;
     }
+    this.unregisterCollisionWidget?.();
+    this.unregisterCollisionWidget = null;
     this.unbindResize?.();
     this.unbindResize = null;
     this.unbindElementResize?.();

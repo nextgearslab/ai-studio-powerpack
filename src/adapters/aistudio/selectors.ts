@@ -751,7 +751,7 @@ export function findSystemInstructionsToggle(doc: Document = document): HTMLElem
 
 export function findMicButton(): HTMLButtonElement | null {
   const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).filter(
-    (b) => !isOwnUiNode(b) && isElementVisible(b)
+    (b) => !isOwnUiNode(b) && !b.hasAttribute('data-aispp-composer-action') && isElementVisible(b)
   );
 
   let btn = buttons.find((b) => {

@@ -1225,12 +1225,13 @@ describe('real-links sidebar glow-up, live reactivity, and 1-click lineage popov
       'real-links:pin-jump:prompt_gamma_01',
     ]);
 
-    // 3. Quick Sort control: sort by "Name (Z → A)" -> gamma, beta, alpha; resets select back to ""
+    // 3. Auto-Sort control: select "Auto: Name (Z → A)" -> stays selected & highlighted, persists setting
     sortSelect.value = 'title-desc';
     sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
     await new Promise((r) => setTimeout(r, 15));
 
-    expect(sortSelect.value).toBe('');
+    expect(sortSelect.value).toBe('title-desc');
+    expect(sortSelect.classList.contains('is-auto-active')).toBe(true);
     expect(getCards().map((c) => c.dataset.pinId)).toEqual([
       'prompt_gamma_01',
       'prompt_beta_01',
@@ -1242,19 +1243,166 @@ describe('real-links sidebar glow-up, live reactivity, and 1-click lineage popov
       'prompt_alpha_01',
     ]);
 
-    // 4. Quick Sort by "Largest lineage" -> alpha (3 chats) moves to top
-    sortSelect.value = 'chain-size';
+    // Pinning a new chat ("Project Delta") while Auto: Name (Z -> A) is active auto-places it between Gamma and Beta!
+    await new Promise<{ pinned: boolean; count: number }>((resolve) => {
+      bus.emit('pins:toggle', {
+        id: 'prompt_delta_01',
+        title: 'Project Delta',
+        followLineage: true,
+        onHandled: resolve,
+      });
+    });
+    expect(getCards().map((c) => c.dataset.pinId)).toEqual([
+      'prompt_gamma_01',
+      'prompt_delta_01',
+      'prompt_beta_01',
+      'prompt_alpha_01',
+    ]);
+    expect(getSidebarPinOrder()).toEqual([
+      'prompt_gamma_01',
+      'prompt_delta_01',
+      'prompt_beta_01',
+      'prompt_alpha_01',
+    ]);
+
+    // 4. Switch to "Auto: Recently active" -> live chatStats update floats newly active chat to the top
+    sortSelect.value = 'recent';
     sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
     await new Promise((r) => setTimeout(r, 15));
+    expect(sortSelect.value).toBe('recent');
 
-    expect(getCards()[0].dataset.pinId).toBe('prompt_alpha_01');
-    expect(getSidebarPinOrder()[0]).toBe('prompt_alpha_01');
+    await storage.set(STORAGE_KEYS.dataKey('handoff-workflow', 'chatStats'), {
+      prompt_gamma_01: {
+        promptId: 'prompt_gamma_01',
+        firstSeenAt: 1000,
+        lastActiveAt: Date.now() + 50_000,
+        activeDurationMs: 1000,
+        turns: 2,
+        peakContextTokens: 1000,
+        totalTokens: 2000,
+        totalInputTokens: 1500,
+        totalOutputTokens: 500,
+        totalThinkingTokens: 0,
+        estimatedCostUsd: 0.01,
+        modelsUsed: ['gemini-4-neon'],
+        canceledTurns: 0,
+        safetyTurns: 0,
+      },
+    });
+    expect(getCards()[0].dataset.pinId).toBe('prompt_gamma_01');
+    expect(getSidebarPinOrder()[0]).toBe('prompt_gamma_01');
 
-    // 5. Sort select hides & disables when < 2 pins remain
+    // 5. Clicking Move down while Auto-Sort is active applies move AND automatically switches mode back to 'manual'
+    const topMoveDown = getCards()[0].querySelector<HTMLButtonElement>('button[aria-label="Move down"]')!;
+    topMoveDown.click();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(sortSelect.value).toBe('manual');
+    expect(sortSelect.classList.contains('is-auto-active')).toBe(false);
+    expect(getCards()[1].dataset.pinId).toBe('prompt_gamma_01');
+
+    // 6. Auto-Sort select remains available even with 1 pin so users can set it before pinning more
     await storage.set(STORAGE_KEYS.dataKey('real-links', PINS_DATA_KEY), [initialPins[0]]);
-    expect(sortSelect.hidden).toBe(true);
-    expect(sortSelect.disabled).toBe(true);
+    expect(sortSelect.hidden).toBe(false);
+    expect(sortSelect.disabled).toBe(false);
 
     await manager.disposeAll();
+  });
+
+  it('collapses and expands the sidebar PINNED section with persisted state across reloads and cross-tab sync', async () => {
+    window.history.replaceState({}, '', '/prompts/prompt_alpha_01');
+    const nav = createExpandedSidebarDom('Project Alpha');
+
+    const backend = createMemoryBackend({
+      [STORAGE_KEYS.dataKey('real-links', PINS_DATA_KEY)]: [
+        { id: 'prompt_alpha_01', title: 'Project Alpha', pinnedAt: 1000, followLineage: true },
+        { id: 'prompt_beta_01', title: 'Project Beta', pinnedAt: 2000, followLineage: true },
+      ],
+    });
+    const storage = new StorageManager(backend);
+    const bus = new EventBus();
+    const uiHarness = createMockUiHarness();
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+
+    const manager = new PluginManager({
+      bus,
+      bridge,
+      storage,
+      ui: uiHarness.ui,
+      adapter: aistudioAdapter,
+    });
+    manager.register(realLinksPlugin);
+    await manager.boot();
+
+    // Initially expanded
+    const getSection = () => nav.querySelector<HTMLElement>('section[data-aispp-sidebar-pins="1"]')!;
+    const getToggleBtn = () => getSection().querySelector<HTMLButtonElement>('button.aispp-sp-toggle')!;
+    const getList = () => getSection().querySelector<HTMLElement>('.aispp-sp-list')!;
+
+    expect(getSection().classList.contains('is-collapsed')).toBe(false);
+    expect(getToggleBtn().getAttribute('aria-expanded')).toBe('true');
+    expect(getList().hidden).toBe(false);
+    expect(getToggleBtn().querySelector('.aispp-sp-count')).toBeNull();
+
+    // Click to collapse -> hides list, shows (2) count, persists sidebarPinsCollapsed: true
+    getToggleBtn().click();
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(getSection().classList.contains('is-collapsed')).toBe(true);
+    expect(getToggleBtn().getAttribute('aria-expanded')).toBe('false');
+    expect(getList().hidden).toBe(true);
+    expect(getToggleBtn().querySelector('.aispp-sp-count')?.textContent).toBe('(2)');
+
+    const savedSettings = await storage.get<{ sidebarPinsCollapsed?: boolean }>(
+      STORAGE_KEYS.settingsKey('real-links'),
+      {}
+    );
+    expect(savedSettings.sidebarPinsCollapsed).toBe(true);
+
+    // Simulate reload: dispose and boot a fresh PluginManager against the same storage
+    await manager.disposeAll();
+    const manager2 = new PluginManager({
+      bus: new EventBus(),
+      bridge,
+      storage: new StorageManager(backend),
+      ui: createMockUiHarness().ui,
+      adapter: aistudioAdapter,
+    });
+    manager2.register(realLinksPlugin);
+    await manager2.boot();
+
+    expect(getSection().classList.contains('is-collapsed')).toBe(true);
+    expect(getToggleBtn().getAttribute('aria-expanded')).toBe('false');
+    expect(getList().hidden).toBe(true);
+
+    // Click again to expand -> restores visible list and persists false
+    getToggleBtn().click();
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(getSection().classList.contains('is-collapsed')).toBe(false);
+    expect(getToggleBtn().getAttribute('aria-expanded')).toBe('true');
+    expect(getList().hidden).toBe(false);
+
+    const savedAfterExpand = await storage.get<{ sidebarPinsCollapsed?: boolean }>(
+      STORAGE_KEYS.settingsKey('real-links'),
+      {}
+    );
+    expect(savedAfterExpand.sidebarPinsCollapsed).toBe(false);
+
+    // Cross-tab sync: external storage update immediately collapses sidebar
+    await backend.set({
+      [STORAGE_KEYS.settingsKey('real-links')]: {
+        includeSavedModelOnPlayground: true,
+        sidebarPinsCollapsed: true,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(getSection().classList.contains('is-collapsed')).toBe(true);
+    expect(getList().hidden).toBe(true);
+
+    await manager2.disposeAll();
   });
 });

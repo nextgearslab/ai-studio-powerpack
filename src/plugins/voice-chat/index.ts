@@ -1,7 +1,17 @@
-import type { MicSnapshot } from '../../adapters/aistudio/types';
+import type { ComposerMicMountHandle, MicSnapshot } from '../../adapters/aistudio/types';
 import type { PluginContext, PowerpackPlugin, SelectOption } from '../../core/types';
-import { clearChildren, h } from '../../core/ui/dom';
+import type { EdgePosition } from '../../core/ui/position';
+import {
+  createInitialVoiceMachineState,
+  transitionVoiceState,
+  type VoiceEffect,
+  type VoiceEvent,
+  type VoiceMachineState,
+  type VoiceState,
+} from './state-machine';
+import { VOICE_CHAT_CSS } from './styles';
 import { chunkTextForSpeech, pickPreferredVoice } from './tts';
+import { VoiceChatUi } from './ui';
 
 export interface VoiceChatSettings extends Record<string, unknown> {
   voiceMode: boolean;
@@ -13,11 +23,53 @@ export interface VoiceChatSettings extends Record<string, unknown> {
   voiceName: string;
   rate: number;
   silenceSec: number;
+  panelPos: EdgePosition | null;
   panelX: number | null;
   panelY: number | null;
 }
 
-type VoiceState = 'IDLE' | 'LISTENING' | 'GENERATING' | 'SPEAKING';
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  readonly isFinal: boolean;
+  readonly length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionResultEventLike extends Event {
+  readonly resultIndex: number;
+  readonly results: {
+    readonly length: number;
+    [index: number]: SpeechRecognitionResultLike;
+  };
+}
+
+interface SpeechRecognitionErrorEventLike extends Event {
+  readonly error: string;
+}
+
+export interface SpeechRecognitionLike extends EventTarget {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onstart: ((ev: Event) => void) | null;
+  onresult: ((ev: SpeechRecognitionResultEventLike) => void) | null;
+  onerror: ((ev: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: ((ev: Event) => void) | null;
+  start(): void;
+  stop(): void;
+  abort(): void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+const STYLE_ID = 'voice-chat';
+const COMPOSER_ACTION_ID = 'voice-chat-mic';
+
+const NO_SPEECH_RECOGNITION_TOOLTIP =
+  'Voice dictation unavailable in this browser (Web Speech Recognition not supported).';
 
 const DEFAULT_SETTINGS: VoiceChatSettings = {
   voiceMode: true,
@@ -29,124 +81,23 @@ const DEFAULT_SETTINGS: VoiceChatSettings = {
   voiceName: '',
   rate: 1.1,
   silenceSec: 3.0,
+  panelPos: null,
   panelX: null,
   panelY: null,
 };
 
-const VOICE_CSS = `
-.aispp-voice-panel {
-  position: fixed;
-  top: 14px;
-  right: 330px;
-  z-index: 2147483625;
-  background: #1e1f20;
-  color: #e3e3e3;
-  border: 1px solid #3c4043;
-  border-radius: 14px;
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
-  font-family: var(--aispp-font);
-  font-size: 13px;
-  user-select: none;
-  min-width: 270px;
-  max-width: 325px;
-  overflow: hidden;
+export function getSpeechRecognitionCtorSafe(): SpeechRecognitionCtor | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const win = window as unknown as Record<string, unknown>;
+    const ctor = win.SpeechRecognition ?? win.webkitSpeechRecognition;
+    return typeof ctor === 'function' ? (ctor as SpeechRecognitionCtor) : null;
+  } catch {
+    return null;
+  }
 }
 
-.aispp-voice-header {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 8px 10px;
-  cursor: grab;
-  background: #252729;
-  touch-action: none;
-}
-
-.aispp-voice-header:active { cursor: grabbing; }
-
-.aispp-v-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: #777;
-  flex-shrink: 0;
-  transition: background 0.2s, box-shadow 0.2s;
-}
-.aispp-v-dot.on { background: #34a853; box-shadow: 0 0 8px #34a853; }
-.aispp-v-dot.speaking { background: #8ab4f8; box-shadow: 0 0 8px #8ab4f8; }
-.aispp-v-dot.listening { background: #f28b82; box-shadow: 0 0 8px #f28b82; }
-.aispp-v-dot.generating { background: #fdd663; box-shadow: 0 0 8px #fdd663; }
-
-.aispp-voice-status {
-  flex: 1;
-  font-weight: 500;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-size: 12.5px;
-}
-
-.aispp-v-btn {
-  background: #303134;
-  color: #e3e3e3;
-  border: 1px solid #44474a;
-  border-radius: 8px;
-  padding: 4px 7px;
-  cursor: pointer;
-  font-size: 12px;
-  line-height: 1.2;
-  transition: background 0.15s;
-}
-.aispp-v-btn:hover { background: #3c4043; }
-.aispp-v-btn.primary-on { background: #1e4620; border-color: #34a853; color: #a8dab5; }
-.aispp-v-btn.listening-on { background: #5c2427; border-color: #f28b82; color: #f6aea9; }
-.aispp-v-btn.danger { background: #4c2326; border-color: #f28b82; color: #f6aea9; }
-
-.aispp-voice-settings {
-  display: none;
-  padding: 10px 12px 12px;
-  border-top: 1px solid #3c4043;
-  flex-direction: column;
-  gap: 9px;
-}
-.aispp-voice-settings.open { display: flex; }
-
-.aispp-v-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.aispp-v-row label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-  font-size: 12.5px;
-}
-.aispp-v-select {
-  width: 100%;
-  background: #131314;
-  color: #e3e3e3;
-  border: 1px solid #44474a;
-  border-radius: 6px;
-  padding: 4px 6px;
-  font-size: 12px;
-}
-.aispp-v-range { width: 115px; accent-color: #8ab4f8; }
-.aispp-v-diag {
-  font-size: 11px;
-  color: #a8dab5;
-  background: #131314;
-  padding: 6px;
-  border-radius: 6px;
-  white-space: pre-wrap;
-  display: none;
-  font-family: var(--aispp-mono);
-}
-`;
-
-function getSpeechSynthesisSafe(): SpeechSynthesis | null {
+export function getSpeechSynthesisSafe(): SpeechSynthesis | null {
   try {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
     return window.speechSynthesis || null;
@@ -177,17 +128,23 @@ function getVoiceOptions(): SelectOption[] {
   return opts;
 }
 
-class VoiceChatController {
+export class VoiceChatController {
   private ctx: PluginContext<VoiceChatSettings> | null = null;
   private settings: VoiceChatSettings = { ...DEFAULT_SETTINGS };
+  private machine: VoiceMachineState = createInitialVoiceMachineState(false);
 
-  private state: VoiceState = 'IDLE';
+  private uiCtrl: VoiceChatUi | null = null;
+  private composerMicHandle: ComposerMicMountHandle | null = null;
+
+  private recognition: SpeechRecognitionLike | null = null;
+  private recognitionToken = 0;
+
   private lastSpokenSignature = '';
   private lastSpokenText = '';
+  private pendingReplyText = '';
   private wasGenerating = false;
-  private generationEndTimerId = -1;
 
-  private micKnownActive = false;
+  private nativeMicKnownActive = false;
   private programmaticMicClick = false;
   private restingMicSnapshot: MicSnapshot | null = null;
 
@@ -196,28 +153,108 @@ class VoiceChatController {
   private lastTextChangeTime = 0;
   private hasSpokenNewText = false;
   private manualTypingUntil = 0;
+  private statusDetail: string | null = null;
+
+  private generationEndTimerId = -1;
+  private autoMicTimerId = -1;
+  private sendDelayTimerId = -1;
 
   private ttsQueue: string[] = [];
   private ttsActive = false;
   private ttsCancelledManually = false;
   private availableVoices: SpeechSynthesisVoice[] = [];
 
-  // UI refs inside Shadow DOM
-  private panelEl: HTMLElement | null = null;
-  private uiDot: HTMLSpanElement | null = null;
-  private uiStatus: HTMLSpanElement | null = null;
-  private uiToggleBtn: HTMLButtonElement | null = null;
-  private uiMicBtn: HTMLButtonElement | null = null;
-  private uiVoiceSelect: HTMLSelectElement | null = null;
-  private uiDiag: HTMLDivElement | null = null;
+  getVoiceState(): VoiceState {
+    return this.machine.voiceState;
+  }
+
+  getMachineState(): VoiceMachineState {
+    return this.machine;
+  }
+
+  getUi(): VoiceChatUi | null {
+    return this.uiCtrl;
+  }
 
   async init(ctx: PluginContext<VoiceChatSettings>): Promise<void> {
     this.ctx = ctx;
     this.settings = await ctx.storage.getSettings();
     this.resetRuntimeState();
+    this.machine = createInitialVoiceMachineState(Boolean(this.settings.voiceMode));
 
-    ctx.ui.addStyleSheet('voice-chat', VOICE_CSS);
-    this.buildFloatingBar();
+    ctx.ui.addStyleSheet(STYLE_ID, VOICE_CHAT_CSS);
+
+    this.uiCtrl = new VoiceChatUi(
+      ctx.ui,
+      this.settings,
+      {
+        voiceState: this.machine.voiceState,
+        statusDetail: null,
+        speechRecognitionSupported: this.isSpeechInputAvailable(),
+        speechSynthesisSupported: this.isSpeechOutputAvailable(),
+      },
+      {
+        onTurnOn: () => {
+          this.dispatch({ type: 'TURN_ON' });
+          void this.persistPartialSettings({ voiceMode: true });
+        },
+        onTurnOff: () => {
+          this.dispatch({ type: 'TURN_OFF' });
+          void this.persistPartialSettings({ voiceMode: false });
+        },
+        onTalkClick: () => {
+          this.dispatch({ type: 'PILL_TALK_CLICK' });
+        },
+        onReadClick: () => {
+          this.dispatch({ type: 'PILL_READ_CLICK' });
+        },
+        onStopClick: () => {
+          this.dispatch({ type: 'STOP_CLICK' });
+        },
+        onSettingChange: (partial) => {
+          void this.persistPartialSettings(partial);
+        },
+        onPositionCommit: (pos) => {
+          void this.persistPartialSettings({ panelPos: pos, panelX: null, panelY: null });
+        },
+        onResetPosition: () => {
+          void this.resetPillPosition();
+        },
+        getVoiceOptions: () => getVoiceOptions(),
+      },
+      ctx.timers
+    );
+    this.uiCtrl.mount();
+
+    this.composerMicHandle = ctx.adapter.actions.mountComposerMicButton({
+      actionId: COMPOSER_ACTION_ID,
+      getState: () => {
+        const supported = this.isSpeechInputAvailable();
+        const listening = this.machine.voiceState === 'listening';
+        if (!supported) {
+          return {
+            listening: false,
+            disabled: true,
+            label: NO_SPEECH_RECOGNITION_TOOLTIP,
+            title: NO_SPEECH_RECOGNITION_TOOLTIP,
+          };
+        }
+        return {
+          listening,
+          disabled: false,
+          label: listening ? 'Stop voice dictation' : 'Start voice dictation',
+          title: listening ? 'Stop listening (click to stop mic)' : 'Voice input (click to talk)',
+        };
+      },
+      onClick: () => {
+        this.dispatch({ type: 'COMPOSER_MIC_CLICK' });
+      },
+    });
+    ctx.timers.track(() => {
+      this.composerMicHandle?.dispose();
+      this.composerMicHandle = null;
+    });
+
     this.loadVoices();
 
     const synth = getSpeechSynthesisSafe();
@@ -230,7 +267,6 @@ class VoiceChatController {
         // Ignore browsers where SpeechSynthesis lacks EventTarget support
       }
     }
-    // Retry voice loading on browsers (e.g. Firefox) where voices populate asynchronously after boot
     if (this.availableVoices.length === 0 && synth) {
       for (const delayMs of [350, 1200]) {
         ctx.timers.setTimeout(() => {
@@ -241,30 +277,27 @@ class VoiceChatController {
       }
     }
 
-    // Replace legacy URL polling with shared route:change event
     ctx.bus.on('route:change', () => {
-      this.stopSpeaking(false);
-      this.micKnownActive = false;
       this.restingMicSnapshot = null;
-      this.state = 'IDLE';
-      this.updateStatusUI();
+      this.wasGenerating = false;
+      this.dispatch({ type: 'ROUTE_CHANGE' });
       ctx.timers.setTimeout(() => {
         this.captureRestingMicSnapshot();
         this.markExistingTurnsAsRead();
+        this.composerMicHandle?.refresh();
       }, 1200);
     });
 
-    // Keyboard hooks (Esc to stop & manual typing detection)
+    ctx.bus.on('ui:reset-positions', () => {
+      void this.resetPillPosition();
+    });
+
     ctx.timers.addEventListener(
       window,
       'keydown',
       (e) => {
-        if (
-          this.settings.escToStop &&
-          e.key === 'Escape' &&
-          (this.state === 'SPEAKING' || this.state === 'LISTENING')
-        ) {
-          this.stopAll();
+        if (e.key === 'Escape') {
+          this.dispatch({ type: 'ESCAPE_PRESSED', escToStop: this.settings.escToStop });
           return;
         }
         if (
@@ -274,13 +307,20 @@ class VoiceChatController {
           !e.metaKey
         ) {
           this.manualTypingUntil = Date.now() + 8000;
-          if (this.state === 'SPEAKING') this.stopSpeaking(true);
+          this.dispatch({ type: 'MANUAL_TYPING' });
         }
       },
       true
     );
 
-    // Sync mic tracker if user clicks AI Studio's native mic button manually
+    // Guarantee OS mic and TTS shut off immediately on tab hide/unload/navigation.
+    const hardShutdown = () => {
+      this.dispatch({ type: 'TURN_OFF' });
+    };
+    ctx.timers.addEventListener(window, 'pagehide', hardShutdown);
+    ctx.timers.addEventListener(window, 'beforeunload', hardShutdown);
+
+    // Track manual clicks on AI Studio's native mic button so Turn Off can always stop it too
     ctx.timers.addEventListener(
       document,
       'click',
@@ -288,8 +328,10 @@ class VoiceChatController {
         if (this.programmaticMicClick) return;
         const micBtn = ctx.adapter.selectors.findMicButton();
         if (micBtn && e.target instanceof Node && (e.target === micBtn || micBtn.contains(e.target))) {
-          if (this.state === 'SPEAKING') this.stopSpeaking(true);
-          this.micKnownActive = !this.micKnownActive;
+          this.nativeMicKnownActive = !this.nativeMicKnownActive;
+          if (this.machine.voiceState === 'speaking') {
+            this.dispatch({ type: 'STOP_CLICK' });
+          }
         }
       },
       true
@@ -298,52 +340,66 @@ class VoiceChatController {
     ctx.timers.setTimeout(() => {
       this.captureRestingMicSnapshot();
       this.markExistingTurnsAsRead();
+      this.composerMicHandle?.refresh();
     }, 1500);
 
-    // 250ms tick loop for generation, mic, and silence detection (no URL polling)
     ctx.timers.setInterval(() => {
       this.tick();
     }, 250);
+
+    this.syncUi();
   }
 
   onSettingsChange(next: VoiceChatSettings): void {
     const prevVoiceMode = this.settings.voiceMode;
-    this.settings = next;
+    this.settings = { ...next };
+    this.uiCtrl?.updateSettings(this.settings);
+
     if (prevVoiceMode && !next.voiceMode) {
-      this.stopAll();
+      this.dispatch({ type: 'TURN_OFF' });
+    } else if (!prevVoiceMode && next.voiceMode && this.machine.voiceState === 'off') {
+      this.dispatch({ type: 'TURN_ON' });
+    } else {
+      this.syncUi();
     }
-    this.syncPanelControlsFromSettings();
-    this.updateStatusUI();
   }
 
   dispose(): void {
-    this.stopSpeaking(true);
-    this.setMicOff();
-    if (this.ctx) {
-      if (this.generationEndTimerId !== -1) {
-        this.ctx.timers.clearTimeout(this.generationEndTimerId);
-        this.generationEndTimerId = -1;
-      }
-      this.ctx.ui.unmountFloatingPanel('bar');
-      this.ctx.ui.removeStyleSheet('voice-chat');
+    this.hardTeardownMediaAndTimers();
+    this.machine = { voiceState: 'off', handsFreeActive: false };
+
+    if (this.composerMicHandle) {
+      this.composerMicHandle.dispose();
+      this.composerMicHandle = null;
     }
-    this.panelEl = null;
-    this.uiDot = null;
-    this.uiStatus = null;
-    this.uiToggleBtn = null;
-    this.uiMicBtn = null;
-    this.uiVoiceSelect = null;
-    this.uiDiag = null;
+
+    if (this.uiCtrl) {
+      this.uiCtrl.dispose();
+      this.uiCtrl = null;
+    }
+
+    if (this.ctx) {
+      this.ctx.ui.removeStyleSheet(STYLE_ID);
+    }
+
     this.resetRuntimeState();
     this.ctx = null;
   }
 
+  async resetPillPosition(): Promise<void> {
+    await this.persistPartialSettings({ panelPos: null, panelX: null, panelY: null });
+    this.uiCtrl?.updateSettings(this.settings);
+  }
+
   private resetRuntimeState(): void {
-    this.state = 'IDLE';
+    this.machine = { voiceState: 'off', handsFreeActive: false };
+    this.recognition = null;
+    this.recognitionToken++;
     this.lastSpokenSignature = '';
     this.lastSpokenText = '';
+    this.pendingReplyText = '';
     this.wasGenerating = false;
-    this.micKnownActive = false;
+    this.nativeMicKnownActive = false;
     this.programmaticMicClick = false;
     this.restingMicSnapshot = null;
     this.listeningBaseline = '';
@@ -351,57 +407,246 @@ class VoiceChatController {
     this.lastTextChangeTime = 0;
     this.hasSpokenNewText = false;
     this.manualTypingUntil = 0;
+    this.statusDetail = null;
+    this.generationEndTimerId = -1;
+    this.autoMicTimerId = -1;
+    this.sendDelayTimerId = -1;
     this.ttsQueue = [];
     this.ttsActive = false;
     this.ttsCancelledManually = false;
   }
 
+  private isSpeechInputAvailable(): boolean {
+    return getSpeechRecognitionCtorSafe() !== null;
+  }
+
+  private isSpeechOutputAvailable(): boolean {
+    return getSpeechSynthesisSafe() !== null && typeof SpeechSynthesisUtterance === 'function';
+  }
+
   private async persistPartialSettings(partial: Partial<VoiceChatSettings>): Promise<void> {
     this.settings = { ...this.settings, ...partial };
+    this.uiCtrl?.updateSettings(this.settings);
     if (this.ctx) {
       this.settings = await this.ctx.storage.setSettings(partial);
+      this.uiCtrl?.updateSettings(this.settings);
+    }
+  }
+
+  private dispatch(event: VoiceEvent): void {
+    const result = transitionVoiceState(this.machine, event);
+    this.machine = result.next;
+    this.statusDetail = null;
+    this.executeEffects(result.effects);
+    this.syncUi();
+  }
+
+  private executeEffects(effects: readonly VoiceEffect[]): void {
+    for (const effect of effects) {
+      switch (effect) {
+        case 'ABORT_RECOGNITION':
+          this.hardAbortRecognition();
+          break;
+        case 'STOP_NATIVE_MIC':
+          this.setNativeMicOff();
+          break;
+        case 'CANCEL_SPEECH':
+          this.cancelSpeech();
+          break;
+        case 'CLEAR_TIMERS':
+          this.clearActionTimers();
+          break;
+        case 'START_LISTENING':
+          this.startSpeechRecognition();
+          break;
+        case 'SPEAK_LATEST':
+          this.speakLatestModelReply();
+          break;
+        case 'SPEAK_REPLY':
+          this.speakText(this.pendingReplyText);
+          this.pendingReplyText = '';
+          break;
+        case 'SCHEDULE_AUTO_MIC':
+          this.scheduleAutoMic();
+          break;
+        case 'SUBMIT_PROMPT':
+          this.submitDictatedPrompt();
+          break;
+      }
+    }
+  }
+
+  private hardTeardownMediaAndTimers(): void {
+    this.hardAbortRecognition();
+    this.setNativeMicOff();
+    this.cancelSpeech();
+    this.clearActionTimers();
+  }
+
+  private clearActionTimers(): void {
+    if (this.ctx) {
+      if (this.generationEndTimerId !== -1) {
+        this.ctx.timers.clearTimeout(this.generationEndTimerId);
+      }
+      if (this.autoMicTimerId !== -1) {
+        this.ctx.timers.clearTimeout(this.autoMicTimerId);
+      }
+      if (this.sendDelayTimerId !== -1) {
+        this.ctx.timers.clearTimeout(this.sendDelayTimerId);
+      }
+    }
+    this.generationEndTimerId = -1;
+    this.autoMicTimerId = -1;
+    this.sendDelayTimerId = -1;
+    this.hasSpokenNewText = false;
+  }
+
+  private hardAbortRecognition(): void {
+    this.recognitionToken++;
+    const rec = this.recognition;
+    this.recognition = null;
+    if (!rec) return;
+
+    rec.onstart = null;
+    rec.onresult = null;
+    rec.onerror = null;
+    rec.onend = null;
+
+    try {
+      rec.abort();
+    } catch {
+      // ignore invalid state errors on already-stopped instances
+    }
+    try {
+      rec.stop();
+    } catch {
+      // ignore invalid state errors after abort
+    }
+  }
+
+  private startSpeechRecognition(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    // Never start recording unless the state machine is actually in 'listening'.
+    if (this.machine.voiceState !== 'listening') return;
+
+    const Ctor = getSpeechRecognitionCtorSafe();
+    if (!Ctor) {
+      this.dispatch({ type: 'RECOGNITION_ERROR' });
+      return;
+    }
+
+    this.hardAbortRecognition();
+
+    const ta = ctx.adapter.selectors.findPromptTextarea();
+    const initialText = ta ? ctx.adapter.actions.readPromptText(ta) : '';
+    this.listeningBaseline = initialText.trim();
+    this.lastTextValue = initialText;
+    this.lastTextChangeTime = Date.now();
+    this.hasSpokenNewText = false;
+
+    const token = ++this.recognitionToken;
+    let rec: SpeechRecognitionLike;
+    try {
+      rec = new Ctor();
+    } catch {
+      this.dispatch({ type: 'RECOGNITION_ERROR' });
+      return;
+    }
+
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = (typeof navigator !== 'undefined' && navigator.language) || 'en-US';
+
+    rec.onresult = (ev) => {
+      if (token !== this.recognitionToken || this.machine.voiceState !== 'listening') {
+        return;
+      }
+      const parts: string[] = [];
+      for (let i = 0; i < ev.results.length; i++) {
+        const res = ev.results[i];
+        if (res && res[0] && typeof res[0].transcript === 'string') {
+          parts.push(res[0].transcript);
+        }
+      }
+      const spoken = parts.join('').trim();
+      if (!spoken) return;
+
+      const combined = this.listeningBaseline ? `${this.listeningBaseline} ${spoken}` : spoken;
+      const liveTa = this.ctx?.adapter.selectors.findPromptTextarea();
+      if (liveTa && this.ctx) {
+        this.ctx.adapter.actions.writePromptTextSync(liveTa, combined);
+      }
+
+      this.lastTextValue = combined;
+      this.lastTextChangeTime = Date.now();
+      this.hasSpokenNewText = true;
+    };
+
+    rec.onerror = (ev) => {
+      if (token !== this.recognitionToken) return;
+      if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+        this.ctx?.ui.toast('Microphone permission denied.', {
+          level: 'warn',
+          durationMs: 2800,
+        });
+      }
+      this.dispatch({ type: 'RECOGNITION_ERROR' });
+    };
+
+    rec.onend = () => {
+      if (token !== this.recognitionToken) return;
+      this.recognition = null;
+      this.dispatch({ type: 'RECOGNITION_ENDED' });
+    };
+
+    this.recognition = rec;
+
+    try {
+      rec.start();
+    } catch {
+      this.hardAbortRecognition();
+      this.dispatch({ type: 'RECOGNITION_ERROR' });
     }
   }
 
   private captureRestingMicSnapshot(): void {
-    if (!this.ctx || this.restingMicSnapshot || this.micKnownActive || this.state === 'LISTENING') {
-      return;
-    }
+    if (!this.ctx || this.restingMicSnapshot || this.nativeMicKnownActive) return;
     const btn = this.ctx.adapter.selectors.findMicButton();
     if (btn) {
       this.restingMicSnapshot = this.ctx.adapter.selectors.getMicSnapshot(btn);
     }
   }
 
-  private isMicCurrentlyActive(btn: HTMLElement | null): boolean {
-    if (!this.ctx) return this.micKnownActive;
-    return this.ctx.adapter.selectors.isMicActive(btn, this.restingMicSnapshot, this.micKnownActive);
+  private isNativeMicCurrentlyActive(btn: HTMLElement | null): boolean {
+    if (!this.ctx) return this.nativeMicKnownActive;
+    return this.ctx.adapter.selectors.isMicActive(
+      btn,
+      this.restingMicSnapshot,
+      this.nativeMicKnownActive
+    );
   }
 
-  private clickMicProgrammatically(micBtn: HTMLElement | null): void {
-    if (!micBtn) return;
-    this.programmaticMicClick = true;
-    try {
-      micBtn.click();
-    } finally {
-      if (this.ctx) {
-        this.ctx.timers.setTimeout(() => {
-          this.programmaticMicClick = false;
-        }, 80);
-      } else {
-        this.programmaticMicClick = false;
-      }
-    }
-  }
-
-  private setMicOff(): boolean {
+  private setNativeMicOff(): boolean {
     const micBtn = this.ctx?.adapter.selectors.findMicButton() ?? null;
-    if (micBtn && (this.micKnownActive || this.isMicCurrentlyActive(micBtn))) {
-      this.clickMicProgrammatically(micBtn);
-      this.micKnownActive = false;
+    if (micBtn && (this.nativeMicKnownActive || this.isNativeMicCurrentlyActive(micBtn))) {
+      this.programmaticMicClick = true;
+      try {
+        micBtn.click();
+      } finally {
+        if (this.ctx) {
+          this.ctx.timers.setTimeout(() => {
+            this.programmaticMicClick = false;
+          }, 80);
+        } else {
+          this.programmaticMicClick = false;
+        }
+      }
+      this.nativeMicKnownActive = false;
       return true;
     }
-    this.micKnownActive = false;
+    this.nativeMicKnownActive = false;
     return false;
   }
 
@@ -413,70 +658,90 @@ class VoiceChatController {
     } catch {
       this.availableVoices = [];
     }
-    this.populateVoiceSelect();
+    this.uiCtrl?.refreshVoiceOptions();
   }
 
-  private stopSpeaking(manual = true): void {
-    this.ttsCancelledManually = manual;
+  private cancelSpeech(): void {
+    this.ttsCancelledManually = true;
     this.ttsQueue = [];
     this.ttsActive = false;
     try {
       getSpeechSynthesisSafe()?.cancel();
-    } catch {}
-    if (this.state === 'SPEAKING') {
-      this.state = 'IDLE';
-      this.updateStatusUI();
+    } catch {
+      // ignore browser speechSynthesis errors
     }
   }
 
-  private stopAll(): void {
-    this.stopSpeaking(true);
-    this.setMicOff();
-    this.hasSpokenNewText = false;
-    if (this.state === 'LISTENING') {
-      this.state = 'IDLE';
+  private speakLatestModelReply(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const turns = ctx.adapter.selectors.findModelTurns();
+    const latest = turns.length
+      ? ctx.adapter.selectors.extractCleanResponse(turns[turns.length - 1], {
+          skipCodeBlocks: this.settings.skipCodeBlocks,
+        })
+      : this.lastSpokenText;
+
+    if (!latest) {
+      ctx.ui.toast('No AI reply found to read.', { level: 'info', durationMs: 2000 });
+      this.dispatch({ type: 'SPEECH_EMPTY' });
+      return;
     }
-    this.updateStatusUI('Stopped');
-    this.ctx?.timers.setTimeout(() => {
-      if (this.state === 'IDLE') this.updateStatusUI();
-    }, 900);
+    this.speakText(latest);
   }
 
   private speakText(text: string): void {
     const synth = getSpeechSynthesisSafe();
-    if (!text || !synth || typeof SpeechSynthesisUtterance !== 'function') return;
-    this.stopSpeaking(false);
+    if (!text || !synth || typeof SpeechSynthesisUtterance !== 'function') {
+      this.dispatch({ type: 'SPEECH_EMPTY' });
+      return;
+    }
+
+    this.cancelSpeech();
     this.lastSpokenText = text;
     this.ttsCancelledManually = false;
     this.ttsQueue = chunkTextForSpeech(text);
-    if (!this.ttsQueue.length) return;
+    if (!this.ttsQueue.length) {
+      this.dispatch({ type: 'SPEECH_EMPTY' });
+      return;
+    }
 
     this.ttsActive = true;
-    this.state = 'SPEAKING';
-    this.updateStatusUI();
     this.speakNextChunk();
   }
 
   private speakNextChunk(): void {
-    if (!this.ttsActive || this.ttsCancelledManually || !this.ctx) return;
+    if (
+      !this.ttsActive ||
+      this.ttsCancelledManually ||
+      !this.ctx ||
+      this.machine.voiceState !== 'speaking'
+    ) {
+      return;
+    }
+
     const synth = getSpeechSynthesisSafe();
     if (!synth || typeof SpeechSynthesisUtterance !== 'function') {
       this.ttsActive = false;
       this.ttsQueue = [];
-      this.state = 'IDLE';
-      this.updateStatusUI();
+      this.dispatch({ type: 'SPEECH_EMPTY' });
       return;
     }
+
     if (this.ttsQueue.length === 0) {
       this.ttsActive = false;
-      this.state = 'IDLE';
-      this.updateStatusUI();
-      this.onSpeechFinishedNaturally();
+      const generating = this.ctx.adapter.selectors.isGenerating();
+      this.dispatch({
+        type: 'SPEECH_ENDED',
+        autoMic: this.settings.autoMic,
+        isGenerating: generating,
+      });
       return;
     }
 
     const chunk = this.ttsQueue.shift();
     if (!chunk) return;
+
     try {
       const utter = new SpeechSynthesisUtterance(chunk);
       if (!this.availableVoices.length) {
@@ -491,94 +756,70 @@ class VoiceChatController {
       utter.rate = this.settings.rate;
 
       utter.onend = () => {
-        if (this.ttsActive && !this.ttsCancelledManually) this.speakNextChunk();
+        if (this.ttsActive && !this.ttsCancelledManually && this.machine.voiceState === 'speaking') {
+          this.speakNextChunk();
+        }
       };
       utter.onerror = (e) => {
-        if (e.error !== 'interrupted' && e.error !== 'canceled') this.speakNextChunk();
+        if (
+          e.error !== 'interrupted' &&
+          e.error !== 'canceled' &&
+          this.ttsActive &&
+          !this.ttsCancelledManually &&
+          this.machine.voiceState === 'speaking'
+        ) {
+          this.speakNextChunk();
+        }
       };
 
       synth.speak(utter);
     } catch {
       this.ttsActive = false;
       this.ttsQueue = [];
-      this.state = 'IDLE';
-      this.updateStatusUI();
+      this.dispatch({ type: 'SPEECH_EMPTY' });
     }
   }
 
-  private onSpeechFinishedNaturally(): void {
+  private scheduleAutoMic(): void {
     const ctx = this.ctx;
-    if (!ctx || !this.settings.voiceMode || !this.settings.autoMic) return;
-    ctx.timers.setTimeout(() => {
-      if (!this.ctx || !this.settings.voiceMode || this.state !== 'IDLE' || this.ctx.adapter.selectors.isGenerating()) {
-        return;
-      }
-      this.startListeningLoop();
+    if (!ctx) return;
+    if (this.autoMicTimerId !== -1) {
+      ctx.timers.clearTimeout(this.autoMicTimerId);
+    }
+    this.autoMicTimerId = ctx.timers.setTimeout(() => {
+      this.autoMicTimerId = -1;
+      if (!this.ctx) return;
+      this.dispatch({
+        type: 'AUTO_MIC_TRIGGER',
+        isGenerating: this.ctx.adapter.selectors.isGenerating(),
+      });
     }, 450);
   }
 
-  private startListeningLoop(): void {
+  private submitDictatedPrompt(): void {
     const ctx = this.ctx;
     if (!ctx) return;
-    const micBtn = ctx.adapter.selectors.findMicButton();
-    const ta = ctx.adapter.selectors.findPromptTextarea();
-    if (!micBtn || !ta) {
-      this.updateStatusUI('Mic button not found');
-      return;
+    if (this.sendDelayTimerId !== -1) {
+      ctx.timers.clearTimeout(this.sendDelayTimerId);
     }
-
-    this.captureRestingMicSnapshot();
-    const currentText = ctx.adapter.actions.readPromptText(ta);
-    this.listeningBaseline = currentText.trim();
-    this.lastTextValue = currentText;
-    this.lastTextChangeTime = Date.now();
-    this.hasSpokenNewText = false;
-
-    if (!this.isMicCurrentlyActive(micBtn)) {
-      this.clickMicProgrammatically(micBtn);
-      this.micKnownActive = true;
-    }
-
-    this.state = 'LISTENING';
-    this.updateStatusUI();
-  }
-
-  private toggleMicAction(): void {
-    if (this.state === 'SPEAKING') {
-      this.stopSpeaking(true);
-      this.startListeningLoop();
-      return;
-    }
-    const micBtn = this.ctx?.adapter.selectors.findMicButton() ?? null;
-    if (this.state === 'LISTENING' || this.micKnownActive || this.isMicCurrentlyActive(micBtn)) {
-      this.setMicOff();
-      this.hasSpokenNewText = false;
-      this.state = 'IDLE';
-      this.updateStatusUI();
-    } else {
-      this.startListeningLoop();
-    }
-  }
-
-  private triggerSend(): void {
-    const ctx = this.ctx;
-    if (!ctx) return;
-    const turnedOffMic = this.setMicOff();
-    this.state = 'IDLE';
-    this.hasSpokenNewText = false;
-    this.updateStatusUI('Sending...');
-
-    ctx.timers.setTimeout(() => {
+    this.sendDelayTimerId = ctx.timers.setTimeout(() => {
+      this.sendDelayTimerId = -1;
       void (async () => {
         if (!this.ctx) return;
         const text = this.ctx.adapter.actions.readPromptText();
         if (!text.trim()) {
-          this.updateStatusUI();
+          if (this.machine.voiceState === 'waiting' && !this.ctx.adapter.selectors.isGenerating()) {
+            this.dispatch({
+              type: 'GENERATION_FINISHED',
+              hasNewReply: false,
+              autoRead: false,
+            });
+          }
           return;
         }
         await this.ctx.adapter.actions.submitPrompt({ waitForEnabledMs: 200 });
       })();
-    }, turnedOffMic ? 450 : 100);
+    }, 120);
   }
 
   private markExistingTurnsAsRead(): void {
@@ -598,26 +839,26 @@ class VoiceChatController {
   private tick(): void {
     const ctx = this.ctx;
     if (!ctx) return;
-    // Pause 250ms DOM polling in idle background tabs (keep active if generating/speaking/listening)
-    if (document.hidden && this.state === 'IDLE' && !this.wasGenerating) {
+
+    const vState = this.machine.voiceState;
+
+    // Completely idle in 'off': zero polling, zero mic/generation activation.
+    if (vState === 'off') {
       return;
     }
-    const { selectors, actions } = ctx.adapter;
 
-    this.captureRestingMicSnapshot();
+    // Pause 250ms DOM polling in idle background tabs (keep active while generating/listening/speaking).
+    if (document.hidden && vState === 'ready' && !this.wasGenerating) {
+      return;
+    }
+
+    const { selectors, actions } = ctx.adapter;
     const genNow = selectors.isGenerating();
 
     if (genNow && !this.wasGenerating) {
       this.wasGenerating = true;
-      this.micKnownActive = false;
-      if (this.generationEndTimerId !== -1) {
-        ctx.timers.clearTimeout(this.generationEndTimerId);
-        this.generationEndTimerId = -1;
-      }
-      this.stopSpeaking(false);
-      this.hasSpokenNewText = false;
-      this.state = 'GENERATING';
-      this.updateStatusUI();
+      this.dispatch({ type: 'GENERATION_STARTED' });
+      return;
     }
 
     if (!genNow && this.wasGenerating) {
@@ -628,7 +869,10 @@ class VoiceChatController {
       this.generationEndTimerId = ctx.timers.setTimeout(() => {
         this.generationEndTimerId = -1;
         if (!this.ctx || selectors.isGenerating()) return;
+        if (this.machine.voiceState === 'off') return;
+
         const turns = selectors.findModelTurns();
+        let hasNewReply = false;
         if (turns.length > 0) {
           const lastTurn = turns[turns.length - 1];
           const cleanText = selectors.extractCleanResponse(lastTurn, {
@@ -638,37 +882,24 @@ class VoiceChatController {
 
           if (cleanText && sig !== this.lastSpokenSignature) {
             this.lastSpokenSignature = sig;
-            if (this.settings.voiceMode && this.settings.autoRead) {
-              this.speakText(cleanText);
-              return;
-            }
             this.lastSpokenText = cleanText;
+            this.pendingReplyText = cleanText;
+            hasNewReply = true;
           }
         }
-        this.state = 'IDLE';
-        this.updateStatusUI();
+        this.dispatch({
+          type: 'GENERATION_FINISHED',
+          hasNewReply,
+          autoRead: this.settings.autoRead,
+        });
       }, 850);
     }
 
-    if (this.settings.voiceMode && !genNow && this.state !== 'SPEAKING') {
-      const micBtn = selectors.findMicButton();
-      const micOn = this.isMicCurrentlyActive(micBtn);
+    if (this.machine.voiceState === 'listening') {
       const ta = selectors.findPromptTextarea();
-
-      if (micOn && this.state === 'IDLE') {
-        const curText = ta ? actions.readPromptText(ta) : '';
-        this.listeningBaseline = curText.trim();
-        this.lastTextValue = curText;
-        this.lastTextChangeTime = Date.now();
-        this.hasSpokenNewText = false;
-        this.state = 'LISTENING';
-        this.updateStatusUI();
-      }
-
-      if (this.state === 'LISTENING' && ta) {
+      if (ta) {
         const currentVal = actions.readPromptText(ta);
         const trimmed = currentVal.trim();
-
         if (currentVal !== this.lastTextValue) {
           this.lastTextValue = currentVal;
           this.lastTextChangeTime = Date.now();
@@ -676,318 +907,33 @@ class VoiceChatController {
             this.hasSpokenNewText = true;
           }
         }
+      }
 
-        if (!micOn && !this.hasSpokenNewText && Date.now() - this.lastTextChangeTime > 1500) {
-          this.state = 'IDLE';
-          this.updateStatusUI();
-        } else if (
-          this.settings.autoSend &&
-          this.hasSpokenNewText &&
-          Date.now() > this.manualTypingUntil
-        ) {
-          const elapsed = (Date.now() - this.lastTextChangeTime) / 1000;
-          const remaining = Math.max(0, this.settings.silenceSec - elapsed);
-          if (remaining <= 0) {
-            this.triggerSend();
-          } else {
-            this.updateStatusUI(`Sending in ${remaining.toFixed(1)}s...`);
-          }
+      if (
+        this.settings.autoSend &&
+        this.hasSpokenNewText &&
+        Date.now() > this.manualTypingUntil
+      ) {
+        const elapsed = (Date.now() - this.lastTextChangeTime) / 1000;
+        const remaining = Math.max(0, this.settings.silenceSec - elapsed);
+        if (remaining <= 0) {
+          this.dispatch({ type: 'SILENCE_AUTO_SEND' });
         } else {
-          this.updateStatusUI();
+          this.statusDetail = `Sending in ${remaining.toFixed(1)}s…`;
+          this.syncUi();
         }
       }
     }
   }
 
-  private buildFloatingBar(): void {
-    const ctx = this.ctx;
-    if (!ctx) return;
-
-    this.uiDot = h('span', { className: 'aispp-v-dot' });
-    this.uiStatus = h('span', { className: 'aispp-voice-status' }, 'Voice Ready');
-
-    this.uiToggleBtn = h(
-      'button',
-      {
-        type: 'button',
-        className: 'aispp-v-btn',
-        title: 'Toggle Voice Chat Mode',
-        onClick: () => {
-          const nextMode = !this.settings.voiceMode;
-          void this.persistPartialSettings({ voiceMode: nextMode });
-          if (!nextMode) this.stopAll();
-          this.updateStatusUI();
-        },
-      },
-      this.settings.voiceMode ? 'ON' : 'OFF'
-    );
-
-    this.uiMicBtn = h(
-      'button',
-      {
-        type: 'button',
-        className: 'aispp-v-btn',
-        title: 'Start / Stop Talking (also interrupts AI)',
-        onClick: () => this.toggleMicAction(),
-      },
-      '🎤'
-    );
-
-    const replayBtn = h(
-      'button',
-      {
-        type: 'button',
-        className: 'aispp-v-btn',
-        title: 'Read Latest Reply',
-        onClick: () => {
-          const turns = ctx.adapter.selectors.findModelTurns();
-          const latest = turns.length
-            ? ctx.adapter.selectors.extractCleanResponse(turns[turns.length - 1], {
-                skipCodeBlocks: this.settings.skipCodeBlocks,
-              })
-            : this.lastSpokenText;
-          if (latest) this.speakText(latest);
-          else this.updateStatusUI('No reply found');
-        },
-      },
-      '🔊'
-    );
-
-    const stopBtn = h(
-      'button',
-      {
-        type: 'button',
-        className: 'aispp-v-btn danger',
-        title: 'Stop Speaking / Stop Mic & Cancel Auto-Send',
-        onClick: () => this.stopAll(),
-      },
-      '⏹'
-    );
-
-    const settingsBody = h('div', { className: 'aispp-voice-settings' });
-    const gearBtn = h(
-      'button',
-      {
-        type: 'button',
-        className: 'aispp-v-btn',
-        title: 'Voice Settings',
-        onClick: () => settingsBody.classList.toggle('open'),
-      },
-      '⚙'
-    );
-
-    const header = h(
-      'div',
-      { className: 'aispp-voice-header' },
-      this.uiDot,
-      this.uiStatus,
-      this.uiToggleBtn,
-      this.uiMicBtn,
-      replayBtn,
-      stopBtn,
-      gearBtn
-    );
-
-    const makeCheckbox = (labelText: string, key: keyof VoiceChatSettings) => {
-      const cb = h('input', {
-        type: 'checkbox',
-        checked: Boolean(this.settings[key]),
-        dataset: { settingKey: String(key) },
-        onChange: () => {
-          void this.persistPartialSettings({ [key]: cb.checked } as Partial<VoiceChatSettings>);
-        },
-      });
-      return h('div', { className: 'aispp-v-row' }, h('label', {}, cb, labelText));
-    };
-
-    this.uiVoiceSelect = h('select', {
-      className: 'aispp-v-select',
-      onChange: () => {
-        if (this.uiVoiceSelect) {
-          void this.persistPartialSettings({ voiceName: this.uiVoiceSelect.value });
-        }
-      },
+  private syncUi(): void {
+    this.uiCtrl?.updateState({
+      voiceState: this.machine.voiceState,
+      statusDetail: this.statusDetail,
+      speechRecognitionSupported: this.isSpeechInputAvailable(),
+      speechSynthesisSupported: this.isSpeechOutputAvailable(),
     });
-
-    const rateVal = h('span', {}, `${this.settings.rate.toFixed(1)}x`);
-    const rateSlider = h('input', {
-      type: 'range',
-      className: 'aispp-v-range',
-      min: '0.7',
-      max: '2.0',
-      step: '0.1',
-      value: String(this.settings.rate),
-      dataset: { settingKey: 'rate' },
-      onInput: () => {
-        const val = parseFloat(rateSlider.value);
-        rateVal.textContent = `${val.toFixed(1)}x`;
-        void this.persistPartialSettings({ rate: val });
-      },
-    });
-
-    const silVal = h('span', {}, `${this.settings.silenceSec.toFixed(1)}s`);
-    const silSlider = h('input', {
-      type: 'range',
-      className: 'aispp-v-range',
-      min: '1.5',
-      max: '6.0',
-      step: '0.5',
-      value: String(this.settings.silenceSec),
-      dataset: { settingKey: 'silenceSec' },
-      onInput: () => {
-        const val = parseFloat(silSlider.value);
-        silVal.textContent = `${val.toFixed(1)}s`;
-        void this.persistPartialSettings({ silenceSec: val });
-      },
-    });
-
-    this.uiDiag = h('div', { className: 'aispp-v-diag' });
-    const diagBtn = h(
-      'button',
-      {
-        type: 'button',
-        className: 'aispp-v-btn',
-        onClick: () => {
-          if (!this.uiDiag) return;
-          const { selectors } = ctx.adapter;
-          const ta = selectors.findPromptTextarea();
-          const run = selectors.findRunButton();
-          const mic = selectors.findMicButton();
-          const turns = selectors.findModelTurns();
-          const sample = turns.length
-            ? selectors
-                .extractCleanResponse(turns[turns.length - 1], {
-                  skipCodeBlocks: this.settings.skipCodeBlocks,
-                })
-                .slice(0, 70)
-            : '(none)';
-          this.uiDiag.style.display = 'block';
-          this.uiDiag.textContent =
-            `Prompt: ${ta ? 'OK' : 'NOT FOUND'}\n` +
-            `Run: ${run ? 'OK (' + (run.textContent || '').trim().slice(0, 12) + ')' : 'NOT FOUND'}\n` +
-            `Mic: ${mic ? 'OK' : 'NOT FOUND'} | Active: ${this.isMicCurrentlyActive(mic)} (tracked: ${this.micKnownActive})\n` +
-            `Turns: ${turns.length} | Latest: ${sample}...`;
-        },
-      },
-      'Check Page Hooks'
-    );
-
-    settingsBody.append(
-      makeCheckbox('Auto-Read AI replies', 'autoRead'),
-      makeCheckbox('Auto-Mic after speaking', 'autoMic'),
-      makeCheckbox('Auto-Send after silence', 'autoSend'),
-      makeCheckbox('Skip code blocks', 'skipCodeBlocks'),
-      makeCheckbox('Press Esc to stop speaking/mic', 'escToStop'),
-      h('div', { className: 'aispp-v-row' }, h('span', {}, 'Voice:')),
-      this.uiVoiceSelect,
-      h('div', { className: 'aispp-v-row' }, h('span', {}, 'Speed:'), rateSlider, rateVal),
-      h('div', { className: 'aispp-v-row' }, h('span', {}, 'Send pause:'), silSlider, silVal),
-      h('div', { className: 'aispp-v-row' }, diagBtn),
-      this.uiDiag
-    );
-
-    const panel = h('div', { className: 'aispp-voice-panel' }, header, settingsBody);
-    this.panelEl = panel;
-
-    if (this.settings.panelX !== null && this.settings.panelY !== null) {
-      panel.style.left = `${Math.max(4, Math.min(window.innerWidth - 100, this.settings.panelX))}px`;
-      panel.style.top = `${Math.max(4, Math.min(window.innerHeight - 40, this.settings.panelY))}px`;
-      panel.style.right = 'auto';
-    }
-
-    // Pointer-capture drag inside Shadow DOM
-    let dragging = false;
-    let offX = 0;
-    let offY = 0;
-    header.addEventListener('pointerdown', (e) => {
-      if ((e.target as HTMLElement).closest('button')) return;
-      dragging = true;
-      const rect = panel.getBoundingClientRect();
-      offX = e.clientX - rect.left;
-      offY = e.clientY - rect.top;
-      try {
-        header.setPointerCapture(e.pointerId);
-      } catch {}
-    });
-    header.addEventListener('pointermove', (e) => {
-      if (!dragging) return;
-      const x = Math.max(4, Math.min(window.innerWidth - 100, e.clientX - offX));
-      const y = Math.max(4, Math.min(window.innerHeight - 40, e.clientY - offY));
-      panel.style.left = `${Math.round(x)}px`;
-      panel.style.top = `${Math.round(y)}px`;
-      panel.style.right = 'auto';
-    });
-    const endDrag = (e: PointerEvent) => {
-      if (!dragging) return;
-      dragging = false;
-      try {
-        header.releasePointerCapture(e.pointerId);
-      } catch {}
-      const rect = panel.getBoundingClientRect();
-      void this.persistPartialSettings({
-        panelX: Math.round(rect.left),
-        panelY: Math.round(rect.top),
-      });
-    };
-    header.addEventListener('pointerup', endDrag);
-    header.addEventListener('pointercancel', endDrag);
-
-    ctx.ui.mountFloatingPanel('bar', panel);
-    this.populateVoiceSelect();
-    this.updateStatusUI();
-  }
-
-  private syncPanelControlsFromSettings(): void {
-    if (!this.panelEl) return;
-    this.panelEl.querySelectorAll<HTMLInputElement>('input[type="checkbox"][data-setting-key]').forEach((cb) => {
-      const k = cb.dataset.settingKey as keyof VoiceChatSettings | undefined;
-      if (k) cb.checked = Boolean(this.settings[k]);
-    });
-    if (this.uiVoiceSelect) {
-      this.uiVoiceSelect.value = this.settings.voiceName;
-    }
-  }
-
-  private populateVoiceSelect(): void {
-    if (!this.uiVoiceSelect) return;
-    clearChildren(this.uiVoiceSelect);
-
-    for (const opt of getVoiceOptions()) {
-      this.uiVoiceSelect.appendChild(
-        h('option', { value: opt.value, selected: opt.value === this.settings.voiceName }, opt.label)
-      );
-    }
-  }
-
-  private updateStatusUI(customLabel: string | null = null): void {
-    if (!this.uiDot || !this.uiStatus || !this.uiToggleBtn || !this.uiMicBtn) return;
-
-    this.uiToggleBtn.textContent = this.settings.voiceMode ? 'ON' : 'OFF';
-    this.uiToggleBtn.className = this.settings.voiceMode
-      ? 'aispp-v-btn primary-on'
-      : 'aispp-v-btn';
-    this.uiMicBtn.className =
-      this.state === 'LISTENING' ? 'aispp-v-btn listening-on' : 'aispp-v-btn';
-
-    this.uiDot.className = 'aispp-v-dot';
-    if (!this.settings.voiceMode) {
-      this.uiStatus.textContent = customLabel || 'Voice Off';
-      return;
-    }
-
-    if (this.state === 'SPEAKING') {
-      this.uiDot.classList.add('speaking');
-      this.uiStatus.textContent = customLabel || 'Speaking...';
-    } else if (this.state === 'LISTENING') {
-      this.uiDot.classList.add('listening');
-      this.uiStatus.textContent = customLabel || 'Listening...';
-    } else if (this.state === 'GENERATING') {
-      this.uiDot.classList.add('generating');
-      this.uiStatus.textContent = customLabel || 'AI Thinking...';
-    } else {
-      this.uiDot.classList.add('on');
-      this.uiStatus.textContent = customLabel || 'Voice Ready';
-    }
+    this.composerMicHandle?.refresh();
   }
 }
 
@@ -996,7 +942,8 @@ const controller = new VoiceChatController();
 export const plugin: PowerpackPlugin<VoiceChatSettings> = {
   id: 'voice-chat',
   name: 'Voice Chat',
-  description: 'Full-circle hands-free voice loop: auto-reads replies, activates mic, and auto-sends on silence.',
+  description:
+    'Hands-free voice loop: speak, pause to send, hear AI replies, and auto-listen again.',
   icon: '🎙️',
   order: 60,
   defaultEnabled: false,
@@ -1061,11 +1008,11 @@ export const plugin: PowerpackPlugin<VoiceChatSettings> = {
     {
       type: 'action',
       key: 'resetPanelPos',
-      label: 'Reset floating voice bar position',
+      label: 'Reset floating voice pill position',
       buttonLabel: 'Reset Position',
       onClick: async (ctx) => {
-        await ctx.storage.setSettings({ panelX: null, panelY: null });
-        ctx.ui.toast('Voice bar position reset', { level: 'info', durationMs: 2000 });
+        await controller.resetPillPosition();
+        ctx.ui.toast('Voice pill position reset', { level: 'info', durationMs: 2000 });
       },
     },
   ],

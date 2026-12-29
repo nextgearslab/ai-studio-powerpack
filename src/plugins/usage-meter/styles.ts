@@ -1,7 +1,7 @@
 export const USAGE_METER_CSS = `
 .asum-hud {
   position: fixed;
-  bottom: 64px;
+  bottom: 16px;
   right: 16px;
   z-index: 2147483628;
   background: rgba(24, 25, 28, 0.94);

@@ -1,22 +1,25 @@
 import { clearChildren, h } from '../../core/ui/dom';
 import type { LineageStore } from '../handoff-workflow/lineage';
 import {
+  PIN_SORT_MODE_LABELS,
   buildPromptHref,
   findMatchingPinForChat,
   getPinDisplayLabel,
   isPinActiveForChat,
+  normalizePinAutoSortMode,
   resolvePinTarget,
-  type PinSortMode,
+  type PinAutoSortMode,
   type PinnedChat,
 } from './pins';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-const SORT_OPTIONS: ReadonlyArray<{ value: PinSortMode; label: string }> = [
-  { value: 'recent', label: 'Recently active' },
-  { value: 'title-asc', label: 'Name (A → Z)' },
-  { value: 'title-desc', label: 'Name (Z → A)' },
-  { value: 'chain-size', label: 'Largest lineage' },
+const SORT_OPTIONS: ReadonlyArray<{ value: PinAutoSortMode; label: string }> = [
+  { value: 'manual', label: 'Manual order' },
+  { value: 'recent', label: 'Auto: Recently active' },
+  { value: 'title-asc', label: 'Auto: Name (A → Z)' },
+  { value: 'title-desc', label: 'Auto: Name (Z → A)' },
+  { value: 'chain-size', label: 'Auto: Largest lineage' },
 ];
 
 function createDragGripSvg(): SVGSVGElement {
@@ -113,6 +116,12 @@ dialog.aispp-pins-dialog[open] {
 
 .aispp-pins-sort-select:hover:not(:disabled) {
   border-color: rgba(138, 180, 248, 0.55);
+}
+
+.aispp-pins-sort-select.is-auto-active {
+  background: rgba(138, 180, 248, 0.14);
+  border-color: rgba(138, 180, 248, 0.52);
+  color: var(--aispp-accent, #8ab4f8);
 }
 
 .aispp-pins-sort-select:focus-visible {
@@ -388,6 +397,7 @@ export interface PinsManagerCallbacks {
   getPins: () => PinnedChat[];
   getLineageStore: () => LineageStore | null;
   getCurrentChatId: () => string | null;
+  getSortMode?: () => PinAutoSortMode;
   onTogglePinCurrent: () => Promise<void>;
   onRenamePin: (id: string, customLabel: string) => Promise<void>;
   onToggleFollowLineage: (id: string, nextValue: boolean) => Promise<void>;
@@ -398,7 +408,7 @@ export interface PinsManagerCallbacks {
     targetId: string,
     position: 'before' | 'after'
   ) => Promise<void>;
-  onSortPins?: (mode: PinSortMode) => Promise<void>;
+  onSetSortMode?: (mode: PinAutoSortMode) => Promise<void>;
   onRefreshLineage?: () => Promise<void>;
 }
 
@@ -408,6 +418,7 @@ export class PinsManagerDialog {
   private readonly bodyEl: HTMLDivElement;
   private readonly sortSelectEl: HTMLSelectElement;
   private readonly pinCurrentBtn: HTMLButtonElement;
+  private readonly footTipEl: HTMLSpanElement;
   private readonly countEl: HTMLSpanElement;
   private editingPinId: string | null = null;
   private editingDraft = '';
@@ -422,19 +433,13 @@ export class PinsManagerDialog {
       'select',
       {
         className: 'aispp-pins-sort-select',
-        'aria-label': 'Sort pinned chats',
-        title: 'Quick-sort pinned chats (you can still reorder manually afterward)',
-        hidden: true,
-        disabled: true,
+        'aria-label': 'Pinned chats sort mode',
+        title: 'Choose Manual order or Auto-sort (new pins and activity stay sorted automatically)',
         onChange: () => {
-          const mode = this.sortSelectEl.value as PinSortMode | '';
-          this.sortSelectEl.value = '';
-          this.sortSelectEl.selectedIndex = 0;
-          if (!mode) return;
-          void this.cb.onSortPins?.(mode);
+          const mode = normalizePinAutoSortMode(this.sortSelectEl.value);
+          void this.cb.onSetSortMode?.(mode);
         },
       },
-      h('option', { value: '' }, 'Sort…'),
       ...SORT_OPTIONS.map((opt) => h('option', { value: opt.value }, opt.label))
     );
 
@@ -480,14 +485,14 @@ export class PinsManagerDialog {
     );
 
     this.bodyEl = h('div', { className: 'aispp-pins-body' });
+    this.footTipEl = h(
+      'span',
+      {},
+      'Drag cards or use ↑/↓ to reorder · Alt+K jumps in saved order.'
+    );
     this.countEl = h('span', {}, '0 pinned');
 
-    const foot = h(
-      'div',
-      { className: 'aispp-pins-foot' },
-      h('span', {}, 'Drag cards or use ↑/↓ to reorder · Alt+K jumps in saved order.'),
-      this.countEl
-    );
+    const foot = h('div', { className: 'aispp-pins-foot' }, this.footTipEl, this.countEl);
 
     this.dialogEl = h(
       'dialog',
@@ -590,10 +595,15 @@ export class PinsManagerDialog {
     const currentChatId = this.cb.getCurrentChatId();
 
     const canReorder = pins.length >= 2;
-    this.sortSelectEl.hidden = !canReorder;
-    this.sortSelectEl.disabled = !canReorder;
-    this.sortSelectEl.value = '';
-    this.sortSelectEl.selectedIndex = 0;
+    const sortMode = normalizePinAutoSortMode(this.cb.getSortMode?.());
+    const isAutoSort = sortMode !== 'manual';
+    this.sortSelectEl.hidden = false;
+    this.sortSelectEl.disabled = false;
+    this.sortSelectEl.value = sortMode;
+    this.sortSelectEl.classList.toggle('is-auto-active', isAutoSort);
+    this.footTipEl.textContent = isAutoSort
+      ? `Auto-sorting by ${PIN_SORT_MODE_LABELS[sortMode]} · Drag or ↑/↓ switches to Manual.`
+      : 'Drag cards or use ↑/↓ to reorder · Alt+K jumps in saved order.';
 
     const matchedCurrentPin = findMatchingPinForChat(pins, currentChatId, lineageStore);
     const currentlyPinned = matchedCurrentPin !== null;

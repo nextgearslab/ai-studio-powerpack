@@ -20,7 +20,9 @@ import {
   measureBoxSize,
   observeElementResize,
   parseStoredPosition,
-  toEdgePosition,
+  registerFloatingWidget,
+  resolveFloatingWidgetDragEnd,
+  resolveFloatingWidgets,
   type EdgePosition,
 } from './position';
 import { renderQuickMenuPopover } from './quick-menu';
@@ -28,6 +30,8 @@ import { normalizeQuickMenuPrefs, resetQuickMenuPrefs } from './quick-menu-logic
 import { CORE_SHADOW_CSS } from './styles';
 
 const HOST_ID = 'aispp-shadow-host';
+const LAUNCHER_WIDGET_ID = 'powerpack-launcher';
+const LAUNCHER_WIDGET_PRIORITY = 20;
 const LAUNCHER_FALLBACK_SIZE = { width: 130, height: 38 } as const;
 const DEFAULT_LAUNCHER_POS: EdgePosition = {
   anchorX: 'right',
@@ -66,6 +70,7 @@ export class ShadowHostManager implements ShadowUiHost {
   private launcherPos: EdgePosition | null = null;
   private unbindResize: (() => void) | null = null;
   private unbindToolbarResize: (() => void) | null = null;
+  private unregisterCollisionWidget: (() => void) | null = null;
   private pendingPosRafId: number | null = null;
   private isDraggingLauncher = false;
 
@@ -251,6 +256,20 @@ export class ShadowHostManager implements ShadowUiHost {
     }
 
     parent.appendChild(this.hostEl);
+    if (this.toolbarEl && !this.unregisterCollisionWidget) {
+      this.unregisterCollisionWidget = registerFloatingWidget({
+        id: LAUNCHER_WIDGET_ID,
+        element: this.toolbarEl,
+        priority: LAUNCHER_WIDGET_PRIORITY,
+        fallbackSize: LAUNCHER_FALLBACK_SIZE,
+        getDesiredPosition: () => this.launcherPos ?? DEFAULT_LAUNCHER_POS,
+        isActive: () => !this.isDraggingLauncher,
+        applyDesired: () => this.applyLauncherOwnPosition(),
+        onReposition: () => {
+          if (this.quickMenuOpen) this.positionQuickMenu();
+        },
+      });
+    }
     this.applyLauncherPosition();
   }
 
@@ -310,6 +329,7 @@ export class ShadowHostManager implements ShadowUiHost {
     this.unmountFloatingPanel(id);
     this.floatingPanels.set(id, element);
     this.floatingLayer?.appendChild(element);
+    resolveFloatingWidgets();
   }
 
   unmountFloatingPanel(id: string): void {
@@ -317,6 +337,7 @@ export class ShadowHostManager implements ShadowUiHost {
     if (existing) {
       existing.remove();
       this.floatingPanels.delete(id);
+      resolveFloatingWidgets();
     }
   }
 
@@ -517,7 +538,7 @@ export class ShadowHostManager implements ShadowUiHost {
     }
   }
 
-  private applyLauncherPosition(): void {
+  private applyLauncherOwnPosition(): void {
     if (!this.toolbarEl) return;
     if (!this.launcherPos) {
       applyDefaultEdgePosition(this.toolbarEl, DEFAULT_LAUNCHER_POS, {
@@ -530,6 +551,12 @@ export class ShadowHostManager implements ShadowUiHost {
         margin: DEFAULT_VIEWPORT_MARGIN,
       });
     }
+  }
+
+  private applyLauncherPosition(): void {
+    if (!this.toolbarEl) return;
+    this.applyLauncherOwnPosition();
+    resolveFloatingWidgets();
 
     if (!hasMeasuredLayout(this.toolbarEl)) {
       this.schedulePostLayoutClamp();
@@ -626,12 +653,12 @@ export class ShadowHostManager implements ShadowUiHost {
         width: rect.width >= 16 ? Math.round(rect.width) : LAUNCHER_FALLBACK_SIZE.width,
         height: rect.height >= 16 ? Math.round(rect.height) : LAUNCHER_FALLBACK_SIZE.height,
       });
-      this.launcherPos = toEdgePosition(
+      const { edgePos } = resolveFloatingWidgetDragEnd(
+        LAUNCHER_WIDGET_ID,
         { left: rect.left, top: rect.top },
-        size,
-        getViewportSize(),
-        DEFAULT_VIEWPORT_MARGIN
+        size
       );
+      this.launcherPos = edgePos;
       this.applyLauncherPosition();
       void this.storage.set(STORAGE_KEYS.LAUNCHER_POS, this.launcherPos);
     };

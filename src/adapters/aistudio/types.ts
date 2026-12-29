@@ -47,6 +47,27 @@ export interface TurnActionMountHandle {
   dispose(): void;
 }
 
+export interface ComposerMicButtonState {
+  /** True ONLY when actively listening — applies pulsing red indicator. */
+  listening: boolean;
+  /** True when speech recognition is unavailable in this browser (e.g. Firefox). */
+  disabled?: boolean;
+  label: string;
+  title: string;
+}
+
+export interface ComposerMicMountOptions {
+  actionId: string;
+  getState(): ComposerMicButtonState;
+  onClick(buttonEl: HTMLButtonElement): void;
+}
+
+export interface ComposerMicMountHandle {
+  refresh(): void;
+  getButton(): HTMLButtonElement | null;
+  dispose(): void;
+}
+
 export interface SetPromptTextOptions {
   append?: boolean;
   focus?: boolean;
@@ -179,6 +200,10 @@ export interface SidebarPinnedItem {
 export interface SidebarPinnedCallbacks {
   onManageClick?: () => void;
   onLineagePillClick?: (item: SidebarPinnedItem, buttonEl: HTMLButtonElement) => void;
+  /** Whether the sidebar PINNED list is currently collapsed. */
+  collapsed?: boolean;
+  /** Called when the user clicks the PINNED header toggle to collapse or expand. */
+  onToggleCollapsed?: (nextCollapsed: boolean) => void;
 }
 
 export interface SetSystemInstructionsOptions {
@@ -392,6 +417,7 @@ export interface AiStudioActions {
     opts?: RenameCurrentChatOptions
   ): Promise<RenameChatResult>;
   mountModelTurnActionButtons(opts: TurnActionMountOptions): TurnActionMountHandle;
+  mountComposerMicButton(opts: ComposerMicMountOptions): ComposerMicMountHandle;
   tagWideChatContainers(root?: Document): () => void;
   clearWideChatContainers(root?: Document): void;
   applyZenModeTargets(doc?: Document): number;

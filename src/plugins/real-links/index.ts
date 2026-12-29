@@ -9,6 +9,7 @@ import {
   HANDOFF_LINEAGE_KEY,
   HANDOFF_PLUGIN_ID,
   PINS_DATA_KEY,
+  PIN_SORT_MODE_LABELS,
   buildPromptHref,
   findMatchingPinForChat,
   getPinDisplayLabel,
@@ -16,6 +17,7 @@ import {
   isChatPinned,
   isPinActiveForChat,
   movePinByDelta,
+  normalizePinAutoSortMode,
   normalizePinnedChats,
   renamePin,
   reorderPin,
@@ -24,13 +26,15 @@ import {
   sortPins,
   syncPinTitle,
   togglePin,
-  type PinSortMode,
+  type PinAutoSortMode,
   type PinnedChat,
 } from './pins';
 import { PinsManagerDialog, REAL_LINKS_PINS_CSS } from './pins-ui';
 
 export interface RealLinksSettings extends Record<string, unknown> {
   includeSavedModelOnPlayground: boolean;
+  sidebarPinsCollapsed: boolean;
+  pinSortMode: PinAutoSortMode;
 }
 
 const DEFAULT_ROUTES: Record<string, string> = {
@@ -68,7 +72,11 @@ const QA_PIN_JUMP_PREFIX = 'pin-jump:';
 
 class RealLinksController {
   private ctx: PluginContext<RealLinksSettings> | null = null;
-  private settings: RealLinksSettings = { includeSavedModelOnPlayground: true };
+  private settings: RealLinksSettings = {
+    includeSavedModelOnPlayground: true,
+    sidebarPinsCollapsed: false,
+    pinSortMode: 'manual',
+  };
   private learnedRoutes: Record<string, string> = {};
   private pins: PinnedChat[] = [];
   private lineageStore: LineageStore | null = null;
@@ -112,16 +120,17 @@ class RealLinksController {
     ctx.ui.addStyleSheet(PINS_STYLE_ID, REAL_LINKS_PINS_CSS);
 
     this.pinsDialog = new PinsManagerDialog({
-      getPins: () => this.pins,
+      getPins: () => this.getOrderedPins(),
       getLineageStore: () => this.lineageStore,
       getCurrentChatId: () => ctx.adapter.selectors.getPromptIdFromLocation(),
+      getSortMode: () => this.getActiveSortMode(),
       onTogglePinCurrent: () => this.togglePinCurrentChat(),
       onRenamePin: (id, label) => this.handleRenamePin(id, label),
       onToggleFollowLineage: (id, nextVal) => this.handleToggleFollowLineage(id, nextVal),
       onUnpin: (id) => this.handleUnpin(id),
       onMovePin: (id, delta) => this.handleMovePin(id, delta),
       onReorderPin: (sourceId, targetId, pos) => this.handleReorderPin(sourceId, targetId, pos),
-      onSortPins: (mode) => this.handleSortPins(mode),
+      onSetSortMode: (mode) => this.handleSetPinSortMode(mode),
       onRefreshLineage: () => this.refreshLineageStore(),
     });
     ctx.ui.mountDialog(PINS_DIALOG_ID, this.pinsDialog.getDialog());
@@ -185,6 +194,13 @@ class RealLinksController {
       HANDOFF_CHAT_STATS_KEY,
       (next) => {
         this.chatStats = next ? normalizeChatStatsMap(next) : {};
+        if (this.getActiveSortMode() !== 'manual') {
+          this.syncPinQuickActions();
+          this.renderSidebarPins();
+          if (this.pinsDialog?.isOpen()) {
+            this.pinsDialog.render();
+          }
+        }
       }
     );
 
@@ -218,7 +234,15 @@ class RealLinksController {
   }
 
   onSettingsChange(next: RealLinksSettings): void {
-    this.settings = next;
+    this.settings = {
+      ...next,
+      pinSortMode: normalizePinAutoSortMode(next.pinSortMode),
+    };
+    this.syncPinQuickActions();
+    this.renderSidebarPins();
+    if (this.pinsDialog?.isOpen()) {
+      this.pinsDialog.render();
+    }
     this.scheduleScan();
   }
 
@@ -292,6 +316,25 @@ class RealLinksController {
     ctx.ui.toast('Learned sidebar routes reset to defaults', { level: 'info', durationMs: 2400 });
   }
 
+  private getActiveSortMode(): PinAutoSortMode {
+    return normalizePinAutoSortMode(this.settings.pinSortMode);
+  }
+
+  private applyAutoSortIfEnabled(pins: readonly PinnedChat[]): PinnedChat[] {
+    const mode = this.getActiveSortMode();
+    if (mode === 'manual' || pins.length < 2) {
+      return [...pins];
+    }
+    return sortPins(pins, mode, {
+      lineageStore: this.lineageStore,
+      chatStats: this.chatStats,
+    });
+  }
+
+  private getOrderedPins(): PinnedChat[] {
+    return this.applyAutoSortIfEnabled(this.pins);
+  }
+
   private async refreshLineageStore(): Promise<void> {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -323,12 +366,20 @@ class RealLinksController {
       return;
     }
 
-    const rawLineage = await ctx.storage.readExternalData<LineageStore | null>(
-      HANDOFF_PLUGIN_ID,
-      HANDOFF_LINEAGE_KEY,
-      null
-    );
+    const [rawLineage, rawStats] = await Promise.all([
+      ctx.storage.readExternalData<LineageStore | null>(
+        HANDOFF_PLUGIN_ID,
+        HANDOFF_LINEAGE_KEY,
+        null
+      ),
+      ctx.storage.readExternalData<ChatStatsMap | null>(
+        HANDOFF_PLUGIN_ID,
+        HANDOFF_CHAT_STATS_KEY,
+        null
+      ),
+    ]);
     this.lineageStore = rawLineage ? normalizeLineageStore(rawLineage) : null;
+    this.chatStats = rawStats ? normalizeChatStatsMap(rawStats) : {};
 
     const title = ctx.adapter.selectors.getCurrentChatTitle();
     let pinnedNow = false;
@@ -341,7 +392,7 @@ class RealLinksController {
         this.lineageStore
       );
       pinnedNow = res.pinned;
-      return res.pins;
+      return this.applyAutoSortIfEnabled(res.pins);
     });
 
     this.pins = normalizePinnedChats(nextPins);
@@ -360,12 +411,20 @@ class RealLinksController {
     const id = (ev.id ?? '').trim();
     if (!ctx || !id) return;
 
-    const rawLineage = await ctx.storage.readExternalData<LineageStore | null>(
-      HANDOFF_PLUGIN_ID,
-      HANDOFF_LINEAGE_KEY,
-      null
-    );
+    const [rawLineage, rawStats] = await Promise.all([
+      ctx.storage.readExternalData<LineageStore | null>(
+        HANDOFF_PLUGIN_ID,
+        HANDOFF_LINEAGE_KEY,
+        null
+      ),
+      ctx.storage.readExternalData<ChatStatsMap | null>(
+        HANDOFF_PLUGIN_ID,
+        HANDOFF_CHAT_STATS_KEY,
+        null
+      ),
+    ]);
     this.lineageStore = rawLineage ? normalizeLineageStore(rawLineage) : null;
+    this.chatStats = rawStats ? normalizeChatStatsMap(rawStats) : {};
 
     const title = (ev.title ?? '').trim() || undefined;
     let pinnedNow = false;
@@ -382,7 +441,7 @@ class RealLinksController {
         this.lineageStore
       );
       pinnedNow = res.pinned;
-      return res.pins;
+      return this.applyAutoSortIfEnabled(res.pins);
     });
 
     this.pins = normalizePinnedChats(nextPins);
@@ -396,7 +455,7 @@ class RealLinksController {
     const ctx = this.ctx;
     if (!ctx) return;
     const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) =>
-      renamePin(normalizePinnedChats(cur), id, customLabel)
+      this.applyAutoSortIfEnabled(renamePin(normalizePinnedChats(cur), id, customLabel))
     );
     this.pins = normalizePinnedChats(nextPins);
     this.syncPinQuickActions();
@@ -408,7 +467,7 @@ class RealLinksController {
     const ctx = this.ctx;
     if (!ctx) return;
     const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) =>
-      setPinFollowLineage(normalizePinnedChats(cur), id, nextValue)
+      this.applyAutoSortIfEnabled(setPinFollowLineage(normalizePinnedChats(cur), id, nextValue))
     );
     this.pins = normalizePinnedChats(nextPins);
     this.syncPinQuickActions();
@@ -431,10 +490,20 @@ class RealLinksController {
   private async handleMovePin(id: string, delta: -1 | 1): Promise<void> {
     const ctx = this.ctx;
     if (!ctx) return;
-    const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) =>
-      movePinByDelta(normalizePinnedChats(cur), id, delta)
-    );
+    const wasAuto = this.getActiveSortMode() !== 'manual';
+    const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) => {
+      const base = this.applyAutoSortIfEnabled(normalizePinnedChats(cur));
+      return movePinByDelta(base, id, delta);
+    });
     this.pins = normalizePinnedChats(nextPins);
+    if (wasAuto) {
+      this.settings = { ...this.settings, pinSortMode: 'manual' };
+      await ctx.storage.setSettings({ pinSortMode: 'manual' });
+      ctx.ui.toast('Switched pinned chats to Manual order', {
+        level: 'info',
+        durationMs: 2000,
+      });
+    }
     this.syncPinQuickActions();
     this.renderSidebarPins();
     this.pinsDialog?.render();
@@ -447,55 +516,83 @@ class RealLinksController {
   ): Promise<void> {
     const ctx = this.ctx;
     if (!ctx) return;
-    const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) =>
-      reorderPin(normalizePinnedChats(cur), sourceId, targetId, position)
-    );
+    const wasAuto = this.getActiveSortMode() !== 'manual';
+    const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) => {
+      const base = this.applyAutoSortIfEnabled(normalizePinnedChats(cur));
+      return reorderPin(base, sourceId, targetId, position);
+    });
     this.pins = normalizePinnedChats(nextPins);
+    if (wasAuto) {
+      this.settings = { ...this.settings, pinSortMode: 'manual' };
+      await ctx.storage.setSettings({ pinSortMode: 'manual' });
+      ctx.ui.toast('Switched pinned chats to Manual order', {
+        level: 'info',
+        durationMs: 2000,
+      });
+    }
     this.syncPinQuickActions();
     this.renderSidebarPins();
     this.pinsDialog?.render();
   }
 
-  private async handleSortPins(mode: PinSortMode): Promise<void> {
+  private async handleToggleSidebarPinsCollapsed(nextCollapsed: boolean): Promise<void> {
     const ctx = this.ctx;
     if (!ctx) return;
+    this.settings = { ...this.settings, sidebarPinsCollapsed: nextCollapsed };
+    this.renderSidebarPins();
+    const saved = await ctx.storage.setSettings({ sidebarPinsCollapsed: nextCollapsed });
+    if (this.ctx === ctx) {
+      this.settings = saved;
+      this.renderSidebarPins();
+    }
+  }
 
-    const [rawLineage, rawStats] = await Promise.all([
-      ctx.storage.readExternalData<LineageStore | null>(
-        HANDOFF_PLUGIN_ID,
-        HANDOFF_LINEAGE_KEY,
-        null
-      ),
-      ctx.storage.readExternalData<ChatStatsMap | null>(
-        HANDOFF_PLUGIN_ID,
-        HANDOFF_CHAT_STATS_KEY,
-        null
-      ),
-    ]);
-    this.lineageStore = rawLineage ? normalizeLineageStore(rawLineage) : null;
-    this.chatStats = rawStats ? normalizeChatStatsMap(rawStats) : {};
+  private async handleSetPinSortMode(mode: PinAutoSortMode): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const normalizedMode = normalizePinAutoSortMode(mode);
 
-    const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) =>
-      sortPins(normalizePinnedChats(cur), mode, {
-        lineageStore: this.lineageStore,
-        chatStats: this.chatStats,
-      })
-    );
-    this.pins = normalizePinnedChats(nextPins);
+    this.settings = { ...this.settings, pinSortMode: normalizedMode };
+    await ctx.storage.setSettings({ pinSortMode: normalizedMode });
+
+    if (normalizedMode !== 'manual') {
+      const [rawLineage, rawStats] = await Promise.all([
+        ctx.storage.readExternalData<LineageStore | null>(
+          HANDOFF_PLUGIN_ID,
+          HANDOFF_LINEAGE_KEY,
+          null
+        ),
+        ctx.storage.readExternalData<ChatStatsMap | null>(
+          HANDOFF_PLUGIN_ID,
+          HANDOFF_CHAT_STATS_KEY,
+          null
+        ),
+      ]);
+      this.lineageStore = rawLineage ? normalizeLineageStore(rawLineage) : null;
+      this.chatStats = rawStats ? normalizeChatStatsMap(rawStats) : {};
+
+      const nextPins = await ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) =>
+        sortPins(normalizePinnedChats(cur), normalizedMode, {
+          lineageStore: this.lineageStore,
+          chatStats: this.chatStats,
+        })
+      );
+      this.pins = normalizePinnedChats(nextPins);
+    }
+
     this.syncPinQuickActions();
     this.renderSidebarPins();
     this.pinsDialog?.render();
 
-    const modeLabels: Record<PinSortMode, string> = {
-      recent: 'Recently active',
-      'title-asc': 'Name (A → Z)',
-      'title-desc': 'Name (Z → A)',
-      'chain-size': 'Largest lineage',
-    };
-    ctx.ui.toast(`Sorted pinned chats by ${modeLabels[mode]}`, {
-      level: 'info',
-      durationMs: 2000,
-    });
+    ctx.ui.toast(
+      normalizedMode === 'manual'
+        ? 'Pinned chats set to Manual order'
+        : `Auto-sorting pinned chats by ${PIN_SORT_MODE_LABELS[normalizedMode]}`,
+      {
+        level: 'info',
+        durationMs: 2200,
+      }
+    );
   }
 
   private syncPinQuickActions(): void {
@@ -520,8 +617,9 @@ class RealLinksController {
       ctx.ui.unregisterQuickAction(oldId);
     }
 
+    const orderedPins = this.getOrderedPins();
     const nextIds = new Set<string>();
-    for (const pin of this.pins) {
+    for (const pin of orderedPins) {
       const actionId = `${QA_PIN_JUMP_PREFIX}${pin.id}`;
       nextIds.add(actionId);
       const resolved = resolvePinTarget(pin, this.lineageStore);
@@ -555,7 +653,8 @@ class RealLinksController {
     if (!ctx) return;
 
     const currentChatId = ctx.adapter.selectors.getPromptIdFromLocation();
-    const sidebarItems: SidebarPinnedItem[] = this.pins.map((pin) => {
+    const orderedPins = this.getOrderedPins();
+    const sidebarItems: SidebarPinnedItem[] = orderedPins.map((pin) => {
       const resolved = resolvePinTarget(pin, this.lineageStore);
       const label = getPinDisplayLabel(pin, resolved);
       const active = isPinActiveForChat(pin, resolved, currentChatId);
@@ -607,6 +706,10 @@ class RealLinksController {
     });
 
     ctx.adapter.actions.mountSidebarPinnedSection(sidebarItems, {
+      collapsed: Boolean(this.settings.sidebarPinsCollapsed),
+      onToggleCollapsed: (nextCollapsed) => {
+        void this.handleToggleSidebarPinsCollapsed(nextCollapsed);
+      },
       onManageClick: () => {
         void this.openPinsModal();
       },
@@ -911,6 +1014,8 @@ export const plugin: PowerpackPlugin<RealLinksSettings> = {
   defaultEnabled: true,
   defaultSettings: {
     includeSavedModelOnPlayground: true,
+    sidebarPinsCollapsed: false,
+    pinSortMode: 'manual',
   },
   settingsSchema: [
     {

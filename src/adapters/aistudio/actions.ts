@@ -70,6 +70,9 @@ import type {
   AiStudioActions,
   AvailableModelOption,
   CleanResponseOptions,
+  ComposerMicButtonState,
+  ComposerMicMountHandle,
+  ComposerMicMountOptions,
   NavigateNewChatOptions,
   RenameChatResult,
   RenameCurrentChatOptions,
@@ -269,6 +272,8 @@ const SIDEBAR_PIN_SVG_PATH =
   'M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z';
 const SIDEBAR_CHAIN_SVG_PATH =
   'M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z';
+const SIDEBAR_CHEVRON_SVG_PATH =
+  'M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z';
 
 const sidebarPinsCallbacksMap = new WeakMap<HTMLElement, SidebarPinnedCallbacks>();
 
@@ -286,18 +291,71 @@ section[${SIDEBAR_PINS_ATTR}="1"] {
   font-family: inherit;
   box-sizing: border-box;
 }
+section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed {
+  gap: 0;
+  padding-bottom: 6px;
+}
 .aispp-sp-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 2px 8px 2px;
+  gap: 4px;
+  padding: 2px 4px;
   font-size: 11px;
   font-weight: 500;
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: rgba(227, 227, 227, 0.56);
   user-select: none;
+}
+.aispp-sp-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.aispp-sp-toggle:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: rgba(255, 255, 255, 0.88);
+}
+.aispp-sp-toggle:focus-visible {
+  outline: 2px solid #8ab4f8;
+  outline-offset: 1px;
+}
+.aispp-sp-chevron {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  opacity: 0.78;
+  transition: transform 0.15s ease, opacity 0.12s ease;
+}
+section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed .aispp-sp-chevron {
+  transform: rotate(-90deg);
+}
+.aispp-sp-count {
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: normal;
+  text-transform: none;
+  font-variant-numeric: tabular-nums;
+  color: rgba(227, 227, 227, 0.48);
+}
+.aispp-sp-list[hidden] {
+  display: none;
 }
 .aispp-sp-manage {
   display: inline-flex;
@@ -550,9 +608,11 @@ export function mountSidebarPinnedSection(
 
   const resolvedCallbacks: SidebarPinnedCallbacks =
     typeof callbacks === 'function' ? { onManageClick: callbacks } : (callbacks ?? {});
+  const isCollapsed = Boolean(resolvedCallbacks.collapsed);
 
-  const signature = JSON.stringify(
-    items.map((it) => [
+  const signature = JSON.stringify({
+    collapsed: isCollapsed,
+    items: items.map((it) => [
       it.originalId,
       it.targetId,
       it.label,
@@ -562,8 +622,8 @@ export function mountSidebarPinnedSection(
       it.chainLength ?? 1,
       it.lineagePillLabel ?? '',
       it.lineagePillTone ?? '',
-    ])
-  );
+    ]),
+  });
 
   let section = document.querySelector<HTMLElement>(`section[${SIDEBAR_PINS_ATTR}="1"]`);
   if (
@@ -584,14 +644,46 @@ export function mountSidebarPinnedSection(
       section.removeChild(section.firstChild);
     }
   }
+  section.classList.toggle('is-collapsed', isCollapsed);
   section.dataset.aisppPinsSig = signature;
   sidebarPinsCallbacksMap.set(section, resolvedCallbacks);
 
   const head = document.createElement('div');
   head.className = 'aispp-sp-head';
-  const titleSpan = document.createElement('span');
-  titleSpan.textContent = 'Pinned';
-  head.appendChild(titleSpan);
+
+  if (resolvedCallbacks.onToggleCollapsed) {
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'aispp-sp-toggle';
+    toggleBtn.setAttribute('aria-expanded', String(!isCollapsed));
+    toggleBtn.setAttribute('aria-controls', 'aispp-sp-list');
+    toggleBtn.title = isCollapsed ? 'Expand pinned chats' : 'Collapse pinned chats';
+
+    const chevronSvg = createSidebarSvgIcon(SIDEBAR_CHEVRON_SVG_PATH, 'aispp-sp-chevron');
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = 'Pinned';
+    toggleBtn.append(chevronSvg, titleSpan);
+
+    if (isCollapsed) {
+      const countSpan = document.createElement('span');
+      countSpan.className = 'aispp-sp-count';
+      countSpan.textContent = `(${items.length})`;
+      toggleBtn.appendChild(countSpan);
+    }
+
+    toggleBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const cb = sidebarPinsCallbacksMap.get(section!);
+      cb?.onToggleCollapsed?.(!Boolean(cb.collapsed));
+    });
+
+    head.appendChild(toggleBtn);
+  } else {
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = 'Pinned';
+    head.appendChild(titleSpan);
+  }
 
   if (resolvedCallbacks.onManageClick) {
     const manageBtn = document.createElement('button');
@@ -610,7 +702,9 @@ export function mountSidebarPinnedSection(
   section.appendChild(head);
 
   const listEl = document.createElement('div');
+  listEl.id = 'aispp-sp-list';
   listEl.className = 'aispp-sp-list';
+  listEl.hidden = isCollapsed;
 
   for (const item of items) {
     const rowEl = document.createElement('div');
@@ -2057,6 +2151,300 @@ export function mountModelTurnActionButtons(
   };
 }
 
+const COMPOSER_MIC_STYLE_CSS = `
+@keyframes aispp-composer-mic-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(242, 139, 130, 0.45); }
+  50% { box-shadow: 0 0 0 5px rgba(242, 139, 130, 0); }
+}
+
+.aispp-composer-mic-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  margin: 0 4px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #9aa0a6;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.aispp-composer-mic-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: #e8eaed;
+}
+
+.aispp-composer-mic-btn:focus-visible {
+  outline: 2px solid #8ab4f8;
+  outline-offset: 2px;
+}
+
+.aispp-composer-mic-btn.is-listening {
+  background: rgba(242, 139, 130, 0.16);
+  border-color: rgba(242, 139, 130, 0.65);
+  color: #f28b82;
+  animation: aispp-composer-mic-pulse 1.5s ease-in-out infinite;
+}
+
+.aispp-composer-mic-btn.is-listening:hover:not(:disabled) {
+  background: rgba(242, 139, 130, 0.24);
+  color: #f6aea9;
+}
+
+.aispp-composer-mic-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.aispp-composer-mic-btn svg {
+  width: 17px;
+  height: 17px;
+  display: block;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aispp-composer-mic-btn.is-listening {
+    animation: none;
+  }
+}
+`;
+
+function createComposerMicSvg(): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+
+  const capsule = document.createElementNS(ns, 'rect');
+  capsule.setAttribute('x', '9');
+  capsule.setAttribute('y', '2');
+  capsule.setAttribute('width', '6');
+  capsule.setAttribute('height', '11');
+  capsule.setAttribute('rx', '3');
+
+  const arc = document.createElementNS(ns, 'path');
+  arc.setAttribute('d', 'M5 10a7 7 0 0 0 14 0');
+
+  const stem = document.createElementNS(ns, 'line');
+  stem.setAttribute('x1', '12');
+  stem.setAttribute('y1', '17');
+  stem.setAttribute('x2', '12');
+  stem.setAttribute('y2', '21');
+
+  const base = document.createElementNS(ns, 'line');
+  base.setAttribute('x1', '9');
+  base.setAttribute('y1', '21');
+  base.setAttribute('x2', '15');
+  base.setAttribute('y2', '21');
+
+  svg.append(capsule, arc, stem, base);
+  return svg;
+}
+
+function findComposerMicMountAnchor(): { parent: HTMLElement; before: Element | null } | null {
+  const runBtn = findRunButton();
+  if (runBtn) {
+    const runHost = runBtn.closest<HTMLElement>('ms-run-button') ?? runBtn;
+    if (runHost.parentElement && runHost.parentElement !== document.body) {
+      return { parent: runHost.parentElement, before: runHost };
+    }
+  }
+  const box = findPromptBoxContainer();
+  if (box) {
+    return { parent: box, before: null };
+  }
+  return null;
+}
+
+function applyComposerMicState(btn: HTMLButtonElement, state: ComposerMicButtonState): void {
+  const listening = Boolean(state.listening && !state.disabled);
+  btn.disabled = Boolean(state.disabled);
+  btn.setAttribute('aria-label', state.label);
+  btn.title = state.title;
+  btn.setAttribute('aria-pressed', listening ? 'true' : 'false');
+  btn.classList.toggle('is-listening', listening);
+}
+
+/**
+ * Mounts a single deduplicated monochrome microphone button inside AI Studio's prompt
+ * composer bar next to the Run button. Neutral monochrome when idle/off; pulsing red
+ * ONLY when `getState().listening === true`.
+ */
+export function mountComposerMicButton(
+  opts: ComposerMicMountOptions
+): ComposerMicMountHandle {
+  const { actionId, getState, onClick } = opts;
+  let disposed = false;
+  let observer: MutationObserver | null = null;
+  let syncTimerId = -1;
+  let domReadyListener: (() => void) | null = null;
+  let styleEl: HTMLStyleElement | null = null;
+  let ownedBtn: HTMLButtonElement | null = null;
+
+  const ensureStyle = () => {
+    if (disposed) return;
+    if (styleEl && document.contains(styleEl)) return;
+    const existing = document.querySelector<HTMLStyleElement>(
+      `style[data-aispp-composer-action-style="${actionId}"]`
+    );
+    if (existing) {
+      styleEl = existing;
+      return;
+    }
+    const parent = document.head || document.documentElement;
+    if (!parent) return;
+    styleEl = document.createElement('style');
+    styleEl.setAttribute('data-aispp-composer-action-style', actionId);
+    styleEl.textContent = COMPOSER_MIC_STYLE_CSS;
+    parent.appendChild(styleEl);
+  };
+
+  const sync = () => {
+    if (disposed) return;
+    ensureStyle();
+
+    const anchor = findComposerMicMountAnchor();
+    const allExisting = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(`button[data-aispp-composer-action="${actionId}"]`)
+    );
+
+    if (!anchor) {
+      for (const el of allExisting) {
+        if (el !== ownedBtn) el.remove();
+      }
+      return;
+    }
+
+    for (const el of allExisting) {
+      if (el !== ownedBtn) el.remove();
+    }
+
+    if (!ownedBtn) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'aispp-composer-mic-btn';
+      btn.setAttribute('data-aispp-composer-action', actionId);
+      btn.appendChild(createComposerMicSvg());
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (btn.disabled) return;
+        onClick(btn);
+      });
+      ownedBtn = btn;
+    }
+
+    if (anchor.before && anchor.before.parentElement === anchor.parent) {
+      if (ownedBtn.parentElement !== anchor.parent || ownedBtn.nextElementSibling !== anchor.before) {
+        anchor.parent.insertBefore(ownedBtn, anchor.before);
+      }
+    } else if (ownedBtn.parentElement !== anchor.parent) {
+      anchor.parent.appendChild(ownedBtn);
+    }
+
+    applyComposerMicState(ownedBtn, getState());
+  };
+
+  const scheduleSync = () => {
+    if (disposed || syncTimerId !== -1) return;
+    syncTimerId = window.setTimeout(() => {
+      syncTimerId = -1;
+      sync();
+    }, 120);
+  };
+
+  const startObserving = () => {
+    if (disposed || observer) return;
+    const root = document.body || document.documentElement;
+    if (!root) return;
+    observer = new MutationObserver((records) => {
+      if (disposed) return;
+      for (const rec of records) {
+        if (rec.target instanceof Element) {
+          if (
+            rec.target.id === 'aispp-shadow-host' ||
+            rec.target.getAttribute('data-aispp-root') === '1' ||
+            rec.target.getAttribute('data-aispp-composer-action') === actionId ||
+            rec.target.getAttribute('data-aispp-composer-action-style') === actionId
+          ) {
+            continue;
+          }
+        }
+        if (isStreamingContentMutation(rec)) continue;
+        if (!ownedBtn || !ownedBtn.isConnected) {
+          scheduleSync();
+          return;
+        }
+      }
+    });
+    observer.observe(root, { childList: true, subtree: true });
+  };
+
+  if (document.readyState === 'loading') {
+    domReadyListener = () => {
+      domReadyListener = null;
+      sync();
+      startObserving();
+    };
+    document.addEventListener('DOMContentLoaded', domReadyListener, { once: true });
+  } else {
+    sync();
+    startObserving();
+  }
+
+  return {
+    refresh: () => {
+      if (disposed) return;
+      if (ownedBtn && ownedBtn.isConnected) {
+        applyComposerMicState(ownedBtn, getState());
+      } else {
+        sync();
+      }
+    },
+    getButton: () => (ownedBtn && ownedBtn.isConnected ? ownedBtn : null),
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      if (domReadyListener) {
+        document.removeEventListener('DOMContentLoaded', domReadyListener);
+        domReadyListener = null;
+      }
+      if (syncTimerId !== -1) {
+        window.clearTimeout(syncTimerId);
+        syncTimerId = -1;
+      }
+      observer?.disconnect();
+      observer = null;
+      if (ownedBtn) {
+        ownedBtn.remove();
+        ownedBtn = null;
+      }
+      document
+        .querySelectorAll(`button[data-aispp-composer-action="${actionId}"]`)
+        .forEach((el) => el.remove());
+      if (styleEl) {
+        styleEl.remove();
+        styleEl = null;
+      } else {
+        document
+          .querySelectorAll(`style[data-aispp-composer-action-style="${actionId}"]`)
+          .forEach((el) => el.remove());
+      }
+    },
+  };
+}
+
 export const aistudioActions: AiStudioActions = {
   readPromptText,
   getPromptInputElement,
@@ -2091,6 +2479,7 @@ export const aistudioActions: AiStudioActions = {
   rerunLastTurn,
   renameCurrentChat,
   mountModelTurnActionButtons,
+  mountComposerMicButton,
   tagWideChatContainers,
   clearWideChatContainers,
   applyZenModeTargets,

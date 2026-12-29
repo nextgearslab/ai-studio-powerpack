@@ -3,11 +3,17 @@ import { StorageManager, type StorageBackend } from '../../src/core/storage';
 import { STORAGE_KEYS } from '../../src/core/types';
 import {
   DEFAULT_VIEWPORT_MARGIN,
+  DEFAULT_WIDGET_GAP,
+  FloatingWidgetRegistry,
   applyClampedEdgePosition,
   computeClampedViewportCoords,
+  floatingWidgetRegistry,
   parseStoredPosition,
+  rectsOverlap,
+  resolveNonOverlappingPosition,
   toEdgePosition,
   type EdgePosition,
+  type LayoutRect,
 } from '../../src/core/ui/position';
 import { ShadowHostManager } from '../../src/core/ui/shadow-host';
 import { UsageMeterHud } from '../../src/plugins/usage-meter/hud';
@@ -94,6 +100,7 @@ function createPointerEvent(
 
 describe('Edge-anchored floating UI positioning', () => {
   afterEach(() => {
+    floatingWidgetRegistry.clear();
     document.body.innerHTML = '';
     setWindowViewport(1024, 768);
   });
@@ -438,5 +445,203 @@ describe('Edge-anchored floating UI positioning', () => {
     expect(probe.style.top).toBe('616px');
 
     storage.dispose();
+  });
+
+  describe('Floating-widget collision avoidance', () => {
+    it('rectsOverlap accurately enforces gap boundaries and ignores zero-sized rects', () => {
+      const a: LayoutRect = { left: 100, top: 100, width: 120, height: 40 };
+      const exactGapBelow: LayoutRect = { left: 100, top: 148, width: 120, height: 40 };
+      const tooCloseBelow: LayoutRect = { left: 100, top: 147, width: 120, height: 40 };
+      const zeroSized: LayoutRect = { left: 110, top: 110, width: 0, height: 0 };
+
+      expect(rectsOverlap(a, exactGapBelow, DEFAULT_WIDGET_GAP)).toBe(false);
+      expect(rectsOverlap(a, tooCloseBelow, DEFAULT_WIDGET_GAP)).toBe(true);
+      expect(rectsOverlap(a, a, 0)).toBe(true);
+      expect(rectsOverlap(a, zeroSized, DEFAULT_WIDGET_GAP)).toBe(false);
+    });
+
+    it('is a no-op when target is already collision-free inside viewport', () => {
+      const viewport = { width: 1440, height: 900 };
+      const obstacle: LayoutRect = { left: 1164, top: 772, width: 260, height: 112 };
+      const target: LayoutRect = { left: 1294, top: 720, width: 130, height: 38 };
+
+      const resolved = resolveNonOverlappingPosition(target, [obstacle], viewport);
+      expect(resolved).toEqual({ left: 1294, top: 720 });
+    });
+
+    it('resolves 2-widget right-edge overlap by nudging cleanly above with >= 8px gap', () => {
+      const viewport = { width: 1920, height: 1080 };
+      const meter: LayoutRect = { left: 1644, top: 952, width: 260, height: 112 };
+      const powerpack: LayoutRect = { left: 1774, top: 1026, width: 130, height: 38 };
+
+      const resolved = resolveNonOverlappingPosition(powerpack, [meter], viewport, {
+        margin: DEFAULT_VIEWPORT_MARGIN,
+        gap: DEFAULT_WIDGET_GAP,
+      });
+
+      expect(resolved.left).toBe(1774);
+      expect(resolved.top).toBe(meter.top - powerpack.height - DEFAULT_WIDGET_GAP);
+      expect(
+        rectsOverlap({ ...resolved, width: powerpack.width, height: powerpack.height }, meter, DEFAULT_WIDGET_GAP)
+      ).toBe(false);
+    });
+
+    it('resolves a 3-widget vertical stack (Meter + Powerpack + Voice) with zero overlap', () => {
+      const viewport = { width: 1920, height: 1080 };
+      const meter: LayoutRect = { left: 1644, top: 952, width: 260, height: 112 };
+      const powerpackCoords = resolveNonOverlappingPosition(
+        { left: 1774, top: 1026, width: 130, height: 38 },
+        [meter],
+        viewport
+      );
+      const powerpack: LayoutRect = { ...powerpackCoords, width: 130, height: 38 };
+
+      const voiceCoords = resolveNonOverlappingPosition(
+        { left: 1782, top: 980, width: 122, height: 34 },
+        [meter, powerpack],
+        viewport
+      );
+      const voice: LayoutRect = { ...voiceCoords, width: 122, height: 34 };
+
+      // Meter at bottom, Powerpack above Meter, Voice above Powerpack
+      expect(powerpack.top + powerpack.height + DEFAULT_WIDGET_GAP).toBeLessThanOrEqual(meter.top);
+      expect(voice.top + voice.height + DEFAULT_WIDGET_GAP).toBeLessThanOrEqual(powerpack.top);
+      expect(rectsOverlap(meter, powerpack, DEFAULT_WIDGET_GAP)).toBe(false);
+      expect(rectsOverlap(meter, voice, DEFAULT_WIDGET_GAP)).toBe(false);
+      expect(rectsOverlap(powerpack, voice, DEFAULT_WIDGET_GAP)).toBe(false);
+    });
+
+    it('shifts horizontally within viewport bounds when top vertical space is exhausted', () => {
+      const viewport = { width: 800, height: 210 };
+      const meter: LayoutRect = { left: 524, top: 86, width: 260, height: 112 };
+      const powerpack: LayoutRect = { left: 654, top: 40, width: 130, height: 38 };
+      const voiceTarget: LayoutRect = { left: 662, top: 40, width: 122, height: 34 };
+
+      const resolved = resolveNonOverlappingPosition(voiceTarget, [meter, powerpack], viewport, {
+        margin: DEFAULT_VIEWPORT_MARGIN,
+        gap: DEFAULT_WIDGET_GAP,
+      });
+      const voiceRect: LayoutRect = { ...resolved, width: voiceTarget.width, height: voiceTarget.height };
+
+      expect(voiceRect.left).toBeGreaterThanOrEqual(DEFAULT_VIEWPORT_MARGIN);
+      expect(voiceRect.top).toBeGreaterThanOrEqual(DEFAULT_VIEWPORT_MARGIN);
+      expect(voiceRect.left + voiceRect.width).toBeLessThanOrEqual(viewport.width - DEFAULT_VIEWPORT_MARGIN);
+      expect(voiceRect.top + voiceRect.height).toBeLessThanOrEqual(viewport.height - DEFAULT_VIEWPORT_MARGIN);
+      expect(rectsOverlap(voiceRect, meter, DEFAULT_WIDGET_GAP)).toBe(false);
+      expect(rectsOverlap(voiceRect, powerpack, DEFAULT_WIDGET_GAP)).toBe(false);
+    });
+
+    it('FloatingWidgetRegistry reacts to ResizeObserver expansion and prevents drag-end overlap', () => {
+      setWindowViewport(1440, 900);
+
+      // Stub ResizeObserver so we can trigger layout resize deterministically in jsdom
+      const origRO = globalThis.ResizeObserver;
+      const observers = new Map<Element, () => void>();
+      class MockResizeObserver {
+        private readonly cb: () => void;
+        constructor(cb: ResizeObserverCallback) {
+          this.cb = () => cb([], this as unknown as ResizeObserver);
+        }
+        observe(el: Element) {
+          observers.set(el, this.cb);
+        }
+        unobserve(el: Element) {
+          observers.delete(el);
+        }
+        disconnect() {
+          for (const [k, v] of observers.entries()) {
+            if (v === this.cb) observers.delete(k);
+          }
+        }
+      }
+      globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+
+      try {
+        const registry = new FloatingWidgetRegistry(DEFAULT_WIDGET_GAP);
+
+        let meterHeight = 36;
+        const meterEl = document.createElement('div');
+        Object.defineProperty(meterEl, 'offsetWidth', { configurable: true, get: () => 260 });
+        Object.defineProperty(meterEl, 'offsetHeight', { configurable: true, get: () => meterHeight });
+
+        const launcherEl = document.createElement('div');
+        Object.defineProperty(launcherEl, 'offsetWidth', { configurable: true, get: () => 130 });
+        Object.defineProperty(launcherEl, 'offsetHeight', { configurable: true, get: () => 38 });
+
+        const voiceEl = document.createElement('div');
+        Object.defineProperty(voiceEl, 'offsetWidth', { configurable: true, get: () => 122 });
+        Object.defineProperty(voiceEl, 'offsetHeight', { configurable: true, get: () => 34 });
+
+        document.body.append(meterEl, launcherEl, voiceEl);
+
+        registry.register({
+          id: 'meter',
+          element: meterEl,
+          priority: 10,
+          fallbackSize: { width: 260, height: 36 },
+          getDesiredPosition: () => ({ anchorX: 'right', offsetX: 16, anchorY: 'bottom', offsetY: 16 }),
+        });
+
+        registry.register({
+          id: 'launcher',
+          element: launcherEl,
+          priority: 20,
+          fallbackSize: { width: 130, height: 38 },
+          getDesiredPosition: () => ({ anchorX: 'right', offsetX: 16, anchorY: 'bottom', offsetY: 16 }),
+        });
+
+        registry.register({
+          id: 'voice',
+          element: voiceEl,
+          priority: 30,
+          fallbackSize: { width: 122, height: 34 },
+          getDesiredPosition: () => ({ anchorX: 'right', offsetX: 16, anchorY: 'bottom', offsetY: 64 }),
+        });
+
+        const initialLauncherTop = Number.parseInt(launcherEl.style.top, 10);
+        const initialVoiceTop = Number.parseInt(voiceEl.style.top, 10);
+        expect(initialLauncherTop).toBe(900 - 16 - 36 - DEFAULT_WIDGET_GAP - 38);
+        expect(initialVoiceTop + 34 + DEFAULT_WIDGET_GAP).toBeLessThanOrEqual(initialLauncherTop);
+
+        // Expand Meter from 36px -> 112px and fire ResizeObserver callback
+        meterHeight = 112;
+        observers.get(meterEl)?.();
+
+        const expandedMeterTop = 900 - 16 - 112;
+        const nudgedLauncherTop = Number.parseInt(launcherEl.style.top, 10);
+        const nudgedVoiceTop = Number.parseInt(voiceEl.style.top, 10);
+        expect(nudgedLauncherTop + 38 + DEFAULT_WIDGET_GAP).toBeLessThanOrEqual(expandedMeterTop);
+        expect(nudgedVoiceTop + 34 + DEFAULT_WIDGET_GAP).toBeLessThanOrEqual(nudgedLauncherTop);
+
+        // Dragging Voice directly on top of Meter resolves cleanly outside Meter's bounds
+        const dragResolved = registry.resolveOnDragEnd(
+          'voice',
+          { left: 1440 - 16 - 122, top: expandedMeterTop + 10 },
+          { width: 122, height: 34 }
+        );
+        const meterRect: LayoutRect = {
+          left: 1440 - 16 - 260,
+          top: expandedMeterTop,
+          width: 260,
+          height: 112,
+        };
+        const launcherRect: LayoutRect = {
+          left: Number.parseInt(launcherEl.style.left, 10),
+          top: nudgedLauncherTop,
+          width: 130,
+          height: 38,
+        };
+        expect(
+          rectsOverlap({ ...dragResolved.coords, width: 122, height: 34 }, meterRect, DEFAULT_WIDGET_GAP)
+        ).toBe(false);
+        expect(
+          rectsOverlap({ ...dragResolved.coords, width: 122, height: 34 }, launcherRect, DEFAULT_WIDGET_GAP)
+        ).toBe(false);
+
+        registry.clear();
+      } finally {
+        globalThis.ResizeObserver = origRO;
+      }
+    });
   });
 });

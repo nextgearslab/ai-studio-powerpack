@@ -17,6 +17,28 @@ export const HANDOFF_CHAT_STATS_KEY = 'chatStats';
 export const PROMPT_BASE_URL = 'https://aistudio.google.com/prompts';
 
 export type PinSortMode = 'recent' | 'title-asc' | 'title-desc' | 'chain-size';
+export type PinAutoSortMode = 'manual' | PinSortMode;
+
+export const PIN_SORT_MODE_LABELS: Record<PinAutoSortMode, string> = {
+  manual: 'Manual order',
+  recent: 'Recently active',
+  'title-asc': 'Name (A → Z)',
+  'title-desc': 'Name (Z → A)',
+  'chain-size': 'Largest lineage',
+};
+
+export function normalizePinAutoSortMode(raw: unknown): PinAutoSortMode {
+  if (
+    raw === 'manual' ||
+    raw === 'recent' ||
+    raw === 'title-asc' ||
+    raw === 'title-desc' ||
+    raw === 'chain-size'
+  ) {
+    return raw;
+  }
+  return 'manual';
+}
 
 export interface PinSortContext {
   lineageStore?: LineageStore | null;

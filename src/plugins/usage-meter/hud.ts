@@ -11,7 +11,9 @@ import {
   measureBoxSize,
   observeElementResize,
   parseStoredPosition,
-  toEdgePosition,
+  registerFloatingWidget,
+  resolveFloatingWidgetDragEnd,
+  resolveFloatingWidgets,
   type EdgePosition,
 } from '../../core/ui/position';
 import {
@@ -26,13 +28,15 @@ import type { UsageMeterState } from './types';
 
 export type DashboardTab = 'live' | 'caps' | 'history' | 'tools' | 'settings';
 
+const HUD_WIDGET_ID = 'usage-meter-hud';
+const HUD_WIDGET_PRIORITY = 10;
 const HUD_FALLBACK_SIZE = { width: 260, height: 112 } as const;
 const HUD_COLLAPSED_FALLBACK_SIZE = { width: 156, height: 34 } as const;
 const DEFAULT_HUD_POS: EdgePosition = {
   anchorX: 'right',
   offsetX: 16,
   anchorY: 'bottom',
-  offsetY: 64,
+  offsetY: 16,
 };
 
 export function statusColorsForPct(
@@ -58,6 +62,7 @@ export class UsageMeterHud {
   private root: HTMLDivElement | null = null;
   private unbindResize: (() => void) | null = null;
   private unbindElementResize: (() => void) | null = null;
+  private unregisterCollisionWidget: (() => void) | null = null;
   private pendingRafId: number | null = null;
   private isDragging = false;
   private lastRawPosKey: string | null = null;
@@ -77,6 +82,21 @@ export class UsageMeterHud {
           this.applySavedPosition();
         }
       });
+      this.unregisterCollisionWidget = registerFloatingWidget({
+        id: HUD_WIDGET_ID,
+        element: this.root,
+        priority: HUD_WIDGET_PRIORITY,
+        fallbackSize: HUD_FALLBACK_SIZE,
+        getDesiredPosition: () => {
+          const settings = this.cb.getState().settings;
+          const fallbackSize = settings.hudCollapsed
+            ? HUD_COLLAPSED_FALLBACK_SIZE
+            : HUD_FALLBACK_SIZE;
+          return this.resolveEdgePosition(settings.hudPos, fallbackSize) ?? DEFAULT_HUD_POS;
+        },
+        isActive: () => !this.isDragging,
+        applyDesired: () => this.applySavedOwnPosition(),
+      });
       this.applySavedPosition();
     }
     return this.root;
@@ -87,6 +107,8 @@ export class UsageMeterHud {
       window.cancelAnimationFrame(this.pendingRafId);
       this.pendingRafId = null;
     }
+    this.unregisterCollisionWidget?.();
+    this.unregisterCollisionWidget = null;
     this.unbindResize?.();
     this.unbindResize = null;
     this.unbindElementResize?.();
@@ -97,7 +119,7 @@ export class UsageMeterHud {
     this.root = null;
   }
 
-  applySavedPosition(): void {
+  private applySavedOwnPosition(): void {
     if (!this.root) return;
     const settings = this.cb.getState().settings;
     const fallbackSize = settings.hudCollapsed
@@ -117,6 +139,12 @@ export class UsageMeterHud {
         margin: DEFAULT_VIEWPORT_MARGIN,
       });
     }
+  }
+
+  applySavedPosition(): void {
+    if (!this.root) return;
+    this.applySavedOwnPosition();
+    resolveFloatingWidgets();
 
     // If layout has not painted real dimensions yet (0x0 or unmounted), re-clamp on next frame.
     if (!hasMeasuredLayout(this.root)) {
@@ -415,11 +443,10 @@ export class UsageMeterHud {
         width: rect.width >= 16 ? Math.round(rect.width) : fallbackSize.width,
         height: rect.height >= 16 ? Math.round(rect.height) : fallbackSize.height,
       });
-      const edgePos = toEdgePosition(
+      const { edgePos } = resolveFloatingWidgetDragEnd(
+        HUD_WIDGET_ID,
         { left: rect.left, top: rect.top },
-        size,
-        getViewportSize(),
-        DEFAULT_VIEWPORT_MARGIN
+        size
       );
       this.lastRawPosKey = JSON.stringify(edgePos);
       this.cachedEdgePos = edgePos;
@@ -427,6 +454,7 @@ export class UsageMeterHud {
         fallbackSize: size,
         margin: DEFAULT_VIEWPORT_MARGIN,
       });
+      resolveFloatingWidgets();
       void this.cb.mutateState((st) => {
         st.settings.hudPos = edgePos;
       });

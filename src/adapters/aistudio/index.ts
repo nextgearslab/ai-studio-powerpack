@@ -9,6 +9,7 @@ export {
 export {
   getPromptInputElement,
   getSystemInstructionsInput,
+  mountComposerMicButton,
   mountSidebarPinnedSection,
   navigateToLibrary,
   readSystemInstructionsValue,
