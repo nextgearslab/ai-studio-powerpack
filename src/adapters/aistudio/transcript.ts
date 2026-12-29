@@ -207,7 +207,31 @@ function hasMountedMediaOrAttachment(turnEl: HTMLElement): boolean {
   );
 }
 
+function sanitizeDomTurnId(raw: string | null | undefined): string | undefined {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return undefined;
+  if (/^(?:mat|cdk|mdc|ng)-/i.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function extractTurnDomId(turnEl: HTMLElement): string | undefined {
+  const direct =
+    sanitizeDomTurnId(turnEl.getAttribute('data-turn-id')) ||
+    sanitizeDomTurnId(turnEl.getAttribute('id'));
+  if (direct) return direct;
+
+  const inner = turnEl.querySelector<HTMLElement>(
+    '[data-turn-id], .chat-turn-container[id], [id^="turn-"]'
+  );
+  if (!inner || isOwnUiNode(inner)) return undefined;
+  return (
+    sanitizeDomTurnId(inner.getAttribute('data-turn-id')) ||
+    sanitizeDomTurnId(inner.getAttribute('id'))
+  );
+}
+
 function readSingleTurn(turnEl: HTMLElement, index: number): TranscriptTurn {
+  const domId = extractTurnDomId(turnEl);
   const role = detectTurnRole(turnEl);
   const thought = role === 'model' ? extractThoughtText(turnEl) : undefined;
   const timestamp = extractTurnTimestamp(turnEl);
@@ -239,6 +263,7 @@ function readSingleTurn(turnEl: HTMLElement, index: number): TranscriptTurn {
 
   return {
     index,
+    ...(domId ? { domId } : {}),
     role,
     text,
     ...(thought ? { thought } : {}),
@@ -329,8 +354,9 @@ function scrollElementIntoContainer(el: HTMLElement, container: HTMLElement | nu
 
 /**
  * Reads all turns in the conversation. When off-screen turns are virtualized (empty),
- * steps through them to trigger Angular hydration, caches every hydrated turn by index,
- * supports AbortSignal cancellation, and always restores the original scrollTop.
+ * steps through them (or only the requested `targetIndices`) to trigger Angular hydration,
+ * caches every hydrated turn by index, supports AbortSignal cancellation, and always
+ * restores the original scrollTop.
  */
 export async function hydrateAndReadAllTurns(
   opts: HydrateTurnsOptions = {}
@@ -338,6 +364,7 @@ export async function hydrateAndReadAllTurns(
   const doc = opts.doc ?? document;
   const signal = opts.signal;
   const settleMs = Math.max(20, opts.settleMs ?? 95);
+  const hasExplicitTargets = opts.targetIndices !== undefined;
 
   const initial = readRenderedTurns(doc);
   const total = initial.length;
@@ -346,19 +373,58 @@ export async function hydrateAndReadAllTurns(
     return [];
   }
 
-  const virtualizedCount = initial.filter((t) => t.virtualized).length;
-  if (virtualizedCount === 0) {
-    opts.onProgress?.(total, total);
-    return initial;
-  }
-
   const captured = new Map<number, TranscriptTurn>();
   for (const turn of initial) {
     if (!turn.virtualized) {
       captured.set(turn.index, turn);
     }
   }
-  opts.onProgress?.(captured.size, total);
+
+  let indicesToScan: number[];
+  if (hasExplicitTargets) {
+    const seen = new Set<number>();
+    indicesToScan = [];
+    for (const rawIdx of opts.targetIndices ?? []) {
+      if (
+        Number.isInteger(rawIdx) &&
+        rawIdx >= 0 &&
+        rawIdx < total &&
+        !seen.has(rawIdx) &&
+        !captured.has(rawIdx)
+      ) {
+        seen.add(rawIdx);
+        indicesToScan.push(rawIdx);
+      }
+    }
+    indicesToScan.sort((a, b) => a - b);
+    if (indicesToScan.length === 0) {
+      opts.onProgress?.(0, 0);
+      return initial;
+    }
+  } else {
+    const virtualizedCount = initial.filter((t) => t.virtualized).length;
+    if (virtualizedCount === 0) {
+      opts.onProgress?.(total, total);
+      return initial;
+    }
+    indicesToScan = initial.filter((t) => t.virtualized).map((t) => t.index);
+  }
+
+  const targetTotal = indicesToScan.length;
+  const targetSet = new Set(indicesToScan);
+  const countHydratedTargets = (): number => {
+    let done = 0;
+    for (const idx of targetSet) {
+      if (captured.has(idx)) done++;
+    }
+    return done;
+  };
+
+  if (hasExplicitTargets) {
+    opts.onProgress?.(0, targetTotal);
+  } else {
+    opts.onProgress?.(captured.size, total);
+  }
 
   const scrollContainer = findScrollContainer(doc, initial[0]?.element);
   const origScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
@@ -375,7 +441,7 @@ export async function hydrateAndReadAllTurns(
   };
 
   try {
-    for (let i = 0; i < total; i++) {
+    for (const i of indicesToScan) {
       if (signal?.aborted) break;
       if (captured.has(i)) continue;
 
@@ -398,7 +464,11 @@ export async function hydrateAndReadAllTurns(
         mergeRenderedSnapshot(snapshot);
       }
 
-      opts.onProgress?.(captured.size, total);
+      if (hasExplicitTargets) {
+        opts.onProgress?.(countHydratedTargets(), targetTotal);
+      } else {
+        opts.onProgress?.(captured.size, total);
+      }
     }
   } finally {
     if (scrollContainer) {

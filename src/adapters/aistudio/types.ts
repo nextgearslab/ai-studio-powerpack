@@ -173,6 +173,7 @@ export interface RenameCurrentChatOptions {
 
 export interface TranscriptTurn {
   index: number;
+  domId?: string;
   role: 'user' | 'model';
   text: string;
   thought?: string;
@@ -291,6 +292,12 @@ export interface HydrateTurnsOptions {
   signal?: AbortSignal;
   doc?: Document;
   settleMs?: number;
+  /**
+   * Optional 0-based turn indices to scroll-hydrate incrementally.
+   * When provided, only these specific indices are scrolled into view (0 scrolling when empty),
+   * and `onProgress` reports `(hydratedTargets, pendingTargetsTotal)`.
+   */
+  targetIndices?: readonly number[];
 }
 
 export interface AiStudioSelectors {

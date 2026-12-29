@@ -93,7 +93,7 @@ dialog.aispp-tn-dialog[open] {
   background: #1c1e24;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
 }
 
 .aispp-tn-export-panel[hidden] {
@@ -132,6 +132,56 @@ dialog.aispp-tn-dialog[open] {
   flex-wrap: wrap;
 }
 
+.aispp-tn-btn-success {
+  background: rgba(129, 201, 149, 0.2) !important;
+  border-color: rgba(129, 201, 149, 0.72) !important;
+  color: var(--aispp-green) !important;
+}
+
+.aispp-tn-cache-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--aispp-muted);
+}
+
+.aispp-tn-cache-row[hidden] {
+  display: none;
+}
+
+.aispp-tn-cache-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.aispp-tn-rescan-btn {
+  appearance: none;
+  background: transparent;
+  border: none;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-family: var(--aispp-font);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--aispp-muted);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.aispp-tn-rescan-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--aispp-text);
+}
+
+.aispp-tn-rescan-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .aispp-tn-progress {
   display: flex;
   align-items: center;
@@ -147,6 +197,98 @@ dialog.aispp-tn-dialog[open] {
 
 .aispp-tn-progress[hidden] {
   display: none;
+}
+
+.aispp-tn-status {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  border: 1px solid var(--aispp-border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--aispp-text);
+}
+
+.aispp-tn-status[hidden] {
+  display: none;
+}
+
+.aispp-tn-status--success {
+  background: rgba(129, 201, 149, 0.14);
+  border-color: rgba(129, 201, 149, 0.5);
+  color: #b7ebc6;
+}
+
+.aispp-tn-status--warn {
+  background: rgba(253, 214, 99, 0.14);
+  border-color: rgba(253, 214, 99, 0.55);
+  color: #fde49b;
+}
+
+.aispp-tn-status--error {
+  background: rgba(242, 139, 130, 0.14);
+  border-color: rgba(242, 139, 130, 0.52);
+  color: #f8b4ae;
+}
+
+.aispp-tn-status--info {
+  background: rgba(138, 180, 248, 0.13);
+  border-color: rgba(138, 180, 248, 0.42);
+  color: var(--aispp-accent);
+}
+
+.aispp-tn-status-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.aispp-tn-status-msg {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+  font-weight: 500;
+}
+
+.aispp-tn-status-dismiss {
+  appearance: none;
+  background: transparent;
+  border: none;
+  color: inherit;
+  opacity: 0.72;
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 14px;
+  line-height: 1.1;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.aispp-tn-status-dismiss:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.aispp-tn-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.aispp-tn-status-action-btn {
+  background: rgba(253, 214, 99, 0.24) !important;
+  border-color: rgba(253, 214, 99, 0.72) !important;
+  color: #fff3cc !important;
+  font-weight: 600 !important;
+}
+
+.aispp-tn-status-action-btn:hover {
+  background: rgba(253, 214, 99, 0.34) !important;
 }
 
 .aispp-tn-list {
@@ -295,16 +437,51 @@ dialog.aispp-tn-dialog[open] {
 }
 `;
 
+const DOWNLOAD_BTN_DEFAULT_LABEL = '⬇ Download .md';
+const COPY_BTN_DEFAULT_LABEL = '📋 Copy Markdown';
+const BUTTON_SUCCESS_FLASH_MS = 2500;
+
+export interface ExportProgressInfo {
+  hydrated: number;
+  pendingTotal: number;
+  cachedCount: number;
+  totalTurns: number;
+  isIncremental: boolean;
+}
+
+export interface ExportStatusBannerAction {
+  label: string;
+  onClick: () => Promise<ExportActionResult | null> | ExportActionResult | null;
+}
+
+export interface ExportStatusBanner {
+  tone: 'success' | 'warn' | 'error' | 'info';
+  text: string;
+  action?: ExportStatusBannerAction;
+}
+
+export interface ExportActionResult {
+  status: 'success' | 'clipboard-blocked' | 'canceled' | 'empty' | 'error';
+  mode: 'download' | 'copy' | 'rescan';
+  banner?: ExportStatusBanner;
+}
+
+export interface CacheStatusSummary {
+  hasCache: boolean;
+  cachedTurnCount: number;
+}
+
 export interface TurnNavigatorUiOptions {
   readTurns: () => TranscriptTurn[];
+  getCacheStatus: () => CacheStatusSummary;
   jumpToTurn: (index: number) => boolean;
   copyTurnText: (turn: TranscriptTurn) => Promise<void>;
   runExport: (
-    mode: 'download' | 'copy',
+    mode: 'download' | 'copy' | 'rescan',
     opts: Pick<ExportOptions, 'includeThoughts' | 'includeTimestamps'>,
-    onProgress: (loaded: number, total: number) => void,
+    onProgress: (progress: ExportProgressInfo) => void,
     signal: AbortSignal
-  ) => Promise<void>;
+  ) => Promise<ExportActionResult>;
   getExportDefaults: () => Pick<ExportOptions, 'includeThoughts' | 'includeTimestamps'>;
   onExportOptionChange: (
     partial: Partial<Pick<ExportOptions, 'includeThoughts' | 'includeTimestamps'>>
@@ -321,6 +498,15 @@ function makePreviewSnippet(text: string): string {
   return `${flat.slice(0, 177)}…`;
 }
 
+export function formatHydrationProgressText(progress: ExportProgressInfo): string {
+  const { hydrated, pendingTotal, cachedCount, isIncremental } = progress;
+  if (isIncremental && cachedCount > 0) {
+    const turnWord = pendingTotal === 1 ? 'turn' : 'turns';
+    return `Hydrating ${pendingTotal} new ${turnWord} (${cachedCount} cached)… ${hydrated} / ${pendingTotal}`;
+  }
+  return `Hydrating virtualized turns… ${hydrated} / ${pendingTotal}`;
+}
+
 export class TurnNavigatorDialog {
   private readonly opts: TurnNavigatorUiOptions;
   private readonly dialogEl: HTMLDialogElement;
@@ -332,8 +518,12 @@ export class TurnNavigatorDialog {
   private readonly includeTimestampsEl: HTMLInputElement;
   private readonly downloadBtn: HTMLButtonElement;
   private readonly copyMdBtn: HTMLButtonElement;
+  private readonly cacheRowEl: HTMLDivElement;
+  private readonly cacheInfoEl: HTMLSpanElement;
+  private readonly rescanBtn: HTMLButtonElement;
   private readonly progressRowEl: HTMLDivElement;
   private readonly progressTextEl: HTMLSpanElement;
+  private readonly statusBannerEl: HTMLDivElement;
   private readonly listEl: HTMLDivElement;
 
   private allTurns: TranscriptTurn[] = [];
@@ -344,6 +534,8 @@ export class TurnNavigatorDialog {
   private exporting = false;
   private exportAbort: AbortController | null = null;
   private previousFocusEl: HTMLElement | null = null;
+  private copyFlashTimer: number | null = null;
+  private downloadFlashTimer: number | null = null;
 
   constructor(opts: TurnNavigatorUiOptions) {
     this.opts = opts;
@@ -420,9 +612,10 @@ export class TurnNavigatorDialog {
       {
         type: 'button',
         className: 'aispp-btn aispp-btn-primary aispp-btn-sm',
+        dataset: { aisppTnAction: 'download' },
         onClick: () => void this.handleExport('download'),
       },
-      '⬇ Download .md'
+      DOWNLOAD_BTN_DEFAULT_LABEL
     );
 
     this.copyMdBtn = h(
@@ -430,9 +623,30 @@ export class TurnNavigatorDialog {
       {
         type: 'button',
         className: 'aispp-btn aispp-btn-sm',
+        dataset: { aisppTnAction: 'copy' },
         onClick: () => void this.handleExport('copy'),
       },
-      '📋 Copy Markdown'
+      COPY_BTN_DEFAULT_LABEL
+    );
+
+    this.cacheInfoEl = h('span', { className: 'aispp-tn-cache-info' }, '');
+    this.rescanBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-tn-rescan-btn',
+        title: 'Clear cached turns for this chat and re-scan all turns from scratch',
+        'aria-label': 'Rescan all turns for this chat',
+        dataset: { aisppTnAction: 'rescan' },
+        onClick: () => void this.handleExport('rescan'),
+      },
+      '↻ Rescan'
+    );
+    this.cacheRowEl = h(
+      'div',
+      { className: 'aispp-tn-cache-row', hidden: true },
+      this.cacheInfoEl,
+      this.rescanBtn
     );
 
     this.progressTextEl = h('span', {}, '');
@@ -452,6 +666,13 @@ export class TurnNavigatorDialog {
       cancelProgressBtn
     );
 
+    this.statusBannerEl = h('div', {
+      className: 'aispp-tn-status',
+      hidden: true,
+      role: 'status',
+      'aria-live': 'polite',
+    });
+
     this.exportPanelEl = h(
       'div',
       { className: 'aispp-tn-export-panel', hidden: true },
@@ -467,7 +688,9 @@ export class TurnNavigatorDialog {
         )
       ),
       h('div', { className: 'aispp-tn-export-btns' }, this.downloadBtn, this.copyMdBtn),
-      this.progressRowEl
+      this.cacheRowEl,
+      this.progressRowEl,
+      this.statusBannerEl
     );
 
     this.listEl = h('div', {
@@ -607,7 +830,85 @@ export class TurnNavigatorDialog {
     });
     const n = this.allTurns.length;
     this.countBadgeEl.textContent = `${n} ${n === 1 ? 'turn' : 'turns'}`;
+    this.syncCacheStatus();
     this.applyFilter();
+  }
+
+  syncCacheStatus(): void {
+    const status = this.opts.getCacheStatus();
+    if (status.hasCache && status.cachedTurnCount > 0) {
+      const word = status.cachedTurnCount === 1 ? 'turn' : 'turns';
+      this.cacheInfoEl.textContent = `⚡ ${status.cachedTurnCount} ${word} cached`;
+      this.cacheRowEl.hidden = false;
+    } else {
+      this.cacheInfoEl.textContent = '';
+      this.cacheRowEl.hidden = true;
+    }
+  }
+
+  clearStatusBanner(): void {
+    clearChildren(this.statusBannerEl);
+    this.statusBannerEl.className = 'aispp-tn-status';
+    this.statusBannerEl.hidden = true;
+  }
+
+  setStatusBanner(banner: ExportStatusBanner | null): void {
+    if (!banner) {
+      this.clearStatusBanner();
+      return;
+    }
+
+    clearChildren(this.statusBannerEl);
+    this.statusBannerEl.className = `aispp-tn-status aispp-tn-status--${banner.tone}`;
+
+    const dismissBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-tn-status-dismiss',
+        title: 'Dismiss',
+        'aria-label': 'Dismiss status message',
+        onClick: () => this.clearStatusBanner(),
+      },
+      '×'
+    );
+
+    const topRow = h(
+      'div',
+      { className: 'aispp-tn-status-top' },
+      h('span', { className: 'aispp-tn-status-msg' }, banner.text),
+      dismissBtn
+    );
+
+    this.statusBannerEl.appendChild(topRow);
+
+    if (banner.action) {
+      const actionDef = banner.action;
+      const actionBtn = h(
+        'button',
+        {
+          type: 'button',
+          className: 'aispp-btn aispp-btn-sm aispp-tn-status-action-btn',
+          dataset: { aisppTnAction: 'recovery-copy' },
+          onClick: async () => {
+            const nextRes = await actionDef.onClick();
+            if (!nextRes) return;
+            if (nextRes.status === 'success' && nextRes.mode === 'copy') {
+              this.flashButtonSuccess('copy');
+            }
+            if (nextRes.banner) {
+              this.setStatusBanner(nextRes.banner);
+            }
+          },
+        },
+        actionDef.label
+      );
+      this.statusBannerEl.appendChild(
+        h('div', { className: 'aispp-tn-status-actions' }, actionBtn)
+      );
+    }
+
+    this.statusBannerEl.hidden = false;
   }
 
   setExportExpanded(expanded: boolean): void {
@@ -618,8 +919,52 @@ export class TurnNavigatorDialog {
   }
 
   dispose(): void {
+    this.clearButtonFlashTimers();
     this.cancelExport();
+    this.clearStatusBanner();
     this.close({ restoreFocus: false });
+  }
+
+  private clearButtonFlashTimers(): void {
+    if (this.copyFlashTimer !== null) {
+      window.clearTimeout(this.copyFlashTimer);
+      this.copyFlashTimer = null;
+    }
+    if (this.downloadFlashTimer !== null) {
+      window.clearTimeout(this.downloadFlashTimer);
+      this.downloadFlashTimer = null;
+    }
+    this.copyMdBtn.textContent = COPY_BTN_DEFAULT_LABEL;
+    this.copyMdBtn.classList.remove('aispp-tn-btn-success');
+    this.downloadBtn.textContent = DOWNLOAD_BTN_DEFAULT_LABEL;
+    this.downloadBtn.classList.remove('aispp-tn-btn-success');
+  }
+
+  private flashButtonSuccess(mode: 'copy' | 'download'): void {
+    if (mode === 'copy') {
+      if (this.copyFlashTimer !== null) {
+        window.clearTimeout(this.copyFlashTimer);
+      }
+      this.copyMdBtn.textContent = '✓ Copied!';
+      this.copyMdBtn.classList.add('aispp-tn-btn-success');
+      this.copyFlashTimer = window.setTimeout(() => {
+        this.copyFlashTimer = null;
+        this.copyMdBtn.textContent = COPY_BTN_DEFAULT_LABEL;
+        this.copyMdBtn.classList.remove('aispp-tn-btn-success');
+      }, BUTTON_SUCCESS_FLASH_MS);
+      return;
+    }
+
+    if (this.downloadFlashTimer !== null) {
+      window.clearTimeout(this.downloadFlashTimer);
+    }
+    this.downloadBtn.textContent = '✓ Downloaded!';
+    this.downloadBtn.classList.add('aispp-tn-btn-success');
+    this.downloadFlashTimer = window.setTimeout(() => {
+      this.downloadFlashTimer = null;
+      this.downloadBtn.textContent = DOWNLOAD_BTN_DEFAULT_LABEL;
+      this.downloadBtn.classList.remove('aispp-tn-btn-success');
+    }, BUTTON_SUCCESS_FLASH_MS);
   }
 
   private focusSearch(): void {
@@ -805,43 +1150,54 @@ export class TurnNavigatorDialog {
     }
   }
 
-  private async handleExport(mode: 'download' | 'copy'): Promise<void> {
+  private async handleExport(mode: 'download' | 'copy' | 'rescan'): Promise<void> {
     if (this.exporting) return;
     this.exporting = true;
     this.exportAbort = new AbortController();
     this.downloadBtn.disabled = true;
     this.copyMdBtn.disabled = true;
-
-    const hasVirtualized = this.allTurns.some((t) => t.virtualized);
-    if (hasVirtualized) {
-      const loaded = this.allTurns.filter((t) => !t.virtualized).length;
-      this.progressTextEl.textContent = `Hydrating virtualized turns… ${loaded} / ${this.allTurns.length}`;
-      this.progressRowEl.hidden = false;
-    }
+    this.rescanBtn.disabled = true;
+    this.clearStatusBanner();
 
     try {
-      await this.opts.runExport(
+      const result = await this.opts.runExport(
         mode,
         {
           includeThoughts: this.includeThoughtsEl.checked,
           includeTimestamps: this.includeTimestampsEl.checked,
         },
-        (loaded, total) => {
-          if (hasVirtualized && total > 0) {
-            this.progressTextEl.textContent = `Hydrating virtualized turns… ${loaded} / ${total}`;
+        (progress) => {
+          if (progress.pendingTotal > 0) {
+            this.progressTextEl.textContent = formatHydrationProgressText(progress);
             this.progressRowEl.hidden = false;
           }
         },
         this.exportAbort.signal
       );
+
+      if (result.status === 'success') {
+        if (result.mode === 'copy') {
+          this.flashButtonSuccess('copy');
+        } else if (result.mode === 'download') {
+          this.flashButtonSuccess('download');
+        }
+      }
+
+      if (result.banner) {
+        this.setStatusBanner(result.banner);
+      }
+
       if (this.isOpen()) {
         this.refreshTurns();
+      } else {
+        this.syncCacheStatus();
       }
     } finally {
       this.exporting = false;
       this.exportAbort = null;
       this.downloadBtn.disabled = false;
       this.copyMdBtn.disabled = false;
+      this.rescanBtn.disabled = false;
       this.progressRowEl.hidden = true;
     }
   }

@@ -1,7 +1,20 @@
 import type { TranscriptTurn } from '../../adapters/aistudio/types';
 import type { PluginContext, PowerpackPlugin } from '../../core/types';
 import { buildExportFilename, formatChatAsMarkdown, type ExportOptions } from './exporter';
-import { TURN_NAVIGATOR_CSS, TurnNavigatorDialog } from './ui';
+import {
+  ChatHydrationCache,
+  formatMarkdownByteSize,
+  mergeHydratedTurns,
+  planIncrementalHydration,
+  toLiveTurnSnapshot,
+} from './hydration-cache';
+import {
+  TURN_NAVIGATOR_CSS,
+  TurnNavigatorDialog,
+  type CacheStatusSummary,
+  type ExportActionResult,
+  type ExportProgressInfo,
+} from './ui';
 
 export interface TurnNavigatorSettings extends Record<string, unknown> {
   includeThoughts: boolean;
@@ -23,28 +36,48 @@ function isAltJEvent(e: KeyboardEvent): boolean {
   return e.key.toLowerCase() === 'j' || e.code === 'KeyJ';
 }
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
+interface ClipboardWriteResult {
+  ok: boolean;
+  unfocused: boolean;
+}
+
+async function copyTextToClipboard(text: string): Promise<ClipboardWriteResult> {
+  const isFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+  let clipboardErrName = '';
+
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall back to execCommand copy below
+      return { ok: true, unfocused: false };
+    } catch (err) {
+      clipboardErrName = err instanceof Error ? err.name : '';
     }
   }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.left = '-9999px';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
+
+  // Only attempt execCommand fallback when the document is focused and wasn't explicitly rejected by NotAllowedError
+  if (!isFocused || clipboardErrName === 'NotAllowedError') {
+    return { ok: false, unfocused: true };
   }
+
+  if (typeof document.execCommand === 'function') {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      ta.style.top = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      if (ok) return { ok: true, unfocused: false };
+    } catch {
+      // Fall through to failure result
+    }
+  }
+
+  return { ok: false, unfocused: !isFocused };
 }
 
 function triggerMarkdownDownload(markdown: string, filename: string): void {
@@ -60,10 +93,15 @@ function triggerMarkdownDownload(markdown: string, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
+function turnCountLabel(count: number): string {
+  return `${count} ${count === 1 ? 'turn' : 'turns'}`;
+}
+
 class TurnNavigatorController {
   private ctx: PluginContext<TurnNavigatorSettings> | null = null;
   private settings: TurnNavigatorSettings = { ...DEFAULT_SETTINGS };
   private dialog: TurnNavigatorDialog | null = null;
+  private readonly hydrationCache = new ChatHydrationCache();
 
   async init(ctx: PluginContext<TurnNavigatorSettings>): Promise<void> {
     this.ctx = ctx;
@@ -72,7 +110,8 @@ class TurnNavigatorController {
     ctx.ui.addStyleSheet(STYLE_ID, TURN_NAVIGATOR_CSS);
 
     this.dialog = new TurnNavigatorDialog({
-      readTurns: () => ctx.adapter.actions.readRenderedTurns(document),
+      readTurns: () => this.readTurnsWithCacheOverlay(),
+      getCacheStatus: () => this.getCurrentChatCacheStatus(),
       jumpToTurn: (index) => {
         const ok = ctx.adapter.actions.scrollToTurnIndex(index, document);
         if (!ok) {
@@ -84,7 +123,7 @@ class TurnNavigatorController {
         await this.copySingleTurn(turn);
       },
       runExport: async (mode, opts, onProgress, signal) => {
-        await this.executeExport(mode, opts, onProgress, signal);
+        return await this.executeExport(mode, opts, onProgress, signal);
       },
       getExportDefaults: () => ({
         includeThoughts: this.settings.includeThoughts,
@@ -128,7 +167,11 @@ class TurnNavigatorController {
       true
     );
 
-    ctx.bus.on('route:change', () => {
+    ctx.bus.on('route:change', (ev) => {
+      if (ctx.adapter.selectors.isNewChatPath(ev.pathname)) {
+        this.hydrationCache.invalidate('new_chat');
+      }
+      this.dialog?.clearStatusBanner();
       if (this.dialog?.isOpen()) {
         this.dialog.close({ restoreFocus: false });
       }
@@ -153,6 +196,7 @@ class TurnNavigatorController {
   }
 
   dispose(): void {
+    this.hydrationCache.clear();
     this.dialog?.dispose();
     this.dialog = null;
     if (this.ctx) {
@@ -162,6 +206,51 @@ class TurnNavigatorController {
       this.ctx.ui.removeStyleSheet(STYLE_ID);
     }
     this.ctx = null;
+  }
+
+  private getCurrentChatCacheKey(): string {
+    const ctx = this.ctx;
+    if (!ctx) return 'unknown';
+    return (
+      ctx.adapter.selectors.getPromptIdFromLocation() ??
+      ctx.adapter.selectors.getCurrentChatId()
+    );
+  }
+
+  private getCurrentChatCacheStatus(): CacheStatusSummary {
+    const chatKey = this.getCurrentChatCacheKey();
+    const entry = this.hydrationCache.peek(chatKey);
+    if (!entry) {
+      return { hasCache: false, cachedTurnCount: 0 };
+    }
+    const completeCount = entry.turns.filter((t) => t.complete).length;
+    return {
+      hasCache: completeCount > 0,
+      cachedTurnCount: completeCount,
+    };
+  }
+
+  /**
+   * Reads live DOM turns and overlays any valid per-chat cached turn data so off-screen turns
+   * immediately show real previews and become searchable without scrolling.
+   */
+  private readTurnsWithCacheOverlay(): TranscriptTurn[] {
+    const ctx = this.ctx;
+    if (!ctx) return [];
+    const liveTurns = ctx.adapter.actions.readRenderedTurns(document);
+    if (liveTurns.length === 0) return [];
+
+    const chatKey = this.getCurrentChatCacheKey();
+    const cacheEntry = this.hydrationCache.peek(chatKey);
+    if (!cacheEntry) return liveTurns;
+
+    const plan = planIncrementalHydration(
+      liveTurns.map(toLiveTurnSnapshot),
+      cacheEntry,
+      Date.now(),
+      this.hydrationCache.getTtlMs()
+    );
+    return plan.mergedTurns;
   }
 
   private async copySingleTurn(turn: TranscriptTurn): Promise<void> {
@@ -183,66 +272,230 @@ class TurnNavigatorController {
       return;
     }
 
-    const copied = await copyTextToClipboard(text);
+    const res = await copyTextToClipboard(text);
     ctx.ui.toast(
-      copied ? `Copied turn #${turn.index + 1}` : 'Clipboard write failed',
-      { level: copied ? 'info' : 'error', durationMs: 2200 }
+      res.ok ? `Copied turn #${turn.index + 1}` : 'Clipboard write failed',
+      { level: res.ok ? 'info' : 'error', durationMs: 2200 }
     );
   }
 
-  private async executeExport(
-    mode: 'download' | 'copy',
-    opts: Pick<ExportOptions, 'includeThoughts' | 'includeTimestamps'>,
-    onProgress: (loaded: number, total: number) => void,
-    signal: AbortSignal
-  ): Promise<void> {
-    const ctx = this.ctx;
-    if (!ctx) return;
-
-    const turns = await ctx.adapter.actions.hydrateAndReadAllTurns({
-      onProgress,
-      signal,
-      doc: document,
-    });
-
-    if (signal.aborted) {
-      ctx.ui.toast('Markdown export canceled', { level: 'info', durationMs: 2200 });
-      return;
-    }
-
-    if (turns.length === 0) {
-      ctx.ui.toast('No turns found to export', { level: 'warn' });
-      return;
-    }
-
+  private buildMarkdownForTurns(
+    turns: readonly TranscriptTurn[],
+    opts: Pick<ExportOptions, 'includeThoughts' | 'includeTimestamps'>
+  ): { markdown: string; title: string; exportedAt: Date; sizeStr: string } {
+    const ctx = this.ctx!;
     const title = ctx.adapter.selectors.getCurrentChatTitle();
     const model = ctx.adapter.selectors.readModelForMeter('unknown');
-    const now = new Date();
+    const exportedAt = new Date();
     const markdown = formatChatAsMarkdown(turns, {
       includeThoughts: opts.includeThoughts,
       includeTimestamps: opts.includeTimestamps,
       title,
       model: model !== 'unknown' ? model : undefined,
-      exportedAt: now,
+      exportedAt,
     });
+    return {
+      markdown,
+      title,
+      exportedAt,
+      sizeStr: formatMarkdownByteSize(markdown),
+    };
+  }
+
+  private async executeExport(
+    mode: 'download' | 'copy' | 'rescan',
+    opts: Pick<ExportOptions, 'includeThoughts' | 'includeTimestamps'>,
+    onProgress: (progress: ExportProgressInfo) => void,
+    signal: AbortSignal
+  ): Promise<ExportActionResult> {
+    const ctx = this.ctx;
+    if (!ctx) return { status: 'error', mode };
+
+    const chatKey = this.getCurrentChatCacheKey();
+    const forceRescan = mode === 'rescan';
+    if (forceRescan) {
+      this.hydrationCache.invalidate(chatKey);
+    }
+
+    const liveTurns = ctx.adapter.actions.readRenderedTurns(document);
+    if (liveTurns.length === 0) {
+      ctx.ui.toast('No turns found to export', { level: 'warn' });
+      return {
+        status: 'empty',
+        mode,
+        banner: { tone: 'warn', text: 'No turns found to export on this page.' },
+      };
+    }
+
+    const nowMs = Date.now();
+    const existingCache = forceRescan ? null : this.hydrationCache.get(chatKey, nowMs);
+    const plan = planIncrementalHydration(
+      liveTurns.map(toLiveTurnSnapshot),
+      existingCache,
+      nowMs,
+      this.hydrationCache.getTtlMs()
+    );
+
+    let finalTurns = plan.mergedTurns;
+    let scannedCount = 0;
+
+    if (plan.turnsToHydrate.length > 0) {
+      const isIncremental = !forceRescan && plan.reusedFromCacheCount > 0;
+      const pendingTotal = plan.turnsToHydrate.length;
+
+      onProgress({
+        hydrated: 0,
+        pendingTotal,
+        cachedCount: plan.reusedFromCacheCount,
+        totalTurns: liveTurns.length,
+        isIncremental,
+      });
+
+      const hydratedSnapshot = await ctx.adapter.actions.hydrateAndReadAllTurns({
+        doc: document,
+        signal,
+        targetIndices: plan.turnsToHydrate,
+        onProgress: (loaded, total) => {
+          onProgress({
+            hydrated: loaded,
+            pendingTotal: total > 0 ? total : pendingTotal,
+            cachedCount: plan.reusedFromCacheCount,
+            totalTurns: liveTurns.length,
+            isIncremental,
+          });
+        },
+      });
+
+      finalTurns = mergeHydratedTurns(plan.mergedTurns, hydratedSnapshot);
+
+      // Persist whatever complete turns were gathered so progress isn't lost even on cancel
+      if (finalTurns.some((t) => !t.virtualized)) {
+        this.hydrationCache.setFromTurns(chatKey, finalTurns, Date.now());
+      }
+
+      if (signal.aborted) {
+        ctx.ui.toast('Markdown export canceled', { level: 'info', durationMs: 2200 });
+        return { status: 'canceled', mode };
+      }
+
+      scannedCount = pendingTotal;
+    } else {
+      // 0ms cache hit (plus any on-screen live DOM refreshes): refresh cache timestamp & live edits
+      this.hydrationCache.setFromTurns(chatKey, finalTurns, Date.now());
+    }
+
+    const countText = turnCountLabel(finalTurns.length);
+
+    if (mode === 'rescan') {
+      ctx.ui.toast(`Rescanned ${countText} (cache refreshed)`, {
+        level: 'info',
+        durationMs: 2600,
+      });
+      return {
+        status: 'success',
+        mode: 'rescan',
+        banner: {
+          tone: 'success',
+          text: `✓ Rescanned ${countText} · cache refreshed`,
+        },
+      };
+    }
+
+    const { markdown, title, exportedAt, sizeStr } = this.buildMarkdownForTurns(finalTurns, opts);
 
     if (mode === 'download') {
-      const filename = buildExportFilename(title, now);
+      const filename = buildExportFilename(title, exportedAt);
       triggerMarkdownDownload(markdown, filename);
-      ctx.ui.toast(`Downloaded ${filename} (${turns.length} turns)`, {
+      ctx.ui.toast(`Downloaded ${filename} (${countText})`, {
         level: 'info',
         durationMs: 2800,
       });
-      return;
+      return {
+        status: 'success',
+        mode: 'download',
+        banner: {
+          tone: 'success',
+          text: `✓ Downloaded ${filename} (${countText} · ${sizeStr})`,
+        },
+      };
     }
 
-    const copied = await copyTextToClipboard(markdown);
-    ctx.ui.toast(
-      copied
-        ? `Copied Markdown (${turns.length} ${turns.length === 1 ? 'turn' : 'turns'})`
-        : 'Could not copy Markdown to clipboard',
-      { level: copied ? 'info' : 'error', durationMs: 2600 }
-    );
+    const copyRes = await copyTextToClipboard(markdown);
+    if (copyRes.ok) {
+      let detailSuffix = '';
+      if (scannedCount === 0 && plan.reusedFromCacheCount > 0) {
+        detailSuffix = ' · instant from cache';
+      } else if (scannedCount > 0 && plan.reusedFromCacheCount > 0) {
+        detailSuffix = ` · ${scannedCount} new ${scannedCount === 1 ? 'turn' : 'turns'} scanned`;
+      }
+
+      ctx.ui.toast(`Copied ${countText} to clipboard`, {
+        level: 'info',
+        durationMs: 2800,
+      });
+      return {
+        status: 'success',
+        mode: 'copy',
+        banner: {
+          tone: 'success',
+          text: `✓ Copied ${countText} to clipboard (${sizeStr}${detailSuffix})`,
+        },
+      };
+    }
+
+    // Clipboard write failed (e.g. NotAllowedError because tab was unfocused during scan).
+    // Keep hydrated cache intact and offer a 1-click recovery button inside a fresh user gesture.
+    ctx.ui.toast('Hydration finished — click Copy Ready Markdown to copy', {
+      level: 'warn',
+      durationMs: 5000,
+    });
+
+    const cachedTurnsSnapshot = finalTurns;
+    return {
+      status: 'clipboard-blocked',
+      mode: 'copy',
+      banner: {
+        tone: 'warn',
+        text: `Hydrated ${countText} — browser blocked auto-copy while tab was unfocused`,
+        action: {
+          label: 'Copy Ready Markdown',
+          onClick: async () => {
+            const currentOpts = {
+              includeThoughts: this.settings.includeThoughts,
+              includeTimestamps: this.settings.includeTimestamps,
+            };
+            const built = this.buildMarkdownForTurns(cachedTurnsSnapshot, currentOpts);
+            const retryRes = await copyTextToClipboard(built.markdown);
+            if (retryRes.ok) {
+              ctx.ui.toast(`Copied ${countText} to clipboard`, {
+                level: 'info',
+                durationMs: 2800,
+              });
+              return {
+                status: 'success',
+                mode: 'copy',
+                banner: {
+                  tone: 'success',
+                  text: `✓ Copied ${countText} to clipboard (${built.sizeStr} · instant from cache)`,
+                },
+              };
+            }
+            ctx.ui.toast('Could not copy Markdown to clipboard', {
+              level: 'error',
+              durationMs: 3000,
+            });
+            return {
+              status: 'error',
+              mode: 'copy',
+              banner: {
+                tone: 'error',
+                text: 'Could not copy Markdown to clipboard. Try downloading .md instead.',
+              },
+            };
+          },
+        },
+      },
+    };
   }
 }
 
