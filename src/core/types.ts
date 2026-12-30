@@ -322,6 +322,38 @@ export interface QuickActionDef {
   onClick: () => void | Promise<void>;
 }
 
+export interface CommandPaletteSnippetPart {
+  text: string;
+  match: boolean;
+}
+
+export interface CommandPaletteDynamicItem {
+  id: string;
+  label: string;
+  subtitle?: string;
+  description?: string;
+  icon?: string;
+  shortcut?: string;
+  badges?: string[];
+  snippetParts?: CommandPaletteSnippetPart[];
+  /** Higher values rank earlier among dynamic hits. */
+  rankScore?: number;
+  /** Optional provider/source tag. */
+  source?: string;
+  /** Optional static command IDs (e.g. 'qa:<plugin>:<action>') to suppress while this dynamic hit is shown. */
+  replacesCommandIds?: string[];
+  execute: () => void | Promise<void>;
+}
+
+export interface CommandPaletteSearchProvider {
+  id: string;
+  /** Optional group label shown above results from this provider. */
+  sectionLabel?: string;
+  /** Optional cap on items returned from this provider (further capped by the palette). */
+  maxResults?: number;
+  search: (query: string) => CommandPaletteDynamicItem[];
+}
+
 export interface QuickMenuPrefs {
   pinnedIds: string[];
   hiddenIds: string[];
@@ -484,6 +516,8 @@ export interface ShadowUiHost {
   unregisterToolbarButton(id: string): void;
   registerQuickAction(def: QuickActionDef): void;
   unregisterQuickAction(id: string): void;
+  registerSearchProvider?(provider: CommandPaletteSearchProvider): void;
+  unregisterSearchProvider?(id: string): void;
   setPillBadge(id: string, badge: PillBadgeOptions | null): void;
   mountDialog(id: string, dialogEl: HTMLDialogElement): void;
   unmountDialog(id: string): void;

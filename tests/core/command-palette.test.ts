@@ -320,4 +320,115 @@ describe('CommandPalette UI & keyboard behavior', () => {
     await manager.disposeAll();
     storage.dispose();
   });
+
+  it('queries dynamic search providers only when open & non-empty, renders safe <mark> snippets & badges, caps at 12, and supports keyboard execution', async () => {
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const ui = new ShadowHostManager(storage);
+    const manager = new PluginManager({
+      bus,
+      bridge: mockBridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+    });
+
+    await ui.mount();
+    await manager.boot();
+
+    const executeHitSpy = vi.fn();
+    const searchSpy = vi.fn((query: string) => {
+      if (query.trim().length < 2) return [];
+      if (query === 'many') {
+        return Array.from({ length: 18 }, (_, i) => ({
+          id: `hit-${i}`,
+          label: `Dynamic Result ${i + 1}`,
+          rankScore: 100 - i,
+          execute: vi.fn(),
+        }));
+      }
+      return [
+        {
+          id: 'chat-alpha',
+          label: 'Project Alpha',
+          icon: '💬',
+          badges: ['Pinned', 'Lineage #2/4', 'Brief'],
+          snippetParts: [
+            { text: '…confirm ', match: false },
+            { text: 'backup', match: true },
+            { text: ' checklist before release…', match: false },
+          ],
+          rankScore: 520,
+          source: 'test-search',
+          execute: executeHitSpy,
+        },
+      ];
+    });
+
+    const palette = new CommandPalette({ manager, ui });
+    palette.mount();
+    const unregister = palette.registerSearchProvider({
+      id: 'test-provider',
+      sectionLabel: 'Local Matches',
+      search: searchSpy,
+    });
+
+    // Provider must never be called while palette is closed or on empty open()
+    expect(searchSpy).not.toHaveBeenCalled();
+    palette.open();
+    expect(searchSpy).not.toHaveBeenCalled();
+
+    const shadow = document.getElementById('aispp-shadow-host')?.shadowRoot;
+    const input = shadow?.querySelector<HTMLInputElement>('.aispp-cmd-input');
+    expect(input).toBeTruthy();
+
+    // Typing a query invokes provider and renders badges + <mark> highlight nodes
+    input!.value = 'backup';
+    input!.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(searchSpy).toHaveBeenCalledWith('backup');
+
+    const groupLabels = Array.from(
+      shadow?.querySelectorAll<HTMLElement>('.aispp-cmd-group-label') ?? []
+    ).map((el) => el.textContent);
+    expect(groupLabels).toContain('Local Matches');
+
+    const options = Array.from(shadow?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? []);
+    const dynamicRow = options.find((opt) => opt.textContent?.includes('Project Alpha'));
+    expect(dynamicRow).toBeTruthy();
+
+    const renderedBadges = Array.from(
+      dynamicRow?.querySelectorAll<HTMLElement>('.aispp-cmd-badge') ?? []
+    ).map((el) => el.textContent);
+    expect(renderedBadges).toEqual(['Pinned', 'Lineage #2/4', 'Brief']);
+
+    const snippetEl = dynamicRow?.querySelector<HTMLElement>('.aispp-cmd-item-snippet');
+    expect(snippetEl?.textContent).toBe('…confirm backup checklist before release…');
+    const markEls = Array.from(snippetEl?.querySelectorAll('mark.aispp-cmd-mark') ?? []);
+    expect(markEls).toHaveLength(1);
+    expect(markEls[0].textContent).toBe('backup');
+
+    // Keyboard navigation reaches the dynamic row and Enter runs its execute callback
+    const targetIdx = options.indexOf(dynamicRow!);
+    for (let i = 0; i < targetIdx; i++) {
+      input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    }
+    expect(input!.getAttribute('aria-activedescendant')).toBe(`aispp-cmd-opt-${targetIdx}`);
+    input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(executeHitSpy).toHaveBeenCalledTimes(1);
+    expect(palette.isOpen()).toBe(false);
+
+    // Dynamic hits are capped cleanly at 12
+    palette.open();
+    input!.value = 'many';
+    input!.dispatchEvent(new Event('input', { bubbles: true }));
+    const cappedOptions = Array.from(
+      shadow?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? []
+    );
+    expect(cappedOptions).toHaveLength(12);
+
+    unregister();
+    palette.dispose();
+    await manager.disposeAll();
+    storage.dispose();
+  });
 });

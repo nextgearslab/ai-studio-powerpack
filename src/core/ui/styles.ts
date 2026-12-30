@@ -1769,6 +1769,10 @@ dialog.aispp-cmd-dialog[open] {
   transition: background 0.1s ease, border-color 0.1s ease;
 }
 
+.aispp-cmd-item.has-snippet {
+  align-items: flex-start;
+}
+
 .aispp-cmd-item:hover {
   background: rgba(255, 255, 255, 0.05);
 }
@@ -1782,8 +1786,12 @@ dialog.aispp-cmd-dialog[open] {
   width: 20px;
   text-align: center;
   font-size: 14px;
-  line-height: 1;
+  line-height: 1.2;
   flex-shrink: 0;
+}
+
+.aispp-cmd-item.has-snippet .aispp-cmd-item-icon {
+  margin-top: 1px;
 }
 
 .aispp-cmd-item-main {
@@ -1791,10 +1799,20 @@ dialog.aispp-cmd-dialog[open] {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
+}
+
+.aispp-cmd-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
 }
 
 .aispp-cmd-item-label {
+  flex: 1;
+  min-width: 0;
   font-size: 13px;
   font-weight: 500;
   color: var(--aispp-text);
@@ -1811,11 +1829,46 @@ dialog.aispp-cmd-dialog[open] {
   text-overflow: ellipsis;
 }
 
+.aispp-cmd-item-snippet {
+  font-size: 11.5px;
+  color: var(--aispp-muted);
+  line-height: 1.38;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.aispp-cmd-mark {
+  background: rgba(138, 180, 248, 0.24);
+  color: var(--aispp-text);
+  border-radius: 3px;
+  padding: 0 2px;
+  font-weight: 600;
+}
+
 .aispp-cmd-item-meta {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.aispp-cmd-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--aispp-border-soft);
+  color: var(--aispp-muted);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
 }
 
 .aispp-cmd-kbd {

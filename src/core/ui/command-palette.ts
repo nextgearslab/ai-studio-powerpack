@@ -1,18 +1,31 @@
 import type { PluginManager } from '../plugin-manager';
+import type {
+  CommandPaletteDynamicItem,
+  CommandPaletteSearchProvider,
+  CommandPaletteSnippetPart,
+} from '../types';
 import { clearChildren, h } from './dom';
 import { normalizeQuickActionLabel } from './quick-menu-logic';
 import type { ShadowHostManager } from './shadow-host';
 
 const PALETTE_DIALOG_ID = '__core:command-palette';
 const LIST_ID = 'aispp-cmd-palette-list';
+const MAX_DYNAMIC_RESULTS = 12;
 
-export type CommandCategory = 'action' | 'core' | 'plugin';
+export type CommandCategory = 'action' | 'core' | 'plugin' | 'search';
+
+export type {
+  CommandPaletteDynamicItem,
+  CommandPaletteSearchProvider,
+  CommandPaletteSnippetPart,
+};
 
 export interface CommandPaletteItem {
   id: string;
   label: string;
   category: CommandCategory;
   pluginName?: string;
+  subtitle?: string;
   description?: string;
   keywords?: string[];
   icon?: string;
@@ -21,6 +34,12 @@ export interface CommandPaletteItem {
     text: string;
     tone: 'on' | 'off';
   };
+  badges?: string[];
+  snippetParts?: CommandPaletteSnippetPart[];
+  rankScore?: number;
+  source?: string;
+  sectionLabel?: string;
+  replacesCommandIds?: string[];
   execute: () => void | Promise<void>;
 }
 
@@ -37,12 +56,14 @@ const CATEGORY_ORDER: Record<CommandCategory, number> = {
   action: 0,
   core: 1,
   plugin: 2,
+  search: 3,
 };
 
 const CATEGORY_LABELS: Record<CommandCategory, string> = {
   action: 'Quick Actions',
   core: 'Powerpack',
   plugin: 'Plugins',
+  search: 'Search Results',
 };
 
 function isWordBoundary(text: string, index: number): boolean {
@@ -259,6 +280,7 @@ export class CommandPalette {
 
   private allCommands: CommandPaletteItem[] = [];
   private filteredCommands: CommandPaletteItem[] = [];
+  private readonly localSearchProviders = new Map<string, CommandPaletteSearchProvider>();
   private activeIndex = 0;
   private previousFocusEl: HTMLElement | null = null;
   private mounted = false;
@@ -298,6 +320,15 @@ export class CommandPalette {
     }
   }
 
+  registerSearchProvider(provider: CommandPaletteSearchProvider): () => void {
+    this.localSearchProviders.set(provider.id, provider);
+    return () => {
+      if (this.localSearchProviders.get(provider.id) === provider) {
+        this.localSearchProviders.delete(provider.id);
+      }
+    };
+  }
+
   open(): void {
     this.ensureDialog();
     if (!this.dialogEl || !this.inputEl) return;
@@ -305,6 +336,11 @@ export class CommandPalette {
     const active = document.activeElement;
     this.previousFocusEl =
       active instanceof HTMLElement && !this.ui.isOwnNode(active) ? active : null;
+
+    this.inputEl.placeholder =
+      this.getActiveSearchProviders().length > 0
+        ? 'Type a command or search…'
+        : 'Type a command or search plugins…';
 
     this.allCommands = this.buildCommands();
     this.inputEl.value = '';
@@ -358,6 +394,86 @@ export class CommandPalette {
     this.countEl = null;
     this.allCommands = [];
     this.filteredCommands = [];
+    this.localSearchProviders.clear();
+  }
+
+  private getActiveSearchProviders(): CommandPaletteSearchProvider[] {
+    const merged = new Map<string, CommandPaletteSearchProvider>();
+    for (const provider of this.ui.getSearchProviders()) {
+      merged.set(provider.id, provider);
+    }
+    for (const provider of this.localSearchProviders.values()) {
+      merged.set(provider.id, provider);
+    }
+    return Array.from(merged.values());
+  }
+
+  private queryDynamicProviders(query: string): CommandPaletteItem[] {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+
+    const providers = this.getActiveSearchProviders();
+    if (providers.length === 0) return [];
+
+    const collected: Array<{ item: CommandPaletteItem; order: number }> = [];
+    const seenIds = new Set<string>();
+    let order = 0;
+
+    for (const provider of providers) {
+      let rawResults: CommandPaletteDynamicItem[] = [];
+      try {
+        rawResults = provider.search(query) ?? [];
+      } catch (err) {
+        console.error(
+          `[AI Studio Powerpack] Command Palette search provider "${provider.id}" failed:`,
+          err
+        );
+        continue;
+      }
+
+      if (!Array.isArray(rawResults) || rawResults.length === 0) continue;
+      const cap =
+        typeof provider.maxResults === 'number' && provider.maxResults > 0
+          ? Math.min(MAX_DYNAMIC_RESULTS, Math.floor(provider.maxResults))
+          : MAX_DYNAMIC_RESULTS;
+
+      let addedFromProvider = 0;
+      for (const hit of rawResults) {
+        if (addedFromProvider >= cap) break;
+        if (!hit || !hit.id || !hit.label) continue;
+        const itemId = `dyn:${provider.id}:${hit.id}`;
+        if (seenIds.has(itemId)) continue;
+        seenIds.add(itemId);
+
+        collected.push({
+          order: order++,
+          item: {
+            id: itemId,
+            label: hit.label,
+            category: 'search',
+            subtitle: hit.subtitle,
+            description: hit.description,
+            icon: hit.icon ?? '🔎',
+            shortcut: hit.shortcut,
+            badges: hit.badges,
+            snippetParts: hit.snippetParts,
+            rankScore: hit.rankScore,
+            source: hit.source ?? provider.id,
+            sectionLabel: provider.sectionLabel ?? CATEGORY_LABELS.search,
+            replacesCommandIds: hit.replacesCommandIds,
+            execute: hit.execute,
+          },
+        });
+        addedFromProvider++;
+      }
+    }
+
+    collected.sort((a, b) => {
+      const scoreDiff = (b.item.rankScore ?? 0) - (a.item.rankScore ?? 0);
+      return scoreDiff !== 0 ? scoreDiff : a.order - b.order;
+    });
+
+    return collected.slice(0, MAX_DYNAMIC_RESULTS).map((entry) => entry.item);
   }
 
   private focusInput(): void {
@@ -625,48 +741,103 @@ export class CommandPalette {
   }
 
   private applyFilter(query: string): void {
-    this.filteredCommands = filterAndRankCommands(this.allCommands, query);
+    const trimmed = query.trim();
+    const staticResults = filterAndRankCommands(this.allCommands, query);
+    const dynamicResults =
+      trimmed.length > 0 && this.isOpen() ? this.queryDynamicProviders(query) : [];
+
+    let dedupedStatic = staticResults;
+    if (dynamicResults.length > 0) {
+      const suppressedIds = new Set<string>();
+      for (const dyn of dynamicResults) {
+        if (!dyn.replacesCommandIds) continue;
+        for (const id of dyn.replacesCommandIds) {
+          if (!id) continue;
+          suppressedIds.add(id);
+          if (!id.startsWith('qa:')) {
+            suppressedIds.add(`qa:${id}`);
+          }
+        }
+      }
+      if (suppressedIds.size > 0) {
+        dedupedStatic = staticResults.filter((item) => !suppressedIds.has(item.id));
+      }
+    }
+
+    this.filteredCommands = [...dedupedStatic, ...dynamicResults];
     this.activeIndex = 0;
-    this.renderList(query.trim().length > 0);
+    this.renderList(trimmed.length > 0);
   }
 
   private renderList(hasQuery: boolean): void {
     if (!this.listEl) return;
     clearChildren(this.listEl);
 
+    const hasDynamicHits = this.filteredCommands.some((item) => item.category === 'search');
+
     if (this.countEl) {
       const n = this.filteredCommands.length;
-      this.countEl.textContent = `${n} ${n === 1 ? 'command' : 'commands'}`;
+      const noun = hasDynamicHits
+        ? n === 1
+          ? 'result'
+          : 'results'
+        : n === 1
+          ? 'command'
+          : 'commands';
+      this.countEl.textContent = `${n} ${noun}`;
     }
 
     if (this.filteredCommands.length === 0) {
       this.inputEl?.removeAttribute('aria-activedescendant');
-      this.listEl.appendChild(
-        h('div', { className: 'aispp-cmd-empty' }, 'No matching commands')
-      );
+      const emptyLabel =
+        hasQuery && this.getActiveSearchProviders().length > 0
+          ? 'No matching commands or results'
+          : 'No matching commands';
+      this.listEl.appendChild(h('div', { className: 'aispp-cmd-empty' }, emptyLabel));
       return;
     }
 
     let lastCategory: CommandCategory | null = null;
+    let lastDynamicSection: string | null = null;
 
     this.filteredCommands.forEach((item, index) => {
       if (!hasQuery && item.category !== lastCategory) {
         lastCategory = item.category;
         this.listEl?.appendChild(
-          h('div', { className: 'aispp-cmd-group-label', role: 'presentation' }, CATEGORY_LABELS[item.category])
+          h(
+            'div',
+            { className: 'aispp-cmd-group-label', role: 'presentation' },
+            CATEGORY_LABELS[item.category]
+          )
         );
+      } else if (hasQuery && item.category === 'search') {
+        const sectionTitle = item.sectionLabel ?? CATEGORY_LABELS.search;
+        if (sectionTitle !== lastDynamicSection) {
+          lastDynamicSection = sectionTitle;
+          this.listEl?.appendChild(
+            h('div', { className: 'aispp-cmd-group-label', role: 'presentation' }, sectionTitle)
+          );
+        }
       }
 
       const optId = `aispp-cmd-opt-${index}`;
       const isActive = index === this.activeIndex;
+      const hasSnippet = Boolean(item.snippetParts && item.snippetParts.length > 0);
       const subtitle =
-        item.category === 'action' && item.pluginName
+        item.subtitle ??
+        (item.category === 'action' && item.pluginName
           ? item.pluginName
           : item.category === 'plugin'
             ? item.description
-            : undefined;
+            : undefined);
 
       const metaNodes: Array<HTMLElement | null> = [];
+      if (item.badges && item.badges.length > 0) {
+        for (const badgeText of item.badges) {
+          if (!badgeText) continue;
+          metaNodes.push(h('span', { className: 'aispp-cmd-badge' }, badgeText));
+        }
+      }
       if (item.badge) {
         metaNodes.push(
           h(
@@ -682,6 +853,16 @@ export class CommandPalette {
         metaNodes.push(h('kbd', { className: 'aispp-cmd-kbd' }, item.shortcut));
       }
 
+      const snippetNode = hasSnippet
+        ? h(
+            'span',
+            { className: 'aispp-cmd-item-snippet' },
+            item.snippetParts!.map((part) =>
+              part.match ? h('mark', { className: 'aispp-cmd-mark' }, part.text) : part.text
+            )
+          )
+        : null;
+
       const row = h(
         'button',
         {
@@ -689,7 +870,7 @@ export class CommandPalette {
           id: optId,
           role: 'option',
           'aria-selected': String(isActive),
-          className: `aispp-cmd-item${isActive ? ' is-active' : ''}`,
+          className: `aispp-cmd-item${isActive ? ' is-active' : ''}${hasSnippet ? ' has-snippet' : ''}`,
           tabIndex: -1,
           dataset: { cmdIndex: String(index) },
           onPointerenter: () => {
@@ -705,10 +886,14 @@ export class CommandPalette {
         h(
           'span',
           { className: 'aispp-cmd-item-main' },
-          h('span', { className: 'aispp-cmd-item-label' }, item.label),
-          subtitle ? h('span', { className: 'aispp-cmd-item-sub' }, subtitle) : null
-        ),
-        metaNodes.length > 0 ? h('span', { className: 'aispp-cmd-item-meta' }, metaNodes) : null
+          h(
+            'span',
+            { className: 'aispp-cmd-item-head' },
+            h('span', { className: 'aispp-cmd-item-label' }, item.label),
+            metaNodes.length > 0 ? h('span', { className: 'aispp-cmd-item-meta' }, metaNodes) : null
+          ),
+          snippetNode ?? (subtitle ? h('span', { className: 'aispp-cmd-item-sub' }, subtitle) : null)
+        )
       );
 
       this.listEl?.appendChild(row);

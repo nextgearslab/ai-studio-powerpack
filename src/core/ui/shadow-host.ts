@@ -1,6 +1,7 @@
 import type { StorageManager } from '../storage';
 import {
   STORAGE_KEYS,
+  type CommandPaletteSearchProvider,
   type PillBadgeOptions,
   type QuickActionDef,
   type QuickMenuPrefs,
@@ -63,6 +64,7 @@ export class ShadowHostManager implements ShadowUiHost {
   private readonly toolbarButtons = new Map<string, { def: ToolbarButtonDef; el: HTMLButtonElement }>();
   private readonly pillBadges = new Map<string, { opts: PillBadgeOptions; el: HTMLButtonElement }>();
   private readonly quickActions = new Map<string, QuickActionDef>();
+  private readonly searchProviders = new Map<string, CommandPaletteSearchProvider>();
   private readonly dialogs = new Map<string, HTMLDialogElement>();
   private onOpenSettingsCb: ((pluginId?: string) => void) | null = null;
   private onCloseSettingsCb: (() => void) | null = null;
@@ -98,6 +100,18 @@ export class ShadowHostManager implements ShadowUiHost {
 
   getQuickActions(): QuickActionDef[] {
     return Array.from(this.quickActions.values());
+  }
+
+  registerSearchProvider(provider: CommandPaletteSearchProvider): void {
+    this.searchProviders.set(provider.id, provider);
+  }
+
+  unregisterSearchProvider(id: string): void {
+    this.searchProviders.delete(id);
+  }
+
+  getSearchProviders(): CommandPaletteSearchProvider[] {
+    return Array.from(this.searchProviders.values());
   }
 
   async mount(): Promise<void> {

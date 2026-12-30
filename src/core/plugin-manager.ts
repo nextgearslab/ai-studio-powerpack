@@ -472,6 +472,14 @@ export class PluginManager {
       unregisterQuickAction: (actionId) => {
         this.ui.unregisterQuickAction(`${plugin.id}:${actionId}`);
       },
+      registerSearchProvider: (provider) => {
+        const namespaced = `${plugin.id}:${provider.id}`;
+        this.ui.registerSearchProvider?.({ ...provider, id: namespaced });
+        disposables.track(() => this.ui.unregisterSearchProvider?.(namespaced));
+      },
+      unregisterSearchProvider: (providerId) => {
+        this.ui.unregisterSearchProvider?.(`${plugin.id}:${providerId}`);
+      },
       setPillBadge: (badgeId, badge) => {
         const namespaced = `${plugin.id}:${badgeId}`;
         if (!badge) {

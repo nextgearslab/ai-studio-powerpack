@@ -3,6 +3,7 @@ import {
   normalizeModelId,
 } from '../../adapters/aistudio/selectors';
 import type {
+  CommandPaletteDynamicItem,
   PluginContext,
   PowerpackPlugin,
   QuotaLimitHitEvent,
@@ -45,6 +46,11 @@ import {
   type LineageStore,
   type PendingLineageLink,
 } from './lineage';
+import {
+  buildLocalChatSearchIndex,
+  searchLocalChats,
+  type LocalSearchEntry,
+} from './global-search';
 import { LineageMapModal, LineageQuickJumpPopover } from './lineage-ui';
 import { HistoryPageOrganizer } from './history-organizer';
 import {
@@ -152,6 +158,7 @@ const STYLE_ID = 'styles';
 const QUICK_ACTION_ID = 'continue-new-chat';
 const LINEAGE_QUICK_ACTION_ID = 'chat-lineage-map';
 const LINEAGE_BADGE_ID = 'lineage';
+const GLOBAL_SEARCH_PROVIDER_ID = 'local-chat-search';
 
 const TOTAL_STEPS = 6;
 
@@ -262,6 +269,7 @@ class HandoffWorkflowController {
   private usageBackfilledOnce = false;
   private historyCache: HandoffHistoryEntry[] = [];
   private pinsCache: PinnedChat[] = [];
+  private searchIndexCache: LocalSearchEntry[] | null = null;
   private lineagePopover: LineageQuickJumpPopover | null = null;
   private chainPopover: UnifiedChainPopover | null = null;
   private lineageMapModal: LineageMapModal | null = null;
@@ -376,6 +384,7 @@ class HandoffWorkflowController {
     this.pinsCache = normalizePinnedChats(
       await ctx.storage.readExternalData<unknown>('real-links', 'pins', [])
     );
+    this.searchIndexCache = null;
 
     const copyBriefWithToast = async (text: string) => {
       const ok = await copyTextBestEffort(text);
@@ -459,6 +468,12 @@ class HandoffWorkflowController {
       group: 'navigation',
       onClick: () => this.openLineageMap(),
     });
+    ctx.ui.registerSearchProvider?.({
+      id: GLOBAL_SEARCH_PROVIDER_ID,
+      sectionLabel: 'Chats & Briefs',
+      maxResults: 12,
+      search: (query) => this.searchChatsForPalette(query),
+    });
 
     // Capture raw response payload and Drive autosave completion from network hooks
     ctx.bus.on('net:rpc-complete', (ev) => {
@@ -517,6 +532,7 @@ class HandoffWorkflowController {
     ctx.bus.on('usage:turn-recorded', (ev) => {
       if (!ev.promptId) return;
       this.chatStats[ev.promptId] = recordTurnTelemetry(this.chatStats[ev.promptId], ev);
+      this.invalidateSearchIndex();
       this.activeVisitPromptId = ev.promptId;
       this.activeVisitHasTurnActivity = true;
       this.scheduleChatStatsSave();
@@ -544,6 +560,7 @@ class HandoffWorkflowController {
 
     ctx.storage.onExternalDataChange<unknown>('real-links', 'pins', (next) => {
       this.pinsCache = normalizePinnedChats(next);
+      this.invalidateSearchIndex();
       if (this.chainPopover?.isOpen()) {
         this.chainPopover.refresh();
       }
@@ -587,6 +604,7 @@ class HandoffWorkflowController {
     // Keep history list fresh if open across tabs
     ctx.storage.onDataChange<HandoffHistoryEntry[]>('history', (next) => {
       this.historyCache = Array.isArray(next) ? next : [];
+      this.invalidateSearchIndex();
       if (this.dialogEl?.open) {
         void this.renderHistoryList();
       }
@@ -605,6 +623,7 @@ class HandoffWorkflowController {
     // Keep lineage graph & badge synced across tabs
     ctx.storage.onDataChange<LineageStore>(LINEAGE_DATA_KEY, (next) => {
       this.lineageStore = normalizeLineageStore(next);
+      this.invalidateSearchIndex();
       this.refreshLineagePillBadge();
       this.syncLineageEntryButton();
       this.historyOrganizer?.handleLineageUpdated();
@@ -620,6 +639,7 @@ class HandoffWorkflowController {
         if (m) merged[pid] = m;
       }
       this.chatStats = pruneChatStatsMap(merged);
+      this.invalidateSearchIndex();
       this.historyOrganizer?.handleTelemetryUpdated();
       this.refreshLineageViewsIfOpen();
     });
@@ -688,10 +708,14 @@ class HandoffWorkflowController {
 
   onSettingsChange(next: HandoffWorkflowSettings, prev?: HandoffWorkflowSettings): void {
     const prevCustom = (prev?.customTemplate ?? this.settings.customTemplate).trim();
+    const prevPrefix = prev?.renamePrefix ?? this.settings.renamePrefix;
     const nextCustom = next.customTemplate.trim();
     const nextOverrideCustom = (next.templateOverrides?.custom ?? '').trim();
 
     this.settings = next;
+    if (next.renamePrefix !== prevPrefix) {
+      this.invalidateSearchIndex();
+    }
     this.historyOrganizer?.handleSettingsUpdated();
 
     // Keep templateOverrides.custom aligned when edited via the Settings Drawer
@@ -766,8 +790,10 @@ class HandoffWorkflowController {
     this.lineageMapModal = null;
     this.historyCache = [];
     this.pinsCache = [];
+    this.searchIndexCache = null;
 
     if (this.ctx) {
+      this.ctx.ui.unregisterSearchProvider?.(GLOBAL_SEARCH_PROVIDER_ID);
       this.ctx.ui.setPillBadge(LINEAGE_BADGE_ID, null);
       this.ctx.ui.unmountFloatingPanel(PROGRESS_PANEL_ID);
       this.ctx.ui.unmountDialog(DIALOG_ID);
@@ -3159,6 +3185,7 @@ class HandoffWorkflowController {
       };
       const updatedHistory = await appendHandoffHistory(ctx.storage, historyEntry);
       this.historyCache = updatedHistory;
+      this.invalidateSearchIndex();
       if (signal.aborted) return;
 
       // Step 4: Wait for AI Studio Drive autosave (UpdatePrompt) before navigating away
@@ -3205,6 +3232,7 @@ class HandoffWorkflowController {
             (raw) => stampNodeStats(normalizeLineageStore(raw), run.sourceId!, stampedStats)
           );
           this.lineageStore = normalizeLineageStore(updatedLineage);
+          this.invalidateSearchIndex();
         }
 
         const trimmedNote = run.customNote.replace(/\r?\n+/g, ' ').trim();
@@ -3514,6 +3542,7 @@ class HandoffWorkflowController {
         }
       );
       this.chatStats = normalizeChatStatsMap(saved);
+      this.invalidateSearchIndex();
     } catch {
       // Non-fatal: keep in-memory telemetry intact
     }
@@ -3539,6 +3568,7 @@ class HandoffWorkflowController {
       if (beforeJson === afterJson) return false;
 
       this.chatStats = enriched;
+      this.invalidateSearchIndex();
       this.chatStatsDirty = true;
       await this.flushChatStatsNow();
       return true;
@@ -3651,6 +3681,7 @@ class HandoffWorkflowController {
       await ctx.storage.setData(PENDING_LINEAGE_KEY, null);
       this.sawNewChatForPendingLink = false;
       this.lineageStore = normalizeLineageStore(updatedStore);
+      this.invalidateSearchIndex();
       this.refreshLineagePillBadge();
       this.syncLineageEntryButton();
 
@@ -3712,6 +3743,7 @@ class HandoffWorkflowController {
       }
     );
     this.lineageStore = normalizeLineageStore(updated);
+    this.invalidateSearchIndex();
     this.refreshLineagePillBadge();
     if (this.lineagePopover?.isOpen()) {
       this.lineagePopover.refresh();
@@ -3731,6 +3763,7 @@ class HandoffWorkflowController {
       (raw) => setChainName(normalizeLineageStore(raw), rootId, trimmed)
     );
     this.lineageStore = normalizeLineageStore(updated);
+    this.invalidateSearchIndex();
     this.refreshLineagePillBadge();
     this.historyOrganizer?.handleLineageUpdated();
     if (this.lineagePopover?.isOpen()) {
@@ -3752,6 +3785,7 @@ class HandoffWorkflowController {
       (raw) => setNodeNote(normalizeLineageStore(raw), promptId, trimmed)
     );
     this.lineageStore = normalizeLineageStore(updated);
+    this.invalidateSearchIndex();
     if (this.lineagePopover?.isOpen()) {
       this.lineagePopover.refresh();
     }
@@ -3796,6 +3830,7 @@ class HandoffWorkflowController {
     }
 
     this.lineageStore = normalizeLineageStore(updated);
+    this.invalidateSearchIndex();
     this.refreshLineagePillBadge();
     this.syncLineageEntryButton();
     this.historyOrganizer?.handleLineageUpdated();
@@ -3815,6 +3850,7 @@ class HandoffWorkflowController {
       (raw) => removeEdge(normalizeLineageStore(raw), fromId, toId)
     );
     this.lineageStore = normalizeLineageStore(updated);
+    this.invalidateSearchIndex();
     this.refreshLineagePillBadge();
     this.syncLineageEntryButton();
     this.historyOrganizer?.handleLineageUpdated();
@@ -3830,10 +3866,65 @@ class HandoffWorkflowController {
       (raw) => removeNode(normalizeLineageStore(raw), chatId)
     );
     this.lineageStore = normalizeLineageStore(updated);
+    this.invalidateSearchIndex();
     this.refreshLineagePillBadge();
     this.syncLineageEntryButton();
     this.historyOrganizer?.handleLineageUpdated();
     ctx.ui.toast('Removed chat from Lineage Map', { level: 'info', durationMs: 2200 });
+  }
+
+  private invalidateSearchIndex(): void {
+    this.searchIndexCache = null;
+  }
+
+  private getSearchIndex(): LocalSearchEntry[] {
+    if (!this.searchIndexCache) {
+      this.searchIndexCache = buildLocalChatSearchIndex({
+        lineage: this.lineageStore,
+        history: this.historyCache,
+        chatStats: this.chatStats,
+        pins: this.pinsCache,
+        renamePrefix: this.settings.renamePrefix,
+      });
+    }
+    return this.searchIndexCache;
+  }
+
+  private searchChatsForPalette(query: string): CommandPaletteDynamicItem[] {
+    const hits = searchLocalChats(this.getSearchIndex(), query, { limit: 12 });
+    return hits.map((hit) => {
+      const { entry } = hit;
+      const replacesCommandIds =
+        entry.matchedPinIds.length > 0
+          ? entry.matchedPinIds.map((pinId) => `qa:real-links:pin-jump:${pinId}`)
+          : undefined;
+
+      return {
+        id: entry.entryId,
+        label: entry.title,
+        icon: entry.kind === 'brief' ? '📋' : entry.isPinned ? '📌' : '💬',
+        badges: hit.badges,
+        snippetParts: hit.snippetParts.length > 0 ? hit.snippetParts : undefined,
+        subtitle:
+          hit.snippetParts.length === 0 && entry.kind === 'brief'
+            ? 'Copy standalone handoff brief'
+            : undefined,
+        rankScore: hit.score,
+        source: 'handoff-workflow:global-search',
+        replacesCommandIds,
+        execute: async () => {
+          if (entry.promptId) {
+            this.navigateToPrompt(entry.promptId);
+            return;
+          }
+          const ok = await copyTextBestEffort(entry.briefText);
+          this.ctx?.ui.toast(
+            ok ? 'Copied handoff brief' : 'Clipboard copy unavailable',
+            { level: ok ? 'info' : 'warn', durationMs: 2200 }
+          );
+        },
+      };
+    });
   }
 }
 
