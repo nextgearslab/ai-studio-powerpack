@@ -411,7 +411,7 @@ describe('AI Studio sanitized DOM hints & route-aware probes', () => {
     dispose();
   });
 
-  it('dom:turn-footer returns ok when off-screen older turns are virtualized (1/10 with footer on latest) and warns when 0 or latest lacks footer', async () => {
+  it('dom:turn-footer returns ok when off-screen older turns are virtualized (1/10 with footer on latest) or when an earlier turn exposes a footer, and warns when 0/N rendered turns match', async () => {
     const createModelTurn = (withFooter: boolean): HTMLElement => {
       const turn = document.createElement('ms-chat-turn');
       const inner = document.createElement('div');
@@ -457,14 +457,14 @@ describe('AI Studio sanitized DOM hints & route-aware probes', () => {
     expect(okCheck?.status).toBe('ok');
     expect(okCheck?.details).toContain('1/10 mounted in viewport');
 
-    // Case 2: Older turn has footer, but latest completed model turn is missing its footer -> warn
+    // Case 2: Older turn has footer while the very last turn is an unmounted/multi-chunk turn without footer -> ok (no false warn)
     document.body.appendChild(createModelTurn(false));
-    const missingLatestSummary = await health.runAllChecks();
-    const missingLatestCheck = missingLatestSummary.checks.find((c) => c.id === 'dom:turn-footer');
-    expect(missingLatestCheck?.status).toBe('warn');
-    expect(missingLatestCheck?.details).toContain('Latest completed model turn is missing');
+    const multiChunkSummary = await health.runAllChecks();
+    const multiChunkCheck = multiChunkSummary.checks.find((c) => c.id === 'dom:turn-footer');
+    expect(multiChunkCheck?.status).toBe('ok');
+    expect(multiChunkCheck?.details).toContain('1/11 model turn(s) expose action footer');
 
-    // Case 3: 0/3 turns have a footer -> warn
+    // Case 3: 0/3 rendered turns have a footer -> warn
     document.body.innerHTML = '';
     for (let i = 0; i < 3; i++) {
       document.body.appendChild(createModelTurn(false));
@@ -473,6 +473,162 @@ describe('AI Studio sanitized DOM hints & route-aware probes', () => {
     const noneCheck = noneSummary.checks.find((c) => c.id === 'dom:turn-footer');
     expect(noneCheck?.status).toBe('warn');
     expect(noneCheck?.details).toContain('0/3');
+    expect(noneCheck?.details).toContain('div.turn-action-strip');
+    expect(noneCheck?.details).toContain('copy');
+    expect(noneCheck?.details).toContain('more_vert');
+    expect(noneCheck?.details).toContain('rerun');
+
+    dispose();
+  });
+
+  it('recognizes real AI Studio div.turn-action-strip markup (Edit, Rerun this turn, Copy, Open options, zero thumb_up/thumb_down) as a valid model turn footer', async () => {
+    const createRealTurnActionStripModelTurn = (withStrip: boolean): HTMLElement => {
+      const turn = document.createElement('ms-chat-turn');
+      const container = document.createElement('div');
+      container.className = 'chat-turn-container code-block-aligner model';
+      container.setAttribute('data-turn-role', 'Model');
+
+      const body = document.createElement('div');
+      body.className = 'turn-content';
+      const p = document.createElement('p');
+      p.textContent = 'Model answer with real AI Studio turn-action-strip markup.';
+      body.appendChild(p);
+      container.appendChild(body);
+
+      if (withStrip) {
+        const strip = document.createElement('div');
+        strip.className = 'turn-action-strip';
+
+        const editBtn = document.createElement('button');
+        editBtn.className = 'toggle-edit-button';
+        editBtn.setAttribute('aria-label', 'Edit');
+        const editIcon = document.createElement('span');
+        editIcon.className = 'material-symbols-outlined';
+        editIcon.textContent = 'edit';
+        editBtn.appendChild(editIcon);
+
+        const rerunBtn = document.createElement('button');
+        rerunBtn.className = 'rerun-button';
+        rerunBtn.setAttribute('aria-label', 'Rerun this turn');
+        const rerunIcon = document.createElement('span');
+        rerunIcon.className = 'material-symbols-outlined';
+        rerunIcon.textContent = 'refresh';
+        rerunBtn.appendChild(rerunIcon);
+
+        const copyBtn = document.createElement('button');
+        copyBtn.className = 'copy-turn-button';
+        copyBtn.setAttribute('aria-label', 'Copy');
+        const copyIcon = document.createElement('span');
+        copyIcon.className = 'material-symbols-outlined';
+        copyIcon.textContent = 'content_copy';
+        copyBtn.appendChild(copyIcon);
+
+        const turnOptions = document.createElement('ms-chat-turn-options');
+        const optionsBtn = document.createElement('button');
+        optionsBtn.setAttribute('aria-label', 'Open options');
+        const optionsIcon = document.createElement('span');
+        optionsIcon.className = 'material-symbols-outlined';
+        optionsIcon.textContent = 'more_vert';
+        optionsBtn.appendChild(optionsIcon);
+        turnOptions.appendChild(optionsBtn);
+
+        strip.append(editBtn, rerunBtn, copyBtn, turnOptions);
+        container.appendChild(strip);
+      }
+
+      turn.appendChild(container);
+      return turn;
+    };
+
+    const turn = createRealTurnActionStripModelTurn(true);
+    document.body.appendChild(turn);
+
+    const bar = aistudioAdapter.selectors.findModelTurnActionBar(turn);
+    expect(bar).not.toBeNull();
+    expect(bar?.classList.contains('turn-action-strip')).toBe(true);
+    expect(aistudioAdapter.selectors.hasCompletedModelTurnFooter(turn)).toBe(true);
+
+    const health = new HealthMonitor({ retryDelayMs: 0 });
+    const dispose = registerAiStudioHealthProbes(health, {
+      doc: document,
+      getPathname: () => '/prompts/1AbCdEfGhIjKlMnOpQr',
+      getHref: () => 'https://aistudio.google.com/prompts/1AbCdEfGhIjKlMnOpQr',
+    });
+
+    const summary = await health.runAllChecks();
+    const check = summary.checks.find((c) => c.id === 'dom:turn-footer');
+    expect(check?.status).toBe('ok');
+    expect(check?.details).toContain('1/1 mounted');
+
+    dispose();
+  });
+
+  it('dom:turn-footer passes without false warning on multi-chunk / ms-agent-activity-steps chats where the very last turn skips its footer while earlier model turns expose div.turn-action-strip', async () => {
+    const createStripTurn = (): HTMLElement => {
+      const turn = document.createElement('ms-chat-turn');
+      const container = document.createElement('div');
+      container.className = 'chat-turn-container code-block-aligner model';
+      container.setAttribute('data-turn-role', 'Model');
+      const p = document.createElement('p');
+      p.textContent = 'Completed model response.';
+      const strip = document.createElement('div');
+      strip.className = 'turn-action-strip';
+      const copyBtn = document.createElement('button');
+      copyBtn.className = 'copy-turn-button';
+      copyBtn.setAttribute('aria-label', 'Copy');
+      const copyIcon = document.createElement('span');
+      copyIcon.className = 'material-symbols-outlined';
+      copyIcon.textContent = 'content_copy';
+      copyBtn.appendChild(copyIcon);
+      const opts = document.createElement('ms-chat-turn-options');
+      const moreBtn = document.createElement('button');
+      moreBtn.setAttribute('aria-label', 'Open options');
+      const moreIcon = document.createElement('span');
+      moreIcon.className = 'material-symbols-outlined';
+      moreIcon.textContent = 'more_vert';
+      moreBtn.appendChild(moreIcon);
+      opts.appendChild(moreBtn);
+      strip.append(copyBtn, opts);
+      container.append(p, strip);
+      turn.appendChild(container);
+      return turn;
+    };
+
+    const createAgentStepTurnWithoutFooter = (): HTMLElement => {
+      const turn = document.createElement('ms-chat-turn');
+      turn.className = 'agent-turn';
+      const container = document.createElement('div');
+      container.className = 'chat-turn-container code-block-aligner model';
+      container.setAttribute('data-turn-role', 'Model');
+      const steps = document.createElement('ms-agent-activity-steps');
+      const p = document.createElement('p');
+      p.textContent = 'Intermediate agent step chunk.';
+      container.append(steps, p);
+      turn.appendChild(container);
+      return turn;
+    };
+
+    // 6 earlier completed model turns with div.turn-action-strip + 4 trailing agent-step chunks without footers
+    for (let i = 0; i < 6; i++) {
+      document.body.appendChild(createStripTurn());
+    }
+    for (let i = 0; i < 4; i++) {
+      document.body.appendChild(createAgentStepTurnWithoutFooter());
+    }
+
+    const health = new HealthMonitor({ retryDelayMs: 0 });
+    const dispose = registerAiStudioHealthProbes(health, {
+      doc: document,
+      getPathname: () => '/prompts/1AbCdEfGhIjKlMnOpQr',
+      getHref: () => 'https://aistudio.google.com/prompts/1AbCdEfGhIjKlMnOpQr',
+    });
+
+    const summary = await health.runAllChecks();
+    const check = summary.checks.find((c) => c.id === 'dom:turn-footer');
+    expect(check?.status).toBe('ok');
+    expect(check?.details).toContain('6/10 model turn(s) expose action footer');
+    expect(check?.details).toContain('agent-step / multi-chunk turns skip footers');
+    expect(check?.trace).toBeUndefined();
 
     dispose();
   });
@@ -529,6 +685,8 @@ describe('AI Studio sanitized DOM hints & route-aware probes', () => {
     const summary = await health.runAllChecks();
     const check = summary.checks.find((c) => c.id === 'dom:turn-footer');
     expect(check?.status).toBe('warn');
+    expect(check?.details).toContain('0/1');
+    expect(check?.details).toContain('div.turn-action-strip');
     expect(check?.trace).toBeTruthy();
     expect(check!.trace!.length).toBeLessThanOrEqual(600);
     expect(check?.trace).toContain('aria="Rate answer"');

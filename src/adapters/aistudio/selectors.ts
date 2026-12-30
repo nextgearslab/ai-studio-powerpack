@@ -1110,6 +1110,7 @@ export function findUserTurns(): Element[] {
 }
 
 const BOTTOM_ACTION_BAR_SELECTORS = [
+  '.turn-action-strip',
   'ms-turn-footer',
   '[class*="model-turn-footer"]',
   '[class*="turn-footer"]',
@@ -1118,6 +1119,9 @@ const BOTTOM_ACTION_BAR_SELECTORS = [
   '[class*="footer-actions"]',
   '[class*="bottom-actions"]',
 ] as const;
+
+const FOOTER_ACTION_BUTTON_SELECTOR =
+  'button.copy-turn-button, button.rerun-button, button.toggle-edit-button, ms-chat-turn-options button';
 
 const FLOATING_SIDE_BAR_SELECTOR =
   'ms-chat-turn-options, [class*="turn-options"], [class*="hover-actions"], [class*="floating-actions"], [class*="side-actions"]';
@@ -1129,7 +1133,7 @@ const FEEDBACK_BUTTON_RE =
   /(?:^|[^a-z])(good[\s_-]*response|bad[\s_-]*response|thumbs?[\s_-]*(?:up|down)(?:_[a-z]+)*|upvote|downvote|helpful|unhelpful)(?:[^a-z]|$)/i;
 
 const FOOTER_NON_FEEDBACK_RE =
-  /(?:^|[^a-z])(more[\s_-]*options|more_vert|more_horiz|content_copy|copy|rerun|re-run|regenerate|edit)(?:[^a-z]|$)/i;
+  /(?:^|[^a-z])(more[\s_-]*options|open[\s_-]*options|more_vert|more_horiz|content_copy|copy|rerun|re-run|regenerate|edit)(?:[^a-z]|$)/i;
 
 const FOOTER_PROSE_OR_CODE_SELECTOR =
   'p, ul, ol, h1, h2, h3, h4, h5, h6, table, blockquote, ms-text-chunk, ms-cmark-node, ms-thought-chunk, ms-code-block, pre';
@@ -1181,9 +1185,11 @@ function containsProseOrCode(el: Element): boolean {
 
 function getButtonActionMeta(btn: HTMLButtonElement): string {
   const iconParts = Array.from(
-    btn.querySelectorAll('mat-icon, .material-symbols-outlined, .material-symbols-rounded, .material-icons')
+    btn.querySelectorAll(
+      'mat-icon, .material-symbols-outlined, .material-symbols-rounded, .material-icons, .google-symbols'
+    )
   )
-    .map((n) => n.textContent || '')
+    .map((n) => n.getAttribute('fonticon') || n.getAttribute('svgicon') || n.textContent || '')
     .filter(Boolean);
 
   return [
@@ -1350,7 +1356,8 @@ export function findModelTurnActionBar(turnEl: Element | null): HTMLElement | nu
 
 /**
  * Returns true only once a model turn's completed bottom action footer row is mounted
- * (containing native `thumb_up` / `thumb_down` / `more_vert` / `content_copy` controls,
+ * (e.g. `div.turn-action-strip` with `copy-turn-button` / `rerun-button` / `toggle-edit-button` /
+ * `ms-chat-turn-options`, or legacy `thumb_up` / `thumb_down` / `more_vert` / `content_copy` controls,
  * never an empty mid-stream footer placeholder, code-block copy bar, or floating side menu).
  */
 export function hasCompletedModelTurnFooter(turnEl: Element | null): boolean {
@@ -1360,6 +1367,7 @@ export function hasCompletedModelTurnFooter(turnEl: Element | null): boolean {
   if (hasFeedbackButtons(bar)) return true;
   const nativeBtns = getNativeButtonsIn(bar);
   return nativeBtns.some((btn) => {
+    if (btn.matches(FOOTER_ACTION_BUTTON_SELECTOR)) return true;
     const meta = getButtonActionMeta(btn);
     return FOOTER_NON_FEEDBACK_RE.test(meta) || meta === '⋮';
   });
@@ -2862,7 +2870,7 @@ const STREAMING_CHUNK_TAGS = new Set([
 ]);
 
 const STRUCTURAL_OR_ALERT_DESCENDANT_SELECTOR =
-  'ms-chat-turn, ms-turn-footer, [data-turn-role], button, [role="alert"], [role="dialog"], [role="alertdialog"], .error-message, .model-error, [class*="rate-limit"], [class*="banner"]';
+  'ms-chat-turn, ms-turn-footer, .turn-action-strip, [data-turn-role], button, [role="alert"], [role="dialog"], [role="alertdialog"], .error-message, .model-error, [class*="rate-limit"], [class*="banner"]';
 
 function isStructuralOrAlertNode(node: Node): boolean {
   if (node.nodeType !== Node.ELEMENT_NODE) return false;
@@ -2886,6 +2894,7 @@ function isStructuralOrAlertNode(node: Node): boolean {
     (cls.includes('error') ||
       cls.includes('rate-limit') ||
       cls.includes('footer') ||
+      cls.includes('turn-action-strip') ||
       cls.includes('banner') ||
       cls.includes('snack-bar') ||
       cls.includes('toast'))

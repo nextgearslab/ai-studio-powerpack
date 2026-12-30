@@ -782,9 +782,15 @@ export function registerAiStudioHealthProbes(
       run: () => {
         const turns = findModelTurns();
         let withFooter = 0;
+        let renderedCount = 0;
         let latestCompletedTurn: Element | null = null;
 
         for (const turn of turns) {
+          const isRendered =
+            turn.childElementCount > 0 || (turn.textContent || '').trim().length > 0;
+          if (isRendered) {
+            renderedCount++;
+          }
           const hasFooter = hasCompletedModelTurnFooter(turn);
           if (hasFooter) {
             withFooter++;
@@ -812,6 +818,20 @@ export function registerAiStudioHealthProbes(
           };
         }
 
+        if (withFooter > 0) {
+          return {
+            status: 'ok',
+            details: `${withFooter}/${turns.length} model turn(s) expose action footer (agent-step / multi-chunk turns skip footers)`,
+          };
+        }
+
+        if (renderedCount === 0) {
+          return {
+            status: 'ok',
+            details: `0/${turns.length} model turn(s) rendered in viewport (no footer expected yet)`,
+          };
+        }
+
         const turnStats = collectTurnStats(doc);
         const traceRoots = uniqueElements([latestCompletedTurn, turnStats.lastTurnWithButtons]);
         const footerHints = collectControlDescriptors([latestCompletedTurn], 8);
@@ -825,16 +845,13 @@ export function registerAiStudioHealthProbes(
         );
         return {
           status: 'warn',
-          details:
-            withFooter === 0
-              ? `0/${turns.length} model turn(s) expose expected bottom action footer (thumb_up / thumb_down / more_vert / content_copy)`
-              : `Latest completed model turn is missing its bottom action footer (${withFooter}/${turns.length} older turn(s) mounted)`,
+          details: `0/${turns.length} model turn(s) expose expected action footer (div.turn-action-strip / copy / more_vert / rerun / thumb_up)`,
           hint:
             footerHints.length > 0
               ? `Last turn controls: ${footerHints.join(' | ')}`
               : turnBtnDescs.length > 0
                 ? `Detected buttons: ${turnBtnDescs.slice(0, 4).join(' | ')}`
-                : 'No action buttons found inside last model turn',
+                : 'No div.turn-action-strip or action buttons (copy / more_vert / rerun) found inside model turns',
           trace,
         };
       },
