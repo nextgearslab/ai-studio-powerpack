@@ -281,6 +281,7 @@ export interface StaleLockRenderState {
   currentDomTurnCount: number;
   blockedNetCount: number;
   unsentPromptText: string;
+  myTabId?: string;
 }
 
 export interface StaleTabGuardUiHandlers {
@@ -456,7 +457,12 @@ export class StaleTabGuardUi {
   }
 
   private renderShieldOverlay(state: StaleLockRenderState): void {
-    const summaryText = formatStaleSummary(state.evaluation, state.currentDomTurnCount);
+    const summaryText = formatStaleSummary(
+      state.evaluation,
+      state.currentDomTurnCount,
+      Date.now(),
+      state.myTabId
+    );
     const hasUnsent = state.unsentPromptText.trim().length > 0;
 
     const actionsChildren = [

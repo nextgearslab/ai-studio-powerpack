@@ -21,11 +21,21 @@ import {
   type MainBridgeClient,
   type ShadowUiHost,
 } from '../../src/core/types';
-import { plugin as staleTabGuardPlugin } from '../../src/plugins/stale-tab-guard';
 import {
+  StaleTabGuardController,
+  plugin as staleTabGuardPlugin,
+} from '../../src/plugins/stale-tab-guard';
+import {
+  RELOAD_BYPASS_STORAGE_KEY,
+  RELOAD_BYPASS_TTL_MS,
+  TAB_ID_STORAGE_KEY,
+  consumeReloadBypass,
   evaluateStaleStatus,
   formatStaleSummary,
+  getOrCreateSessionTabId,
+  rebaselineRevision,
   recordMutation,
+  writeReloadBypass,
   type RevisionMap,
 } from '../../src/plugins/stale-tab-guard/state';
 import { plugin as usageMeterPlugin } from '../../src/plugins/usage-meter';
@@ -397,6 +407,172 @@ describe('Stale Tab Guard — pure revision & stale-detection engine', () => {
     expect(summary).toContain('58.5K tokens');
     expect(summary).toContain('This tab only has 12 turns in memory.');
   });
+
+  it('uses accurate modal wording when writer tab differs vs matches current tab', () => {
+    const now = 1_700_001_000_000;
+    const stored = {
+      chatId: 'prompt_alpha_01',
+      revision: 8,
+      turnCount: 56,
+      tokenCount: 42_000,
+      lastWrittenAt: now - 51 * 60 * 1000,
+      lastWriterTabId: 'tab_alpha',
+    };
+
+    const differentTabSummary = formatStaleSummary(
+      { isStale: true, reason: 'more-turns-remotely', stored, isDifferentTab: true },
+      52,
+      now,
+      'tab_beta'
+    );
+    expect(differentTabSummary).toContain('Updated in another tab 51m ago');
+    expect(differentTabSummary).toContain('56 turns');
+    expect(differentTabSummary).toContain('This tab only has 52 turns in memory.');
+
+    const sameTabSummary = formatStaleSummary(
+      { isStale: true, reason: 'more-turns-remotely', stored, isDifferentTab: false },
+      52,
+      now,
+      'tab_alpha'
+    );
+    expect(sameTabSummary).toContain('Saved snapshot differs from this tab');
+    expect(sameTabSummary).toContain('51m ago');
+    expect(sameTabSummary).toContain('56 turns');
+    expect(sameTabSummary).toContain('This tab only has 52 turns in memory.');
+    expect(sameTabSummary).not.toContain('Updated in another tab');
+  });
+
+  it('allows shrinking turn counts on delete/edit/rerun while ignoring transient 0 unless forced', () => {
+    let map: RevisionMap = {};
+    map = recordMutation(map, {
+      chatId: 'prompt_alpha_01',
+      tabId: 'tab_a',
+      turnCount: 56,
+      now: 1_700_000_000_000,
+    }).map;
+    expect(map.prompt_alpha_01.turnCount).toBe(56);
+
+    // Deleting/rerunning 4 turns shrinks the watermark cleanly to 52
+    map = recordMutation(map, {
+      chatId: 'prompt_alpha_01',
+      tabId: 'tab_a',
+      turnCount: 52,
+      now: 1_700_000_010_000,
+    }).map;
+    expect(map.prompt_alpha_01.turnCount).toBe(52);
+    expect(map.prompt_alpha_01.revision).toBe(2);
+
+    // Transient 0-turn snapshot during teardown does not wipe stored turn count
+    map = recordMutation(map, {
+      chatId: 'prompt_alpha_01',
+      tabId: 'tab_a',
+      turnCount: 0,
+      now: 1_700_000_020_000,
+    }).map;
+    expect(map.prompt_alpha_01.turnCount).toBe(52);
+
+    // Explicit re-baseline overwrites verbatim even for 0
+    map = rebaselineRevision(map, {
+      chatId: 'prompt_alpha_01',
+      tabId: 'tab_a',
+      turnCount: 0,
+      now: 1_700_000_030_000,
+    }).map;
+    expect(map.prompt_alpha_01.turnCount).toBe(0);
+  });
+
+  it('requests clean re-baseline on fresh load against an old historical watermark, but locks on recent competing writes', () => {
+    const now = 1_700_005_000_000;
+
+    // 50-minute-old watermark (56 vs 52) with no live peer tab -> re-baseline instead of deadlock
+    const oldStored = {
+      chatId: 'prompt_alpha_01',
+      revision: 12,
+      turnCount: 56,
+      tokenCount: 50_000,
+      lastWrittenAt: now - 50 * 60 * 1000,
+      lastWriterTabId: 'tab_old',
+    };
+    const oldFreshEval = evaluateStaleStatus({
+      stored: oldStored,
+      localBaseline: { revision: 12, turnCount: 52 },
+      currentDomTurnCount: 52,
+      myTabId: 'tab_fresh',
+      isFreshLoad: true,
+      hasActivePeerTab: false,
+      now,
+    });
+    expect(oldFreshEval.isStale).toBe(false);
+    expect(oldFreshEval.shouldRebaseline).toBe(true);
+
+    // Recent write (20s ago) by a different tab -> STILL locks on fresh load
+    const recentStored = {
+      ...oldStored,
+      lastWrittenAt: now - 20_000,
+      lastWriterTabId: 'tab_b',
+    };
+    const recentFreshEval = evaluateStaleStatus({
+      stored: recentStored,
+      localBaseline: { revision: 12, turnCount: 52 },
+      currentDomTurnCount: 52,
+      myTabId: 'tab_fresh',
+      isFreshLoad: true,
+      hasActivePeerTab: false,
+      now,
+    });
+    expect(recentFreshEval.isStale).toBe(true);
+    expect(recentFreshEval.reason).toBe('more-turns-remotely');
+
+    // Old watermark while another live peer tab holds the same prompt open -> STILL locks
+    const peerActiveEval = evaluateStaleStatus({
+      stored: oldStored,
+      localBaseline: { revision: 12, turnCount: 52 },
+      currentDomTurnCount: 52,
+      myTabId: 'tab_fresh',
+      isFreshLoad: true,
+      hasActivePeerTab: true,
+      now,
+    });
+    expect(peerActiveEval.isStale).toBe(true);
+    expect(peerActiveEval.reason).toBe('more-turns-remotely');
+  });
+
+  it('writes and consumes one-shot reload bypass flags with TTL enforcement', () => {
+    const store = new Map<string, string>();
+    const fakeSession = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    };
+
+    const t0 = 1_700_000_000_000;
+    writeReloadBypass('prompt_alpha_01', t0, fakeSession);
+
+    // Wrong prompt ID does not consume
+    expect(consumeReloadBypass('prompt_beta_02', t0 + 1000, RELOAD_BYPASS_TTL_MS, fakeSession)).toBe(false);
+    expect(store.has(RELOAD_BYPASS_STORAGE_KEY)).toBe(true);
+
+    // Matching prompt ID within TTL consumes once
+    expect(consumeReloadBypass('prompt_alpha_01', t0 + 2000, RELOAD_BYPASS_TTL_MS, fakeSession)).toBe(true);
+    expect(store.has(RELOAD_BYPASS_STORAGE_KEY)).toBe(false);
+    expect(consumeReloadBypass('prompt_alpha_01', t0 + 3000, RELOAD_BYPASS_TTL_MS, fakeSession)).toBe(false);
+
+    // Expired flag returns false and cleans itself up
+    writeReloadBypass('prompt_alpha_01', t0, fakeSession);
+    expect(
+      consumeReloadBypass(
+        'prompt_alpha_01',
+        t0 + RELOAD_BYPASS_TTL_MS + 1000,
+        RELOAD_BYPASS_TTL_MS,
+        fakeSession
+      )
+    ).toBe(false);
+    expect(store.has(RELOAD_BYPASS_STORAGE_KEY)).toBe(false);
+  });
 });
 
 describe('AI Studio adapter helpers for Stale Tab Guard', () => {
@@ -499,6 +675,7 @@ describe('Stale Tab Guard — plugin integration, bridge, UI, and usage-meter is
 
   beforeEach(() => {
     document.body.textContent = '';
+    sessionStorage.clear();
     FakeBroadcastChannel.instances.clear();
     (globalThis as unknown as { BroadcastChannel: typeof BroadcastChannel }).BroadcastChannel =
       FakeBroadcastChannel as unknown as typeof BroadcastChannel;
@@ -845,5 +1022,263 @@ describe('Stale Tab Guard — plugin integration, bridge, UI, and usage-meter is
 
     await manager.disposeAll();
     isoClient.dispose();
+  });
+
+  it('breaks Reload Latest Version loop by setting one-shot bypass flag and re-baselining 56 -> 52 on fresh load', async () => {
+    const { backend } = createMemoryBackend();
+    const storage = new StorageManager(backend);
+    const bus = new EventBus();
+    const { ui, panels } = createMockUi();
+    const setStaleLock = vi.fn();
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+      setStaleLock,
+    };
+
+    window.history.replaceState({}, '', '/prompts/prompt_alpha_01');
+    mountChatDom({ turns: 52, headerTokens: '40,000 tokens' });
+
+    // Seed a recent (15s ago) higher watermark from another tab so initial load locks
+    await storage.set(STORAGE_KEYS.dataKey('stale-tab-guard', 'revisions'), {
+      prompt_alpha_01: {
+        chatId: 'prompt_alpha_01',
+        revision: 12,
+        turnCount: 56,
+        tokenCount: 44_000,
+        lastWrittenAt: Date.now() - 15_000,
+        lastWriterTabId: 'remote_tab_b',
+      },
+    });
+
+    const reloadSpy = vi.fn();
+    const controller1 = new StaleTabGuardController({ reloadPage: reloadSpy });
+    const plugin1 = {
+      ...staleTabGuardPlugin,
+      init: (ctx: Parameters<typeof staleTabGuardPlugin.init>[0]) => controller1.init(ctx),
+      dispose: () => controller1.dispose(),
+      onSettingsChange: (next: Record<string, unknown>) =>
+        controller1.onSettingsChange(next as { blockBackgroundWrites: boolean; warnDuplicateTabs: boolean }),
+    };
+
+    const manager1 = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager1.register(plugin1);
+    await manager1.boot();
+
+    // Recent competing write locked the fresh load
+    expect(panels.has('stale-tab-guard:shield')).toBe(true);
+    expect(setStaleLock).toHaveBeenLastCalledWith('prompt_alpha_01', true);
+
+    // Click "Reload Latest Version"
+    const reloadBtn = panels
+      .get('stale-tab-guard:shield')
+      ?.querySelector<HTMLButtonElement>('[data-aispp-stg-action="reload"]');
+    expect(reloadBtn).toBeTruthy();
+    reloadBtn?.click();
+
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+    expect(setStaleLock).toHaveBeenLastCalledWith(null, false);
+    const rawFlag = sessionStorage.getItem(RELOAD_BYPASS_STORAGE_KEY);
+    expect(rawFlag).toBeTruthy();
+    expect(JSON.parse(rawFlag!)).toMatchObject({ promptId: 'prompt_alpha_01' });
+
+    await manager1.disposeAll();
+
+    // Simulate the reloaded page: fresh controller boots on the same tab with Drive still returning 52 turns
+    setStaleLock.mockClear();
+    const controller2 = new StaleTabGuardController({ reloadPage: reloadSpy });
+    const plugin2 = {
+      ...staleTabGuardPlugin,
+      init: (ctx: Parameters<typeof staleTabGuardPlugin.init>[0]) => controller2.init(ctx),
+      dispose: () => controller2.dispose(),
+      onSettingsChange: (next: Record<string, unknown>) =>
+        controller2.onSettingsChange(next as { blockBackgroundWrites: boolean; warnDuplicateTabs: boolean }),
+    };
+
+    const manager2 = new PluginManager({ bus: new EventBus(), bridge, storage, ui, adapter: aistudioAdapter });
+    manager2.register(plugin2);
+    await manager2.boot();
+
+    // Flag consumed (one-shot), no re-lock, firewall lock cleared, watermark re-baselined 56 -> 52
+    expect(sessionStorage.getItem(RELOAD_BYPASS_STORAGE_KEY)).toBeNull();
+    expect(panels.has('stale-tab-guard:shield')).toBe(false);
+    expect(setStaleLock).not.toHaveBeenCalledWith('prompt_alpha_01', true);
+    expect(setStaleLock).toHaveBeenCalledWith(null, false);
+
+    const storedAfter = await storage.get<RevisionMap>(
+      STORAGE_KEYS.dataKey('stale-tab-guard', 'revisions'),
+      {}
+    );
+    expect(storedAfter.prompt_alpha_01.turnCount).toBe(52);
+    expect(storedAfter.prompt_alpha_01.lastWriterTabId).toBe(getOrCreateSessionTabId());
+    expect(storedAfter.prompt_alpha_01.revision).toBe(13);
+
+    await manager2.disposeAll();
+  });
+
+  it('re-baselines a 50-minute-old higher watermark (56 vs 52) on fresh single-tab load instead of deadlocking', async () => {
+    const { backend } = createMemoryBackend();
+    const storage = new StorageManager(backend);
+    const bus = new EventBus();
+    const { ui, panels } = createMockUi();
+    const setStaleLock = vi.fn();
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+      setStaleLock,
+    };
+
+    window.history.replaceState({}, '', '/prompts/prompt_alpha_01');
+    mountChatDom({ turns: 52, headerTokens: '38,000 tokens' });
+
+    await storage.set(STORAGE_KEYS.dataKey('stale-tab-guard', 'revisions'), {
+      prompt_alpha_01: {
+        chatId: 'prompt_alpha_01',
+        revision: 9,
+        turnCount: 56,
+        tokenCount: 41_000,
+        lastWrittenAt: Date.now() - 50 * 60 * 1000,
+        lastWriterTabId: 'old_closed_tab',
+      },
+    });
+
+    const manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager.register(staleTabGuardPlugin);
+    await manager.boot();
+
+    expect(panels.has('stale-tab-guard:shield')).toBe(false);
+    expect(setStaleLock).not.toHaveBeenCalledWith('prompt_alpha_01', true);
+
+    const storedAfter = await storage.get<RevisionMap>(
+      STORAGE_KEYS.dataKey('stale-tab-guard', 'revisions'),
+      {}
+    );
+    expect(storedAfter.prompt_alpha_01.turnCount).toBe(52);
+    expect(storedAfter.prompt_alpha_01.tokenCount).toBe(38_000);
+    expect(storedAfter.prompt_alpha_01.lastWriterTabId).toBe(getOrCreateSessionTabId());
+
+    await manager.disposeAll();
+  });
+
+  it('still locks when Tab B writes 56 turns while Tab A is open at 52 turns or just moments before Tab A loads', async () => {
+    const { backend, emitRemoteChange } = createMemoryBackend();
+    const storage = new StorageManager(backend);
+    const bus = new EventBus();
+    const { ui, panels } = createMockUi();
+    const setStaleLock = vi.fn();
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+      setStaleLock,
+    };
+
+    window.history.replaceState({}, '', '/prompts/prompt_alpha_01');
+    mountChatDom({ turns: 52, headerTokens: '38,000 tokens' });
+
+    // Scenario A: Tab A is already open at 52 turns, then Tab B writes 56 turns
+    const managerA = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    managerA.register(staleTabGuardPlugin);
+    await managerA.boot();
+
+    expect(panels.has('stale-tab-guard:shield')).toBe(false);
+
+    emitRemoteChange(STORAGE_KEYS.dataKey('stale-tab-guard', 'revisions'), {
+      prompt_alpha_01: {
+        chatId: 'prompt_alpha_01',
+        revision: 4,
+        turnCount: 56,
+        tokenCount: 45_000,
+        lastWrittenAt: Date.now(),
+        lastWriterTabId: 'tab_b_remote',
+      },
+    });
+
+    expect(panels.has('stale-tab-guard:shield')).toBe(true);
+    expect(panels.get('stale-tab-guard:shield')?.textContent).toContain('Updated in another tab');
+    expect(setStaleLock).toHaveBeenLastCalledWith('prompt_alpha_01', true);
+
+    await managerA.disposeAll();
+
+    // Scenario B: Fresh Tab C opens moments (10s) after Tab B wrote 56 turns, seeing only 52 turns
+    sessionStorage.clear();
+    setStaleLock.mockClear();
+    const managerC = new PluginManager({ bus: new EventBus(), bridge, storage, ui, adapter: aistudioAdapter });
+    managerC.register(staleTabGuardPlugin);
+    await managerC.boot();
+
+    expect(panels.has('stale-tab-guard:shield')).toBe(true);
+    expect(setStaleLock).toHaveBeenLastCalledWith('prompt_alpha_01', true);
+
+    await managerC.disposeAll();
+  });
+
+  it('persists re-baseline on Unlock Anyway so refreshing afterward stays unlocked', async () => {
+    const { backend, emitRemoteChange } = createMemoryBackend();
+    const storage = new StorageManager(backend);
+    const bus = new EventBus();
+    const { ui, panels } = createMockUi();
+    const setStaleLock = vi.fn();
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+      setStaleLock,
+    };
+
+    window.history.replaceState({}, '', '/prompts/prompt_alpha_01');
+    mountChatDom({ turns: 52, headerTokens: '39,500 tokens' });
+
+    const manager1 = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager1.register(staleTabGuardPlugin);
+    await manager1.boot();
+
+    // Remote tab writes 56 turns -> locks this tab
+    emitRemoteChange(STORAGE_KEYS.dataKey('stale-tab-guard', 'revisions'), {
+      prompt_alpha_01: {
+        chatId: 'prompt_alpha_01',
+        revision: 6,
+        turnCount: 56,
+        tokenCount: 44_000,
+        lastWrittenAt: Date.now() - 5_000,
+        lastWriterTabId: 'tab_b_remote',
+      },
+    });
+    expect(panels.has('stale-tab-guard:shield')).toBe(true);
+
+    // 2-step Unlock Anyway -> Confirm Unlock
+    const shield = panels.get('stale-tab-guard:shield');
+    shield?.querySelector<HTMLButtonElement>('[data-aispp-stg-action="unlock-anyway"]')?.click();
+    shield?.querySelector<HTMLButtonElement>('[data-aispp-stg-action="confirm-unlock"]')?.click();
+
+    expect(panels.has('stale-tab-guard:shield')).toBe(false);
+    expect(setStaleLock).toHaveBeenLastCalledWith(null, false);
+
+    // Allow async storage re-baseline to flush
+    await new Promise((r) => setTimeout(r, 10));
+
+    const stored = await storage.get<RevisionMap>(
+      STORAGE_KEYS.dataKey('stale-tab-guard', 'revisions'),
+      {}
+    );
+    expect(stored.prompt_alpha_01.turnCount).toBe(52);
+    expect(stored.prompt_alpha_01.tokenCount).toBe(39_500);
+    expect(stored.prompt_alpha_01.lastWriterTabId).toBe(sessionStorage.getItem(TAB_ID_STORAGE_KEY));
+
+    await manager1.disposeAll();
+
+    // Simulate page refresh (same tab or even new tab) -> stays unlocked!
+    sessionStorage.clear();
+    setStaleLock.mockClear();
+    const manager2 = new PluginManager({ bus: new EventBus(), bridge, storage, ui, adapter: aistudioAdapter });
+    manager2.register(staleTabGuardPlugin);
+    await manager2.boot();
+
+    expect(panels.has('stale-tab-guard:shield')).toBe(false);
+    expect(setStaleLock).not.toHaveBeenCalledWith('prompt_alpha_01', true);
+
+    await manager2.disposeAll();
   });
 });

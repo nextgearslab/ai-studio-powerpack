@@ -1,8 +1,14 @@
 import type { PluginContext, PowerpackPlugin } from '../../core/types';
 import {
   DEFAULT_MAX_REVISION_ENTRIES,
+  consumeReloadBypass,
+  createTabId,
   evaluateStaleStatus,
+  getOrCreateSessionTabId,
+  rebaselineRevision,
   recordMutation,
+  regenerateSessionTabId,
+  writeReloadBypass,
   type LocalBaseline,
   type RevisionMap,
   type StaleEvaluation,
@@ -17,6 +23,7 @@ export interface StaleTabGuardSettings extends Record<string, unknown> {
 interface PresenceMessage {
   type: 'hello' | 'here' | 'bye';
   tabId: string;
+  instanceId?: string;
   chatId: string | null;
 }
 
@@ -25,20 +32,13 @@ const PRESENCE_CHANNEL = 'aispp-stale-tab-guard';
 const SETTLE_GRACE_MS = 2500;
 const DOM_OBSERVE_DEBOUNCE_MS = 300;
 
-function createTabId(): string {
-  try {
-    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-      return crypto.randomUUID();
-    }
-  } catch {
-    // fallback below
-  }
-  return `tab-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
 function normalizeRevisionMap(raw: unknown): RevisionMap {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   return raw as RevisionMap;
+}
+
+export interface StaleTabGuardControllerOptions {
+  reloadPage?: () => void;
 }
 
 export class StaleTabGuardController {
@@ -49,14 +49,22 @@ export class StaleTabGuardController {
   };
   private guardUi: StaleTabGuardUi | null = null;
   private presenceChannel: BroadcastChannel | null = null;
+  private readonly reloadPage: () => void;
 
   private myTabId = '';
+  private instanceId = '';
   private currentChatId: string | null = null;
   private routeEnteredAt = 0;
   private routeGeneration = 0;
   private localBaseline: LocalBaseline | null = null;
   private lastObservedTurnCount = 0;
   private revisionsCache: RevisionMap = {};
+
+  private isFreshRouteLoad = false;
+  private reloadBypassForChatId: string | null = null;
+  private reloadBypassBaselineRevision = -1;
+  private freshLoadSettleTimerId = -1;
+  private rebaselineInFlight = false;
 
   private isLocked = false;
   private blockedNetCount = 0;
@@ -69,9 +77,14 @@ export class StaleTabGuardController {
   private duplicateDismissedForChatId: string | null = null;
   private domCheckTimerId = -1;
 
+  constructor(opts: StaleTabGuardControllerOptions = {}) {
+    this.reloadPage = opts.reloadPage ?? (() => window.location.reload());
+  }
+
   async init(ctx: PluginContext<StaleTabGuardSettings>): Promise<void> {
     this.ctx = ctx;
-    this.myTabId = createTabId();
+    this.myTabId = getOrCreateSessionTabId();
+    this.instanceId = createTabId();
     this.settings = await ctx.storage.getSettings();
     this.revisionsCache = normalizeRevisionMap(
       await ctx.storage.getData<RevisionMap>(REVISIONS_KEY, {})
@@ -82,7 +95,7 @@ export class StaleTabGuardController {
       timers: ctx.timers,
       handlers: {
         onReload: () => {
-          window.location.reload();
+          this.handleReloadLatest();
         },
         onConfirmUnlock: () => {
           this.handleUserConfirmedUnlock();
@@ -110,7 +123,12 @@ export class StaleTabGuardController {
 
   dispose(): void {
     if (this.currentChatId) {
-      this.postPresence({ type: 'bye', tabId: this.myTabId, chatId: this.currentChatId });
+      this.postPresence({
+        type: 'bye',
+        tabId: this.myTabId,
+        instanceId: this.instanceId,
+        chatId: this.currentChatId,
+      });
     }
     if (this.presenceChannel) {
       try {
@@ -125,6 +143,10 @@ export class StaleTabGuardController {
       this.ctx.timers.clearTimeout(this.domCheckTimerId);
       this.domCheckTimerId = -1;
     }
+    if (this.ctx && this.freshLoadSettleTimerId !== -1) {
+      this.ctx.timers.clearTimeout(this.freshLoadSettleTimerId);
+      this.freshLoadSettleTimerId = -1;
+    }
 
     this.setFirewallLockRaw(null, false);
     this.guardUi?.dispose();
@@ -135,6 +157,11 @@ export class StaleTabGuardController {
     this.localBaseline = null;
     this.lastObservedTurnCount = 0;
     this.revisionsCache = {};
+    this.isFreshRouteLoad = false;
+    this.reloadBypassForChatId = null;
+    this.reloadBypassBaselineRevision = -1;
+    this.rebaselineInFlight = false;
+    this.instanceId = '';
     this.isLocked = false;
     this.blockedNetCount = 0;
     this.lastEvaluation = null;
@@ -157,7 +184,7 @@ export class StaleTabGuardController {
     // Cross-tab revision updates trigger immediate stale evaluation
     ctx.storage.onDataChange<RevisionMap>(REVISIONS_KEY, (next) => {
       this.revisionsCache = normalizeRevisionMap(next);
-      this.evaluateWithRevisions(this.revisionsCache);
+      void this.evaluateWithRevisions(this.revisionsCache);
     });
 
     // Outbound write blocked by MAIN-world firewall
@@ -192,9 +219,15 @@ export class StaleTabGuardController {
     // bfcache restore: NEVER reset localBaseline; re-evaluate immediately against storage
     ctx.timers.addEventListener(window, 'pageshow', (e) => {
       if (e.persisted) {
+        this.isFreshRouteLoad = false;
         void this.reevaluateFromStorage();
         if (this.currentChatId) {
-          this.postPresence({ type: 'hello', tabId: this.myTabId, chatId: this.currentChatId });
+          this.postPresence({
+            type: 'hello',
+            tabId: this.myTabId,
+            instanceId: this.instanceId,
+            chatId: this.currentChatId,
+          });
         }
       }
     });
@@ -203,7 +236,12 @@ export class StaleTabGuardController {
       if (document.visibilityState === 'visible') {
         void this.reevaluateFromStorage();
         if (this.currentChatId) {
-          this.postPresence({ type: 'hello', tabId: this.myTabId, chatId: this.currentChatId });
+          this.postPresence({
+            type: 'hello',
+            tabId: this.myTabId,
+            instanceId: this.instanceId,
+            chatId: this.currentChatId,
+          });
         }
       }
     });
@@ -211,13 +249,23 @@ export class StaleTabGuardController {
     ctx.timers.addEventListener(window, 'focus', () => {
       void this.reevaluateFromStorage();
       if (this.currentChatId) {
-        this.postPresence({ type: 'hello', tabId: this.myTabId, chatId: this.currentChatId });
+        this.postPresence({
+          type: 'hello',
+          tabId: this.myTabId,
+          instanceId: this.instanceId,
+          chatId: this.currentChatId,
+        });
       }
     });
 
     const sendBye = () => {
       if (this.currentChatId) {
-        this.postPresence({ type: 'bye', tabId: this.myTabId, chatId: this.currentChatId });
+        this.postPresence({
+          type: 'bye',
+          tabId: this.myTabId,
+          instanceId: this.instanceId,
+          chatId: this.currentChatId,
+        });
       }
     };
     ctx.timers.addEventListener(window, 'beforeunload', sendBye);
@@ -313,14 +361,14 @@ export class StaleTabGuardController {
       if (this.localBaseline && domTurns > this.localBaseline.turnCount) {
         this.localBaseline.turnCount = domTurns;
       }
-      // Once turns finish hydrating, re-evaluate in case another tab has more turns
+      // Once turns finish hydrating, re-evaluate (or re-baseline if reload bypass / old watermark)
       if (domTurns > 0) {
-        this.evaluateWithRevisions(this.revisionsCache);
+        void this.evaluateWithRevisions(this.revisionsCache);
       }
       return;
     }
 
-    if (!this.isLocked && domTurns > this.lastObservedTurnCount) {
+    if (!this.isLocked && domTurns > 0 && domTurns !== this.lastObservedTurnCount) {
       this.lastObservedTurnCount = domTurns;
       void this.commitLocalMutation();
     }
@@ -332,12 +380,26 @@ export class StaleTabGuardController {
 
     const prevChatId = this.currentChatId;
     if (prevChatId && prevChatId !== nextChatId) {
-      this.postPresence({ type: 'bye', tabId: this.myTabId, chatId: prevChatId });
+      this.postPresence({
+        type: 'bye',
+        tabId: this.myTabId,
+        instanceId: this.instanceId,
+        chatId: prevChatId,
+      });
+    }
+
+    if (this.freshLoadSettleTimerId !== -1) {
+      ctx.timers.clearTimeout(this.freshLoadSettleTimerId);
+      this.freshLoadSettleTimerId = -1;
     }
 
     const gen = ++this.routeGeneration;
     this.currentChatId = nextChatId;
     this.routeEnteredAt = Date.now();
+    this.isFreshRouteLoad = Boolean(nextChatId);
+    this.reloadBypassForChatId = null;
+    this.reloadBypassBaselineRevision = -1;
+    this.rebaselineInFlight = false;
     this.isLocked = false;
     this.blockedNetCount = 0;
     this.lastEvaluation = null;
@@ -353,7 +415,12 @@ export class StaleTabGuardController {
 
     if (!nextChatId) return;
 
-    this.postPresence({ type: 'hello', tabId: this.myTabId, chatId: nextChatId });
+    this.postPresence({
+      type: 'hello',
+      tabId: this.myTabId,
+      instanceId: this.instanceId,
+      chatId: nextChatId,
+    });
 
     const freshMap = normalizeRevisionMap(
       await ctx.storage.getData<RevisionMap>(REVISIONS_KEY, {})
@@ -371,7 +438,74 @@ export class StaleTabGuardController {
     };
     this.lastObservedTurnCount = domTurns;
 
+    const hasReloadBypass = consumeReloadBypass(nextChatId);
+    if (hasReloadBypass) {
+      this.reloadBypassForChatId = nextChatId;
+      this.reloadBypassBaselineRevision = stored?.revision ?? 0;
+      this.setFirewallLockRaw(null, false);
+
+      if (domTurns > 0) {
+        await this.rebaselineCurrentChat(domTurns);
+        if (!this.ctx || gen !== this.routeGeneration || this.currentChatId !== nextChatId) {
+          return;
+        }
+        this.reloadBypassForChatId = null;
+        this.reloadBypassBaselineRevision = -1;
+        this.isFreshRouteLoad = false;
+      } else {
+        this.scheduleFreshLoadSettle(nextChatId, gen);
+      }
+    } else if (domTurns > 0) {
+      await this.evaluateWithRevisions(this.revisionsCache);
+      if (!this.ctx || gen !== this.routeGeneration || this.currentChatId !== nextChatId) {
+        return;
+      }
+      this.isFreshRouteLoad = false;
+    } else {
+      this.scheduleFreshLoadSettle(nextChatId, gen);
+    }
+
     this.syncDuplicateStrip();
+  }
+
+  private scheduleFreshLoadSettle(chatId: string, gen: number): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    if (this.freshLoadSettleTimerId !== -1) {
+      ctx.timers.clearTimeout(this.freshLoadSettleTimerId);
+    }
+    this.freshLoadSettleTimerId = ctx.timers.setTimeout(() => {
+      this.freshLoadSettleTimerId = -1;
+      if (!this.ctx || gen !== this.routeGeneration || this.currentChatId !== chatId) return;
+      const domTurns = this.ctx.adapter.selectors.getChatTurnCount();
+      if (this.reloadBypassForChatId === chatId) {
+        const currentStored = this.revisionsCache[chatId];
+        if (
+          !this.isLocked &&
+          (!currentStored ||
+            currentStored.lastWriterTabId === this.myTabId ||
+            currentStored.revision <= this.reloadBypassBaselineRevision)
+        ) {
+          void this.rebaselineCurrentChat(domTurns).finally(() => {
+            if (gen === this.routeGeneration && this.currentChatId === chatId) {
+              this.reloadBypassForChatId = null;
+              this.reloadBypassBaselineRevision = -1;
+              this.isFreshRouteLoad = false;
+            }
+          });
+          return;
+        }
+        this.reloadBypassForChatId = null;
+        this.reloadBypassBaselineRevision = -1;
+        this.isFreshRouteLoad = false;
+        return;
+      }
+      void this.evaluateWithRevisions(this.revisionsCache).finally(() => {
+        if (gen === this.routeGeneration && this.currentChatId === chatId) {
+          this.isFreshRouteLoad = false;
+        }
+      });
+    }, SETTLE_GRACE_MS);
   }
 
   private async reevaluateFromStorage(): Promise<void> {
@@ -386,10 +520,10 @@ export class StaleTabGuardController {
     if (!this.ctx || gen !== this.routeGeneration || this.currentChatId !== chatId) return;
 
     this.revisionsCache = freshMap;
-    this.evaluateWithRevisions(freshMap);
+    await this.evaluateWithRevisions(freshMap);
   }
 
-  private evaluateWithRevisions(map: RevisionMap): void {
+  private async evaluateWithRevisions(map: RevisionMap): Promise<void> {
     const ctx = this.ctx;
     if (!ctx || !this.currentChatId) return;
 
@@ -397,14 +531,41 @@ export class StaleTabGuardController {
     const stored = map[chatId];
     const domTurns = ctx.adapter.selectors.getChatTurnCount();
 
+    if (
+      this.reloadBypassForChatId === chatId &&
+      (!stored || stored.revision <= this.reloadBypassBaselineRevision)
+    ) {
+      if (domTurns > 0) {
+        await this.rebaselineCurrentChat(domTurns);
+      }
+      return;
+    }
+
+    const hasActivePeerTab = (this.peerTabsByChat.get(chatId)?.size ?? 0) > 0;
     const evalResult = evaluateStaleStatus({
       stored,
       localBaseline: this.localBaseline,
       currentDomTurnCount: domTurns,
       myTabId: this.myTabId,
+      isFreshLoad: this.isFreshRouteLoad,
+      hasActivePeerTab,
     });
 
     if (!evalResult.isStale) {
+      if (
+        this.isLocked &&
+        this.isFreshRouteLoad &&
+        this.lastEvaluation?.reason === 'more-turns-remotely'
+      ) {
+        this.isLocked = false;
+        this.lastEvaluation = null;
+        this.guardUi?.hideLock();
+        this.syncFirewallLock();
+        this.syncDuplicateStrip();
+      }
+      if (evalResult.shouldRebaseline && domTurns > 0) {
+        await this.rebaselineCurrentChat(domTurns);
+      }
       return;
     }
 
@@ -429,6 +590,7 @@ export class StaleTabGuardController {
         currentDomTurnCount: domTurns,
         blockedNetCount: this.blockedNetCount,
         unsentPromptText: ctx.adapter.selectors.getUnsentPromptText(),
+        myTabId: this.myTabId,
       },
       { preservePeek: wasAlreadyLocked }
     );
@@ -477,19 +639,86 @@ export class StaleTabGuardController {
       this.revisionsCache = normalizeRevisionMap(updatedMap);
       this.localBaseline = {
         revision: writtenRecordRevision,
-        turnCount: Math.max(this.localBaseline?.turnCount ?? 0, writtenTurnCount),
+        turnCount: writtenTurnCount,
       };
-      this.lastObservedTurnCount = Math.max(this.lastObservedTurnCount, writtenTurnCount);
+      this.lastObservedTurnCount = writtenTurnCount;
     } catch (err) {
       ctx.logger.warn('Failed to record chat revision:', err);
     }
   }
 
+  private async rebaselineCurrentChat(turnCount: number): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx || !this.currentChatId || this.rebaselineInFlight) return;
+
+    const chatId = this.currentChatId;
+    const gen = this.routeGeneration;
+    const normalizedTurns = Math.max(0, Math.floor(Number(turnCount) || 0));
+    const tokenCount = ctx.adapter.selectors.getHeaderTokenCount();
+    const title = ctx.adapter.selectors.getCurrentChatTitle();
+
+    this.rebaselineInFlight = true;
+    try {
+      let writtenRecordRevision = 0;
+      let writtenTurnCount = normalizedTurns;
+
+      const updatedMap = await ctx.storage.mutateData<RevisionMap>(
+        REVISIONS_KEY,
+        {},
+        (currentRaw) => {
+          const current = normalizeRevisionMap(currentRaw);
+          const { map, record } = rebaselineRevision(
+            current,
+            {
+              chatId,
+              tabId: this.myTabId,
+              turnCount: normalizedTurns,
+              tokenCount,
+              title,
+            },
+            DEFAULT_MAX_REVISION_ENTRIES
+          );
+          writtenRecordRevision = record.revision;
+          writtenTurnCount = record.turnCount;
+          return map;
+        }
+      );
+
+      if (!this.ctx || gen !== this.routeGeneration || this.currentChatId !== chatId) {
+        return;
+      }
+
+      this.revisionsCache = normalizeRevisionMap(updatedMap);
+      this.localBaseline = {
+        revision: writtenRecordRevision,
+        turnCount: writtenTurnCount,
+      };
+      this.lastObservedTurnCount = writtenTurnCount;
+      if (this.unlockedByUserForChatId === chatId) {
+        this.unlockedAtRevision = Math.max(this.unlockedAtRevision, writtenRecordRevision);
+      }
+    } catch (err) {
+      ctx.logger.warn('Failed to re-baseline chat revision:', err);
+    } finally {
+      this.rebaselineInFlight = false;
+    }
+  }
+
+  private handleReloadLatest(): void {
+    if (this.currentChatId) {
+      writeReloadBypass(this.currentChatId);
+    }
+    this.setFirewallLockRaw(null, false);
+    this.reloadPage();
+  }
+
   private handleUserConfirmedUnlock(): void {
     const chatId = this.currentChatId;
     const storedRev = this.lastEvaluation?.stored?.revision ?? 0;
+    const domTurns = this.ctx?.adapter.selectors.getChatTurnCount() ?? 0;
 
     this.isLocked = false;
+    this.isFreshRouteLoad = false;
     this.unlockedByUserForChatId = chatId;
     this.unlockedAtRevision = storedRev;
     this.blockedNetCount = 0;
@@ -502,6 +731,10 @@ export class StaleTabGuardController {
       'Stale Tab Guard unlocked for this tab. Be careful not to overwrite newer chat history.',
       { level: 'warn', durationMs: 5000 }
     );
+
+    if (chatId) {
+      void this.rebaselineCurrentChat(domTurns);
+    }
   }
 
   private syncFirewallLock(): void {
@@ -542,7 +775,27 @@ export class StaleTabGuardController {
       ch.addEventListener('message', (event: MessageEvent) => {
         const msg = event.data as Partial<PresenceMessage> | null;
         if (!msg || typeof msg !== 'object' || typeof msg.tabId !== 'string') return;
-        if (msg.tabId === this.myTabId) return;
+        if (msg.tabId === this.myTabId) {
+          // Detect cloned sessionStorage tabId (e.g. browser Duplicate Tab)
+          if (
+            typeof msg.instanceId === 'string' &&
+            msg.instanceId.length > 0 &&
+            msg.instanceId !== this.instanceId &&
+            (msg.type === 'hello' || msg.type === 'here')
+          ) {
+            this.myTabId = regenerateSessionTabId();
+            if (this.currentChatId) {
+              this.postPresence({
+                type: 'hello',
+                tabId: this.myTabId,
+                instanceId: this.instanceId,
+                chatId: this.currentChatId,
+              });
+            }
+          } else {
+            return;
+          }
+        }
 
         if (msg.type === 'bye') {
           this.removePeerTab(msg.tabId);
@@ -564,6 +817,7 @@ export class StaleTabGuardController {
               this.postPresence({
                 type: 'here',
                 tabId: this.myTabId,
+                instanceId: this.instanceId,
                 chatId: this.currentChatId,
               });
             }
