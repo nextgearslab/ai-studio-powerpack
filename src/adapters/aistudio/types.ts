@@ -215,6 +215,25 @@ export interface SidebarPinnedCallbacks {
   onToggleCollapsed?: (nextCollapsed: boolean) => void;
 }
 
+export interface SidebarRecentItem {
+  promptId: string;
+  title: string;
+  href: string;
+  ageText: string;
+  chainCount: number;
+  chainRootId: string | null;
+  isActive: boolean;
+  /** True only when the user is currently viewing `promptId` directly (for safe no-op click). */
+  isTargetActive: boolean;
+  isPinned: boolean;
+}
+
+export interface SidebarHistoryRecentsCallbacks {
+  expanded: boolean;
+  onToggleExpanded: (nextExpanded: boolean) => void;
+  onLineagePillClick?: (item: SidebarRecentItem, buttonEl: HTMLButtonElement) => void;
+}
+
 export interface SetSystemInstructionsOptions {
   /** When true, aborts without writing if the System Instructions textarea already has non-whitespace text. */
   onlyIfEmpty?: boolean;
@@ -363,6 +382,8 @@ export interface AiStudioSelectors {
   isRunSettingsInteraction(target: EventTarget | null): boolean;
   findLeftSidebar(): HTMLElement | null;
   isLeftSidebarExpanded(sidebar?: HTMLElement | null): boolean;
+  isLeftSidebarCollapsed(sidebar?: HTMLElement | null): boolean;
+  findSidebarHistoryNavItem(sidebar?: HTMLElement | null): HTMLElement | null;
   getSidebarItemCandidates(sidebar: HTMLElement): HTMLElement[];
   getCleanSidebarLabel(el: HTMLElement): string;
   isAlreadyNativeLink(el: HTMLElement): boolean;
@@ -423,6 +444,11 @@ export interface AiStudioActions {
     callbacks?: (() => void) | SidebarPinnedCallbacks
   ): boolean;
   removeSidebarPinnedSection(): void;
+  mountSidebarHistoryRecents(
+    items: readonly SidebarRecentItem[],
+    callbacks: SidebarHistoryRecentsCallbacks
+  ): boolean;
+  removeSidebarHistoryRecents(): void;
   replacePromptRange(
     textarea: HTMLTextAreaElement,
     start: number,

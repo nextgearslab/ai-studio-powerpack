@@ -36,6 +36,8 @@ export const TOOL_LABELS = [
 ] as const;
 
 export const OVERLAY_LINK_CLASS = 'ais-real-link-overlay';
+export const SIDEBAR_RECENTS_ATTR = 'data-aispp-sidebar-recents';
+export const SIDEBAR_HISTORY_TOGGLE_ATTR = 'data-aispp-history-toggle';
 
 function isOwnUiNode(node: EventTarget | null): boolean {
   if (!(node instanceof Element)) return false;
@@ -594,23 +596,71 @@ export function isLeftSidebarExpanded(sidebar?: HTMLElement | null): boolean {
   return rect.width >= 150;
 }
 
+export function isLeftSidebarCollapsed(sidebar?: HTMLElement | null): boolean {
+  return !isLeftSidebarExpanded(sidebar);
+}
+
+/**
+ * Locates the native `History` sidebar navigation item (returning its canonical row element)
+ * inside AI Studio's left navigation sidebar, excluding Powerpack-injected UI nodes.
+ */
+export function findSidebarHistoryNavItem(sidebar?: HTMLElement | null): HTMLElement | null {
+  const target = sidebar ?? findLeftSidebar();
+  if (!target) return null;
+
+  const isPowerpackNode = (el: Element): boolean =>
+    isOwnUiNode(el) ||
+    el.classList.contains(OVERLAY_LINK_CLASS) ||
+    el.hasAttribute(SIDEBAR_HISTORY_TOGGLE_ATTR) ||
+    Boolean(
+      el.closest(`[data-aispp-sidebar-pins="1"], [${SIDEBAR_RECENTS_ATTR}="1"]`)
+    );
+
+  const promoteToRow = (el: HTMLElement): HTMLElement => {
+    const row = el.closest<HTMLElement>('li, ms-nav-item, .nav-item');
+    if (row && target.contains(row) && !isPowerpackNode(row)) {
+      return row;
+    }
+    return el;
+  };
+
+  const candidates = Array.from(
+    target.querySelectorAll<HTMLElement>(
+      'a, button, [role="button"], [role="menuitem"], [role="link"], li, ms-nav-item, .nav-item'
+    )
+  ).filter((el) => !isPowerpackNode(el));
+
+  for (const el of candidates) {
+    if (getCleanSidebarLabel(el) === 'history') {
+      return promoteToRow(el);
+    }
+  }
+
+  // Fallback: match by native library link / routerlink attribute if label text differs
+  const libraryLink = target.querySelector<HTMLElement>(
+    'a[href="/library"], a[href$="/library"], a[href="/app/library"], [routerlink="/library"], [ng-reflect-router-link="/library"]'
+  );
+  if (libraryLink && !isPowerpackNode(libraryLink)) {
+    return promoteToRow(libraryLink);
+  }
+
+  return null;
+}
+
 export function findSidebarPinsAnchor(
   sidebar?: HTMLElement | null
 ): { container: HTMLElement; insertBefore: HTMLElement | null } | null {
   const target = sidebar ?? findLeftSidebar();
   if (!target || !isLeftSidebarExpanded(target)) return null;
 
+  const historyRow = findSidebarHistoryNavItem(target);
+  if (historyRow && historyRow.parentElement && target.contains(historyRow.parentElement)) {
+    return { container: historyRow.parentElement, insertBefore: historyRow };
+  }
+
   const candidates = getSidebarItemCandidates(target);
   const findNavItem = (labelMatch: string): HTMLElement | null =>
     candidates.find((el) => getCleanSidebarLabel(el) === labelMatch) ?? null;
-
-  const historyEl = findNavItem('history');
-  if (historyEl) {
-    const row = historyEl.closest<HTMLElement>('li, ms-nav-item, .nav-item, a, button') ?? historyEl;
-    if (row.parentElement && target.contains(row.parentElement)) {
-      return { container: row.parentElement, insertBefore: row };
-    }
-  }
 
   const playgroundEl = findNavItem('playground');
   if (playgroundEl) {
@@ -630,7 +680,12 @@ export function getSidebarItemCandidates(sidebar: HTMLElement): HTMLElement[] {
     sidebar.querySelectorAll<HTMLElement>(
       'button, [role="button"], [role="menuitem"], [role="link"], a:not([href]), li'
     )
-  ).filter((el) => !el.closest('[data-aispp-sidebar-pins="1"]'));
+  ).filter(
+    (el) =>
+      !isOwnUiNode(el) &&
+      !el.hasAttribute(SIDEBAR_HISTORY_TOGGLE_ATTR) &&
+      !el.closest(`[data-aispp-sidebar-pins="1"], [${SIDEBAR_RECENTS_ATTR}="1"]`)
+  );
 }
 
 export function getCleanSidebarLabel(el: HTMLElement): string {
@@ -647,7 +702,14 @@ export function getCleanSidebarLabel(el: HTMLElement): string {
     const elem = node as Element;
     const tag = elem.tagName;
     if (tag === 'MAT-ICON' || tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT') return;
-    if (elem.classList.contains(OVERLAY_LINK_CLASS)) return;
+    if (
+      elem.classList.contains(OVERLAY_LINK_CLASS) ||
+      elem.getAttribute('data-aispp-root') === '1' ||
+      elem.hasAttribute(SIDEBAR_HISTORY_TOGGLE_ATTR) ||
+      elem.hasAttribute(SIDEBAR_RECENTS_ATTR)
+    ) {
+      return;
+    }
 
     const cls = typeof elem.className === 'string' ? elem.className : '';
     if (
@@ -3092,6 +3154,8 @@ export const aistudioSelectors: AiStudioSelectors = {
   isRunSettingsInteraction,
   findLeftSidebar,
   isLeftSidebarExpanded,
+  isLeftSidebarCollapsed,
+  findSidebarHistoryNavItem,
   getSidebarItemCandidates,
   getCleanSidebarLabel,
   isAlreadyNativeLink,

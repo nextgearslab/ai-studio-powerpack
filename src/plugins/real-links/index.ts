@@ -1,8 +1,14 @@
 import { OVERLAY_LINK_CLASS } from '../../adapters/aistudio/selectors';
-import type { SidebarPinnedItem } from '../../adapters/aistudio/types';
-import type { PinsToggleEvent, PluginContext, PowerpackPlugin } from '../../core/types';
+import type { SidebarPinnedItem, SidebarRecentItem } from '../../adapters/aistudio/types';
+import type {
+  PinsToggleEvent,
+  PluginContext,
+  PowerpackPlugin,
+  UsageTurnRecordedEvent,
+} from '../../core/types';
 import type { SavedRunConfig } from '../config-save';
 import { normalizeChatStatsMap, type ChatStatsMap } from '../handoff-workflow/chat-stats';
+import { parseNativeLibraryUpdatedDate } from '../handoff-workflow/history-logic';
 import { normalizeLineageStore, type LineageStore } from '../handoff-workflow/lineage';
 import {
   HANDOFF_CHAT_STATS_KEY,
@@ -30,10 +36,26 @@ import {
   type PinnedChat,
 } from './pins';
 import { PinsManagerDialog, REAL_LINKS_PINS_CSS } from './pins-ui';
+import {
+  DEFAULT_RECENT_DROPDOWN_LIMIT,
+  MAX_RECENT_CHATS,
+  RECENTS_DATA_KEY,
+  areRecentChatListsEqual,
+  buildRecentDropdownItems,
+  extractRecentChatsFromChatStats,
+  formatCompactAge,
+  isGenericRecentTitle,
+  isValidRecentPromptId,
+  mergeRecentChats,
+  normalizeRecentChats,
+  upsertRecentChat,
+  type RecentChatEntry,
+} from './recent-chats';
 
 export interface RealLinksSettings extends Record<string, unknown> {
   includeSavedModelOnPlayground: boolean;
   sidebarPinsCollapsed: boolean;
+  sidebarHistoryExpanded: boolean;
   pinSortMode: PinAutoSortMode;
 }
 
@@ -75,20 +97,27 @@ class RealLinksController {
   private settings: RealLinksSettings = {
     includeSavedModelOnPlayground: true,
     sidebarPinsCollapsed: false,
+    sidebarHistoryExpanded: false,
     pinSortMode: 'manual',
   };
   private learnedRoutes: Record<string, string> = {};
   private pins: PinnedChat[] = [];
+  private recents: RecentChatEntry[] = [];
   private lineageStore: LineageStore | null = null;
   private chatStats: ChatStatsMap = {};
   private savedModel: string | null = null;
   private lastClickedSidebarItem: { label: string; ts: number } | null = null;
+  private lastRecordedVisit: { promptId: string; title: string; ts: number } | null = null;
   private scanTimerId = -1;
   private scanRafId = -1;
   private titleSyncTimerIds: number[] = [];
+  private librarySyncTimerIds: number[] = [];
   private learnAbort: AbortController | null = null;
   private pinsDialog: PinsManagerDialog | null = null;
   private registeredPinJumpIds = new Set<string>();
+  private observedSidebarEl: HTMLElement | null = null;
+  private sidebarResizeObserver: ResizeObserver | null = null;
+  private lastSidebarCollapsed: boolean | null = null;
   private readonly modifiedHosts = new Map<HTMLElement, string>();
 
   async init(ctx: PluginContext<RealLinksSettings>): Promise<void> {
@@ -96,6 +125,7 @@ class RealLinksController {
     this.settings = await ctx.storage.getSettings();
     this.learnedRoutes = await ctx.storage.getData<Record<string, string>>(ROUTES_DATA_KEY, {});
     this.pins = normalizePinnedChats(await ctx.storage.getData<unknown>(PINS_DATA_KEY, []));
+    this.recents = normalizeRecentChats(await ctx.storage.getData<unknown>(RECENTS_DATA_KEY, []));
     const initialLineage = await ctx.storage.readExternalData<LineageStore | null>(
       HANDOFF_PLUGIN_ID,
       HANDOFF_LINEAGE_KEY,
@@ -108,6 +138,7 @@ class RealLinksController {
       null
     );
     this.chatStats = initialChatStats ? normalizeChatStatsMap(initialChatStats) : {};
+    await this.bootstrapRecentsFromChatStats();
     this.learnAbort = ctx.timers.createAbortController();
 
     const configData = await ctx.storage.readExternalData<SavedRunConfig | null>(
@@ -154,6 +185,10 @@ class RealLinksController {
       void this.onUrlChanged();
     });
 
+    ctx.bus.on('usage:turn-recorded', (ev) => {
+      void this.handleTurnRecorded(ev);
+    });
+
     ctx.bus.on('pins:toggle', (ev) => {
       void this.handleTogglePinEvent(ev);
     });
@@ -163,6 +198,16 @@ class RealLinksController {
     });
 
     ctx.bus.emit('pins:availability', { available: true });
+
+    ctx.storage.onSettingsChange((next) => {
+      this.settings = {
+        ...this.settings,
+        ...next,
+        pinSortMode: normalizePinAutoSortMode(next.pinSortMode),
+      };
+      this.renderSidebarPins();
+      this.renderSidebarHistoryRecents();
+    });
 
     ctx.storage.onDataChange<Record<string, string>>(ROUTES_DATA_KEY, (next) => {
       this.learnedRoutes = next && typeof next === 'object' ? next : {};
@@ -174,6 +219,12 @@ class RealLinksController {
       this.syncPinQuickActions();
       this.pinsDialog?.render();
       this.renderSidebarPins();
+      this.renderSidebarHistoryRecents();
+    });
+
+    ctx.storage.onDataChange<unknown>(RECENTS_DATA_KEY, (next) => {
+      this.recents = normalizeRecentChats(next);
+      this.renderSidebarHistoryRecents();
     });
 
     ctx.storage.onExternalDataChange<LineageStore | null>(
@@ -183,6 +234,7 @@ class RealLinksController {
         this.lineageStore = next ? normalizeLineageStore(next) : null;
         this.syncPinQuickActions();
         this.renderSidebarPins();
+        this.renderSidebarHistoryRecents();
         if (this.pinsDialog?.isOpen()) {
           this.pinsDialog.render();
         }
@@ -220,8 +272,10 @@ class RealLinksController {
         }
       );
       this.renderSidebarPins();
+      this.renderSidebarHistoryRecents();
       this.scanSidebar();
       this.schedulePinTitleSync();
+      this.scheduleLibraryRecentsSync();
       this.ctx.timers.setTimeout(() => this.scanSidebar(), 800);
       this.ctx.timers.setTimeout(() => this.scanSidebar(), 2000);
     };
@@ -240,6 +294,7 @@ class RealLinksController {
     };
     this.syncPinQuickActions();
     this.renderSidebarPins();
+    this.renderSidebarHistoryRecents();
     if (this.pinsDialog?.isOpen()) {
       this.pinsDialog.render();
     }
@@ -256,11 +311,14 @@ class RealLinksController {
       this.scanRafId = -1;
     }
     this.clearPinTitleSyncTimers();
+    this.clearLibrarySyncTimers();
+    this.disconnectSidebarResizeObserver();
     this.learnAbort?.abort();
     this.learnAbort = null;
 
     if (this.ctx) {
       this.ctx.adapter.actions.removeSidebarPinnedSection();
+      this.ctx.adapter.actions.removeSidebarHistoryRecents();
       this.ctx.ui.unregisterQuickAction(QA_PIN_CURRENT_ID);
       this.ctx.ui.unregisterQuickAction(QA_MANAGE_PINS_ID);
       for (const id of this.registeredPinJumpIds) {
@@ -283,6 +341,8 @@ class RealLinksController {
     }
     this.modifiedHosts.clear();
     this.lastClickedSidebarItem = null;
+    this.lastRecordedVisit = null;
+    this.recents = [];
     this.lineageStore = null;
     this.chatStats = {};
     this.ctx = null;
@@ -354,6 +414,241 @@ class RealLinksController {
     this.chatStats = rawStats ? normalizeChatStatsMap(rawStats) : {};
     this.syncPinQuickActions();
     this.renderSidebarPins();
+    this.renderSidebarHistoryRecents();
+  }
+
+  private async bootstrapRecentsFromChatStats(): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const extracted = extractRecentChatsFromChatStats(
+      this.chatStats,
+      this.lineageStore,
+      this.pins,
+      MAX_RECENT_CHATS
+    );
+    if (extracted.length === 0) return;
+
+    const preview = mergeRecentChats(this.recents, extracted, MAX_RECENT_CHATS);
+    if (areRecentChatListsEqual(this.recents, preview)) return;
+
+    const saved = await ctx.storage.mutateData<RecentChatEntry[]>(RECENTS_DATA_KEY, [], (cur) =>
+      mergeRecentChats(normalizeRecentChats(cur), extracted, MAX_RECENT_CHATS)
+    );
+    if (this.ctx === ctx) {
+      this.recents = normalizeRecentChats(saved);
+    }
+  }
+
+  private async upsertRecentEntry(
+    entry: { promptId: string; title?: string; updatedAt: number }
+  ): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx || !isValidRecentPromptId(entry.promptId)) return;
+
+    const preview = upsertRecentChat(this.recents, entry, MAX_RECENT_CHATS);
+    if (areRecentChatListsEqual(this.recents, preview)) return;
+
+    const saved = await ctx.storage.mutateData<RecentChatEntry[]>(RECENTS_DATA_KEY, [], (cur) =>
+      upsertRecentChat(normalizeRecentChats(cur), entry, MAX_RECENT_CHATS)
+    );
+    if (this.ctx === ctx) {
+      this.recents = normalizeRecentChats(saved);
+      this.renderSidebarHistoryRecents();
+    }
+  }
+
+  private async handleTurnRecorded(ev: UsageTurnRecordedEvent): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    const routePromptId = ctx.adapter.selectors.getPromptIdFromLocation();
+    const promptId = isValidRecentPromptId(ev.promptId)
+      ? ev.promptId.trim()
+      : routePromptId && isValidRecentPromptId(routePromptId)
+        ? routePromptId
+        : '';
+    if (!promptId) return;
+
+    let title = '';
+    if (routePromptId === promptId) {
+      const candidate =
+        ctx.adapter.selectors.readChatTitleFromDom() ?? ctx.adapter.selectors.getCurrentChatTitle();
+      if (!isGenericRecentTitle(candidate, promptId)) {
+        title = candidate;
+      }
+    }
+
+    const updatedAt =
+      typeof ev.timestamp === 'number' && Number.isFinite(ev.timestamp) && ev.timestamp > 0
+        ? ev.timestamp
+        : Date.now();
+
+    await this.upsertRecentEntry({ promptId, title, updatedAt });
+  }
+
+  private clearLibrarySyncTimers(): void {
+    if (this.ctx) {
+      for (const id of this.librarySyncTimerIds) {
+        this.ctx.timers.clearTimeout(id);
+      }
+    }
+    this.librarySyncTimerIds = [];
+  }
+
+  private async syncRecentsFromLibraryDom(): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx || !ctx.adapter.selectors.isLibraryRoute()) return;
+
+    const rows = ctx.adapter.selectors.getLibraryRows();
+    if (rows.length === 0) return;
+
+    const now = Date.now();
+    const incoming: RecentChatEntry[] = [];
+    const maxScan = Math.min(rows.length, MAX_RECENT_CHATS);
+
+    for (let i = 0; i < maxScan; i++) {
+      const row = rows[i];
+      if (!row.promptId || !isValidRecentPromptId(row.promptId)) continue;
+      const parsed = parseNativeLibraryUpdatedDate({
+        updatedTimestampRaw: row.updatedTimestampRaw,
+        updatedText: row.updatedText,
+        now,
+      });
+      let updatedAt = parsed?.resolved.timestampMs ?? 0;
+      if (updatedAt > 0 && parsed?.resolved.isEstimated) {
+        // Preserve AI Studio's top-to-bottom newest-first ordering across identical coarse labels
+        updatedAt = Math.max(1, updatedAt - i);
+      }
+      incoming.push({
+        promptId: row.promptId,
+        title: row.title || '',
+        updatedAt,
+      });
+    }
+
+    if (incoming.length === 0) return;
+
+    const preview = mergeRecentChats(this.recents, incoming, MAX_RECENT_CHATS);
+    if (areRecentChatListsEqual(this.recents, preview)) return;
+
+    const saved = await ctx.storage.mutateData<RecentChatEntry[]>(RECENTS_DATA_KEY, [], (cur) =>
+      mergeRecentChats(normalizeRecentChats(cur), incoming, MAX_RECENT_CHATS)
+    );
+    if (this.ctx === ctx) {
+      this.recents = normalizeRecentChats(saved);
+      this.renderSidebarHistoryRecents();
+    }
+  }
+
+  private scheduleLibraryRecentsSync(): void {
+    const ctx = this.ctx;
+    this.clearLibrarySyncTimers();
+    if (!ctx || !ctx.adapter.selectors.isLibraryRoute()) return;
+
+    void this.syncRecentsFromLibraryDom();
+    this.librarySyncTimerIds.push(ctx.timers.setTimeout(() => void this.syncRecentsFromLibraryDom(), 300));
+    this.librarySyncTimerIds.push(ctx.timers.setTimeout(() => void this.syncRecentsFromLibraryDom(), 1000));
+    this.librarySyncTimerIds.push(ctx.timers.setTimeout(() => void this.syncRecentsFromLibraryDom(), 2200));
+  }
+
+  private async handleToggleSidebarHistoryExpanded(nextExpanded: boolean): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    this.settings = { ...this.settings, sidebarHistoryExpanded: nextExpanded };
+    this.renderSidebarHistoryRecents();
+    const saved = await ctx.storage.setSettings({ sidebarHistoryExpanded: nextExpanded });
+    if (this.ctx === ctx) {
+      this.settings = saved;
+      this.renderSidebarHistoryRecents();
+    }
+  }
+
+  private disconnectSidebarResizeObserver(): void {
+    this.sidebarResizeObserver?.disconnect();
+    this.sidebarResizeObserver = null;
+    this.observedSidebarEl = null;
+    this.lastSidebarCollapsed = null;
+  }
+
+  private ensureSidebarResizeObserver(sidebar: HTMLElement | null): void {
+    if (typeof ResizeObserver === 'undefined') return;
+    if (!sidebar) {
+      this.disconnectSidebarResizeObserver();
+      return;
+    }
+    if (this.observedSidebarEl === sidebar && this.sidebarResizeObserver) {
+      return;
+    }
+    this.disconnectSidebarResizeObserver();
+    this.observedSidebarEl = sidebar;
+    this.lastSidebarCollapsed = this.ctx?.adapter.selectors.isLeftSidebarCollapsed(sidebar) ?? null;
+
+    const ro = new ResizeObserver(() => {
+      if (!this.ctx || !this.observedSidebarEl?.isConnected) return;
+      const collapsed = this.ctx.adapter.selectors.isLeftSidebarCollapsed(this.observedSidebarEl);
+      if (collapsed !== this.lastSidebarCollapsed) {
+        this.lastSidebarCollapsed = collapsed;
+        this.renderSidebarPins();
+        this.renderSidebarHistoryRecents();
+      }
+    });
+    ro.observe(sidebar);
+    this.sidebarResizeObserver = ro;
+  }
+
+  private renderSidebarHistoryRecents(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    const currentChatId = ctx.adapter.selectors.getPromptIdFromLocation();
+    const now = Date.now();
+    const dropdownItems = buildRecentDropdownItems({
+      recents: this.recents,
+      lineage: this.lineageStore,
+      pins: this.pins,
+      activePromptId: currentChatId,
+      limit: DEFAULT_RECENT_DROPDOWN_LIMIT,
+    });
+
+    const sidebarItems: SidebarRecentItem[] = dropdownItems.map((item) => ({
+      promptId: item.promptId,
+      title: item.title,
+      href: item.href,
+      ageText: formatCompactAge(item.updatedAt, now),
+      chainCount: item.chainCount,
+      chainRootId: item.chainRootId,
+      isActive: item.isActive,
+      isTargetActive: Boolean(currentChatId) && currentChatId === item.promptId,
+      isPinned: item.isPinned,
+    }));
+
+    ctx.adapter.actions.mountSidebarHistoryRecents(sidebarItems, {
+      expanded: Boolean(this.settings.sidebarHistoryExpanded),
+      onToggleExpanded: (nextExpanded) => {
+        void this.handleToggleSidebarHistoryExpanded(nextExpanded);
+      },
+      onLineagePillClick: (item, buttonEl) => {
+        const rect = buttonEl.getBoundingClientRect();
+        ctx.bus.emit('lineage:toggle-popover', {
+          promptId: item.promptId,
+          anchorRect: {
+            top: rect.top,
+            left: rect.left,
+            right: rect.right,
+            bottom: rect.bottom,
+            width: rect.width,
+            height: rect.height,
+          },
+          preferredSide: 'right',
+          onStateChange: (open) => {
+            if (buttonEl.isConnected) {
+              buttonEl.setAttribute('aria-expanded', String(open));
+              buttonEl.classList.toggle('is-open', open);
+            }
+          },
+        });
+      },
+    });
   }
 
   private async togglePinCurrentChat(): Promise<void> {
@@ -754,20 +1049,50 @@ class RealLinksController {
     const trySync = async () => {
       if (!this.ctx) return;
       const chatId = this.ctx.adapter.selectors.getPromptIdFromLocation();
-      if (!chatId || !isChatPinned(this.pins, chatId)) return;
-      const domTitle = this.ctx.adapter.selectors.getCurrentChatTitle();
-      const check = syncPinTitle(this.pins, chatId, domTitle);
-      if (!check.changed) return;
+      if (!chatId) return;
 
-      const updated = await this.ctx.storage.mutateData<PinnedChat[]>(PINS_DATA_KEY, [], (cur) => {
-        const res = syncPinTitle(normalizePinnedChats(cur), chatId, domTitle);
-        return res.pins;
-      });
-      this.pins = normalizePinnedChats(updated);
-      this.syncPinQuickActions();
-      this.renderSidebarPins();
-      if (this.pinsDialog?.isOpen()) {
-        this.pinsDialog.render();
+      const domTitle =
+        this.ctx.adapter.selectors.readChatTitleFromDom() ??
+        this.ctx.adapter.selectors.getCurrentChatTitle();
+
+      if (isChatPinned(this.pins, chatId)) {
+        const check = syncPinTitle(this.pins, chatId, domTitle);
+        if (check.changed) {
+          const updated = await this.ctx.storage.mutateData<PinnedChat[]>(
+            PINS_DATA_KEY,
+            [],
+            (cur) => {
+              const res = syncPinTitle(normalizePinnedChats(cur), chatId, domTitle);
+              return res.pins;
+            }
+          );
+          if (this.ctx) {
+            this.pins = normalizePinnedChats(updated);
+            this.syncPinQuickActions();
+            this.renderSidebarPins();
+            if (this.pinsDialog?.isOpen()) {
+              this.pinsDialog.render();
+            }
+          }
+        }
+      }
+
+      if (
+        this.ctx &&
+        isValidRecentPromptId(chatId) &&
+        !isGenericRecentTitle(domTitle, chatId)
+      ) {
+        const now = Date.now();
+        const prev = this.lastRecordedVisit;
+        if (
+          !prev ||
+          prev.promptId !== chatId ||
+          prev.title !== domTitle ||
+          now - prev.ts > 10_000
+        ) {
+          this.lastRecordedVisit = { promptId: chatId, title: domTitle, ts: now };
+          await this.upsertRecentEntry({ promptId: chatId, title: domTitle, updatedAt: now });
+        }
       }
     };
 
@@ -879,8 +1204,10 @@ class RealLinksController {
     }
 
     const sidebar = selectors.findLeftSidebar();
+    this.ensureSidebarResizeObserver(sidebar);
     if (!sidebar) {
       this.renderSidebarPins();
+      this.renderSidebarHistoryRecents();
       return;
     }
 
@@ -916,8 +1243,10 @@ class RealLinksController {
         const label = selectors.getCleanSidebarLabel(el);
         if (!label || IGNORED_LABELS.has(label) || label.length > 40) continue;
 
-        const childInteractive = el.querySelector('button, [role="button"], a[href]');
-        if (childInteractive && childInteractive !== el) continue;
+        const childInteractive = Array.from(
+          el.querySelectorAll('button, [role="button"], a[href]')
+        ).find((child) => child !== el && !child.closest('[data-aispp-root="1"]'));
+        if (childInteractive) continue;
 
         seen.add(el);
 
@@ -955,6 +1284,7 @@ class RealLinksController {
       }
 
       this.renderSidebarPins();
+      this.renderSidebarHistoryRecents();
     });
   }
 
@@ -993,6 +1323,7 @@ class RealLinksController {
       this.pinsDialog.render();
     }
     this.schedulePinTitleSync();
+    this.scheduleLibraryRecentsSync();
     this.scheduleScan();
   }
 }
@@ -1003,18 +1334,20 @@ export const plugin: PowerpackPlugin<RealLinksSettings> = {
   id: 'real-links',
   name: 'Real Sidebar Links',
   description:
-    'Turns sidebar buttons into native <a> overlays and adds lineage-aware pinned chats.',
+    'Turns sidebar buttons into native <a> overlays and adds lineage-aware pinned chats and recent History dropdown.',
   icon: '🔗',
   order: 30,
   dataPortability: 'portable',
   dataKeyPortability: {
     routes: 'portable',
     pins: 'account',
+    recents: 'account',
   },
   defaultEnabled: true,
   defaultSettings: {
     includeSavedModelOnPlayground: true,
     sidebarPinsCollapsed: false,
+    sidebarHistoryExpanded: false,
     pinSortMode: 'manual',
   },
   settingsSchema: [
