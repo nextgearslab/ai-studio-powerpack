@@ -3,9 +3,12 @@ import { clearChildren, h } from '../../core/ui/dom';
 import {
   computeAnalytics,
   computeModelMeterDisplay,
+  computeModelQuotaStateForDay,
+  formatResumedCardSubtitle,
   newBucket,
   recomputeLearnedCapsFromLockouts,
   resolveCapForModel,
+  RESUMED_AFTER_QUOTA_TOOLTIP,
 } from './analytics';
 import {
   buildLockoutMarkdownTable,
@@ -1163,9 +1166,14 @@ export class UsageMeterDashboard {
       for (const m of models) {
         const s = an.todayByModel[m] ?? newBucket();
         const cap = resolveCapForModel(state, settings.plan, m, an.reset.isWeekend);
-        const isLocked = an.lockedToday.has(m);
-        const meter = computeModelMeterDisplay(s, cap, settings.primaryMetric, isLocked);
-        const colors = statusColorsForPct(meter.displayPct, isLocked);
+        const quotaState =
+          an.todayQuotaStateByModel[m] ?? computeModelQuotaStateForDay(state, m, an.today);
+        const lockStatus = quotaState.status;
+        const isLocked = lockStatus === 'locked';
+        const isResumed = lockStatus === 'resumed';
+        const hasActiveLock = isLocked || isResumed;
+        const meter = computeModelMeterDisplay(s, cap, settings.primaryMetric, lockStatus);
+        const colors = statusColorsForPct(meter.displayPct, lockStatus);
 
         const capBadgeClass = cap.source.startsWith('Learned')
           ? 'asum-badge asum-badge-green'
@@ -1177,27 +1185,44 @@ export class UsageMeterDashboard {
           ? useW5
             ? `Locked at ${fmtM(s.w5Tok)} 5x (est. avg ${fmtM(cap.weighted)}) • 0 left until reset`
             : `Locked at ${fmtM(s.rawTok)} raw (est. avg ${fmtM(cap.raw)}) • 0 left until reset`
-          : `Raw: ${fmtM(s.rawTok)} / ${fmtM(cap.raw)} (${meter.rawPct.toFixed(1)}%) • ~${fmtM(meter.remRaw)} left`;
+          : isResumed
+            ? formatResumedCardSubtitle(quotaState, s.rawTok)
+            : `Raw: ${fmtM(s.rawTok)} / ${fmtM(cap.raw)} (${meter.rawPct.toFixed(1)}%) • ~${fmtM(meter.remRaw)} left`;
 
         const subtextRight = isLocked
           ? useW5
             ? `Raw: ${fmtM(s.rawTok)} (est. avg ${fmtM(cap.raw)})`
             : `5x: ${fmtM(s.w5Tok)} (est. avg ${fmtM(cap.weighted)})`
-          : `5x: ${fmtM(s.w5Tok)} / ${fmtM(cap.weighted)} (${meter.w5Pct.toFixed(1)}%)`;
+          : isResumed
+            ? `5x: ${fmtM(s.w5Tok)} (est. avg ${fmtM(cap.weighted)})`
+            : `5x: ${fmtM(s.w5Tok)} / ${fmtM(cap.weighted)} (${meter.w5Pct.toFixed(1)}%)`;
+
+        const cardStateClass = isLocked ? 'locked' : isResumed ? 'resumed' : '';
 
         metersCard.appendChild(
           h(
             'div',
-            { className: `asum-meter-item ${isLocked ? 'locked' : ''}` },
+            { className: `asum-meter-item ${cardStateClass}`.trim() },
             h(
               'div',
               { className: 'asum-flex', style: { justifyContent: 'space-between', marginBottom: '4px' } },
               h(
                 'div',
                 { className: 'asum-flex' },
-                h('strong', { style: { fontSize: '13.5px' } }, (isLocked ? '🔒 ' : '') + m),
+                h('strong', { style: { fontSize: '13.5px' } }, (isLocked ? '🔒 ' : isResumed ? '⚡ ' : '') + m),
                 h('span', { className: capBadgeClass }, cap.source),
-                isLocked ? h('span', { className: 'asum-badge asum-badge-red' }, 'LOCKED TODAY') : null
+                isLocked
+                  ? h('span', { className: 'asum-badge asum-badge-red' }, 'LOCKED TODAY')
+                  : isResumed
+                    ? h(
+                        'span',
+                        {
+                          className: 'asum-badge asum-badge-amber',
+                          title: RESUMED_AFTER_QUOTA_TOOLTIP,
+                        },
+                        'RESUMED AFTER QUOTA'
+                      )
+                    : null
               ),
               h(
                 'div',
@@ -1208,16 +1233,18 @@ export class UsageMeterDashboard {
                     className: 'asum-mono',
                     style: isLocked
                       ? { fontWeight: '600', fontSize: '13px', color: '#f28b82' }
-                      : { fontWeight: '600', fontSize: '13px' },
+                      : isResumed
+                        ? { fontWeight: '600', fontSize: '13px', color: '#fdd663' }
+                        : { fontWeight: '600', fontSize: '13px' },
                   },
-                  isLocked ? '100% · LOCKED' : `${meter.displayPct.toFixed(1)}%`
+                  isLocked ? '100% · LOCKED' : isResumed ? 'RESUMED' : `${meter.displayPct.toFixed(1)}%`
                 ),
-                isLocked
+                hasActiveLock
                   ? h(
                       'button',
                       {
                         type: 'button',
-                        className: 'asum-btn asum-btn-sm asum-btn-danger',
+                        className: `asum-btn asum-btn-sm ${isResumed ? 'asum-btn-amber' : 'asum-btn-danger'}`,
                         title:
                           "Remove today's lockout entry for this model and recalculate its learned cap",
                         onClick: () => this.clearLockoutForToday(m, an.today),

@@ -4,6 +4,17 @@ export type PlanTier = 'FREE' | 'PRO' | 'ULTRA';
 export type PrimaryMetric = 'raw' | 'w5';
 export type TimezoneMode = 'pacific' | 'fixed_pst';
 export type TurnStatus = 'ok' | 'safety_block' | 'crash_5xx' | 'rate_limited' | 'canceled';
+export type ModelLockStatus = 'ok' | 'locked' | 'resumed';
+
+export interface ModelQuotaState {
+  status: ModelLockStatus;
+  quotaHitsToday: number;     // count of 'quota' turns recorded today for this model
+  firstQuotaAt?: number;      // epoch ms of first quota hit today
+  firstQuotaRaw?: number;     // cumulative raw tokens at first quota hit today
+  lastLockAt?: number;        // epoch ms of most recent lock event (quota turn or manual lock)
+  lastQuotaRaw?: number;      // cumulative raw tokens at most recent quota hit today
+  postLockOkCount: number;    // count of 'ok' turns today strictly AFTER lastLockAt
+}
 
 export interface PlanCapConfig {
   raw: number;
@@ -72,6 +83,10 @@ export interface LockoutRecord {
   triggerSource: string;
   reasonText: string;
   ignored: boolean;
+  /** Preserved across same-day lockout updates so first quota hit stays factual without duplicate rows. */
+  firstQuotaAt?: number;
+  firstQuotaRaw?: number;
+  quotaHitCount?: number;
 }
 
 export interface CustomCapEntry {
@@ -133,6 +148,7 @@ export interface AnalyticsSnapshot {
   todayCombined: UsageBucket;
   todayTurns: TurnRecord[];
   lockedToday: Set<string>;
+  todayQuotaStateByModel: Record<string, ModelQuotaState>;
   daily: Record<string, UsageBucket>;
   weekly: Record<string, UsageBucket>;
   byModel: Record<string, UsageBucket>;

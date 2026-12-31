@@ -1,10 +1,12 @@
 import { computeCosts, DEFAULT_PLAN_CAPS, normalizeModel } from './pricing';
-import { getIsoWeek, getPacificParts, getResetCountdown } from './timezone';
+import { fmtM, getIsoWeek, getPacificParts, getResetCountdown } from './timezone';
 import type {
   AnalyticsSnapshot,
   LearnedCapEntry,
   LockoutRecord,
+  ModelLockStatus,
   ModelPricingRate,
+  ModelQuotaState,
   PlanTier,
   ResolvedCap,
   TurnRecord,
@@ -12,6 +14,9 @@ import type {
   UsageMeterSettings,
   UsageMeterState,
 } from './types';
+
+export const RESUMED_AFTER_QUOTA_TOOLTIP =
+  'A turn succeeded after hitting quota today — Google may be throttling or rolling capacity rather than enforcing a hard daily lock.';
 
 export function newBucket(): UsageBucket {
   return {
@@ -87,6 +92,207 @@ export function resolveCapForModel(
   };
 }
 
+export function isQuotaTurn(turn: TurnRecord): boolean {
+  if (turn.status !== 'rate_limited') return false;
+  const note = (turn.note || '').trim().toLowerCase();
+  return note === '' || note === 'quota' || note.includes('quota') || note.includes('daily');
+}
+
+export function computeModelQuotaStateForDay(
+  state: UsageMeterState,
+  model: string,
+  dayStr: string
+): ModelQuotaState {
+  const settings = state.settings;
+  const targetModel = normalizeModel(model);
+
+  const activeLockouts = state.lockouts
+    .filter(
+      (lo) => !lo.ignored && lo.pstDay === dayStr && normalizeModel(lo.model) === targetModel
+    )
+    .sort((a, b) => (a.ts || 0) - (b.ts || 0) || (a.rawTok || 0) - (b.rawTok || 0));
+
+  const dayTurns = state.turns
+    .map((turn, index) => ({ turn, index }))
+    .filter(({ turn }) => {
+      const day = turn.pstDay || getPacificParts(turn.ts, settings.timezoneMode).dayStr;
+      return day === dayStr && normalizeModel(turn.model) === targetModel;
+    })
+    .sort((a, b) => (a.turn.ts || 0) - (b.turn.ts || 0) || a.index - b.index);
+
+  let runningRaw = 0;
+  const quotaTurnEvents: Array<{ ts: number; rawAtHit: number; index: number }> = [];
+  for (const { turn, index } of dayTurns) {
+    if (turnCountsTowardQuota(turn, settings)) {
+      runningRaw += (turn.inTok || 0) + (turn.outTok || 0) + (turn.thinkTok || 0);
+    }
+    if (isQuotaTurn(turn)) {
+      quotaTurnEvents.push({ ts: turn.ts || 0, rawAtHit: runningRaw, index });
+    }
+  }
+
+  const firstQuotaTurn = quotaTurnEvents[0];
+  const lastQuotaTurn = quotaTurnEvents[quotaTurnEvents.length - 1];
+
+  if (activeLockouts.length === 0) {
+    return {
+      status: 'ok',
+      quotaHitsToday: quotaTurnEvents.length,
+      ...(firstQuotaTurn
+        ? { firstQuotaAt: firstQuotaTurn.ts, firstQuotaRaw: firstQuotaTurn.rawAtHit }
+        : {}),
+      ...(lastQuotaTurn ? { lastQuotaRaw: lastQuotaTurn.rawAtHit } : {}),
+      postLockOkCount: 0,
+    };
+  }
+
+  const latestLockout = activeLockouts[activeLockouts.length - 1];
+  const nonManualLockouts = activeLockouts.filter(
+    (lo) => lo.triggerSource !== 'manual' || (lo.quotaHitCount ?? 0) > 0
+  );
+  const lockoutQuotaHits =
+    nonManualLockouts.length === 0
+      ? 0
+      : nonManualLockouts.length === 1
+        ? (nonManualLockouts[0].quotaHitCount ?? 1)
+        : nonManualLockouts.reduce((sum, lo) => sum + (lo.quotaHitCount ?? 1), 0);
+
+  const quotaHitsToday = Math.max(quotaTurnEvents.length, lockoutQuotaHits);
+
+  let firstQuotaAt: number | undefined;
+  let firstQuotaRaw: number | undefined;
+  let lastQuotaRaw: number | undefined;
+
+  if (quotaHitsToday > 0) {
+    const earliestNonManual = nonManualLockouts[0];
+    const earliestLoAt = earliestNonManual
+      ? (earliestNonManual.firstQuotaAt ?? earliestNonManual.ts)
+      : undefined;
+    const earliestLoRaw = earliestNonManual
+      ? (earliestNonManual.firstQuotaRaw ?? earliestNonManual.rawTok)
+      : undefined;
+
+    if (firstQuotaTurn && earliestNonManual && earliestLoAt !== undefined) {
+      if (earliestLoAt < firstQuotaTurn.ts - 5_000) {
+        firstQuotaAt = earliestLoAt;
+        firstQuotaRaw = earliestLoRaw;
+      } else {
+        firstQuotaAt = firstQuotaTurn.ts;
+        firstQuotaRaw =
+          firstQuotaTurn.rawAtHit > 0 ? firstQuotaTurn.rawAtHit : (earliestLoRaw ?? 0);
+      }
+    } else if (firstQuotaTurn) {
+      firstQuotaAt = firstQuotaTurn.ts;
+      firstQuotaRaw = firstQuotaTurn.rawAtHit;
+    } else if (earliestNonManual) {
+      firstQuotaAt = earliestLoAt;
+      firstQuotaRaw = earliestLoRaw;
+    }
+
+    const latestNonManual = nonManualLockouts[nonManualLockouts.length - 1];
+    const latestNonManualDirect =
+      latestNonManual && latestNonManual.triggerSource !== 'manual'
+        ? latestNonManual
+        : undefined;
+
+    if (lastQuotaTurn && latestNonManualDirect) {
+      if ((latestNonManualDirect.ts || 0) > lastQuotaTurn.ts + 5_000) {
+        lastQuotaRaw = latestNonManualDirect.rawTok;
+      } else {
+        lastQuotaRaw =
+          lastQuotaTurn.rawAtHit > 0
+            ? lastQuotaTurn.rawAtHit
+            : latestNonManualDirect.rawTok;
+      }
+    } else if (lastQuotaTurn) {
+      lastQuotaRaw = lastQuotaTurn.rawAtHit;
+    } else if (latestNonManualDirect) {
+      lastQuotaRaw = latestNonManualDirect.rawTok;
+    } else if (latestNonManual) {
+      lastQuotaRaw = latestNonManual.firstQuotaRaw ?? latestNonManual.rawTok;
+    }
+  }
+
+  const lastLockoutTs = latestLockout.ts || 0;
+  const lastLockFromQuotaTurn = Boolean(lastQuotaTurn && lastQuotaTurn.ts >= lastLockoutTs);
+  const lastLockAt = lastQuotaTurn ? Math.max(lastLockoutTs, lastQuotaTurn.ts) : lastLockoutTs;
+
+  let postLockOkCount = 0;
+  for (const { turn, index } of dayTurns) {
+    if (turn.status !== 'ok') continue;
+    const ts = turn.ts || 0;
+    if (ts > lastLockAt) {
+      postLockOkCount++;
+    } else if (
+      lastLockFromQuotaTurn &&
+      lastQuotaTurn &&
+      ts === lastLockAt &&
+      index > lastQuotaTurn.index
+    ) {
+      postLockOkCount++;
+    }
+  }
+
+  const status: ModelLockStatus = postLockOkCount > 0 ? 'resumed' : 'locked';
+
+  return {
+    status,
+    quotaHitsToday,
+    ...(firstQuotaAt !== undefined ? { firstQuotaAt } : {}),
+    ...(firstQuotaRaw !== undefined ? { firstQuotaRaw } : {}),
+    lastLockAt,
+    ...(lastQuotaRaw !== undefined ? { lastQuotaRaw } : {}),
+    postLockOkCount,
+  };
+}
+
+export function computeModelQuotaState(
+  state: UsageMeterState,
+  model: string,
+  now: Date = new Date()
+): ModelQuotaState {
+  const today = getResetCountdown(state.settings.timezoneMode, now).todayStr;
+  return computeModelQuotaStateForDay(state, model, today);
+}
+
+export function formatResumedCardSubtitle(quota: ModelQuotaState, currentRawTok: number): string {
+  const okPart = `+${quota.postLockOkCount} ok since`;
+  const nowPart = `Now ${fmtM(currentRawTok)} raw`;
+
+  if (quota.quotaHitsToday >= 2) {
+    const first = quota.firstQuotaRaw;
+    const last = quota.lastQuotaRaw;
+    let range = '';
+    if (first !== undefined && last !== undefined) {
+      const fStr = fmtM(first);
+      const lStr = fmtM(last);
+      range = fStr !== lStr ? ` (${fStr} → ${lStr})` : ` (${lStr})`;
+    }
+    return `Hit quota ${quota.quotaHitsToday}× today${range} • ${okPart} • ${nowPart}`;
+  }
+
+  if (quota.quotaHitsToday === 1) {
+    const hitRaw = quota.lastQuotaRaw ?? quota.firstQuotaRaw;
+    const hitPart = hitRaw !== undefined ? `Hit quota at ${fmtM(hitRaw)}` : 'Hit quota today';
+    return `${hitPart} • ${okPart} • ${nowPart}`;
+  }
+
+  return currentRawTok > 0
+    ? `Manual lock • ${okPart} • ${nowPart}`
+    : `Manual lock • ${okPart}`;
+}
+
+export function formatResumedHudSubtitle(quota: ModelQuotaState): string {
+  const okPart = `+${quota.postLockOkCount} ok since`;
+  if (quota.quotaHitsToday >= 2) {
+    return `Quota ×${quota.quotaHitsToday} • ${okPart}`;
+  }
+  if (quota.quotaHitsToday === 1) {
+    return `Quota hit • ${okPart}`;
+  }
+  return `Manual lock • ${okPart}`;
+}
+
 export interface ModelMeterDisplay {
   used: number;
   limit: number;
@@ -97,14 +303,19 @@ export interface ModelMeterDisplay {
   remRaw: number;
   remW5: number;
   isLocked: boolean;
+  status: ModelLockStatus;
 }
 
 export function computeModelMeterDisplay(
   bucket: UsageBucket,
   cap: ResolvedCap,
   primaryMetric: 'raw' | 'w5',
-  isLocked: boolean
+  lockStatus: ModelLockStatus | boolean
 ): ModelMeterDisplay {
+  const status: ModelLockStatus =
+    typeof lockStatus === 'boolean' ? (lockStatus ? 'locked' : 'ok') : lockStatus;
+  const isLocked = status === 'locked';
+  const isResumed = status === 'resumed';
   const useW5 = primaryMetric === 'w5';
   const used = useW5 ? bucket.w5Tok : bucket.rawTok;
   const limit = useW5 ? cap.weighted : cap.raw;
@@ -112,7 +323,7 @@ export function computeModelMeterDisplay(
   const w5Pct = cap.weighted > 0 ? (bucket.w5Tok / cap.weighted) * 100 : 0;
   const rawDisplayPct = limit > 0 ? (used / limit) * 100 : 0;
   const displayPct = isLocked ? 100 : rawDisplayPct;
-  const barWidthPct = isLocked ? 100 : Math.min(rawDisplayPct, 100);
+  const barWidthPct = isLocked || isResumed ? 100 : Math.min(rawDisplayPct, 100);
   const remRaw = isLocked ? 0 : Math.max(cap.raw - bucket.rawTok, 0);
   const remW5 = isLocked ? 0 : Math.max(cap.weighted - bucket.w5Tok, 0);
 
@@ -126,6 +337,7 @@ export function computeModelMeterDisplay(
     remRaw,
     remW5,
     isLocked,
+    status,
   };
 }
 
@@ -153,6 +365,36 @@ export function upsertSameDayLockout(
       continue;
     }
     next.push(existing);
+  }
+
+  const prevNonManual = replaced
+    .filter((lo) => lo.triggerSource !== 'manual' || (lo.quotaHitCount ?? 0) > 0)
+    .sort((a, b) => (a.firstQuotaAt ?? a.ts ?? 0) - (b.firstQuotaAt ?? b.ts ?? 0));
+
+  if (lockout.triggerSource !== 'manual') {
+    if (prevNonManual.length > 0) {
+      const earliest = prevNonManual[0];
+      const prevCount = prevNonManual.reduce(
+        (sum, lo) => sum + (lo.triggerSource !== 'manual' ? (lo.quotaHitCount ?? 1) : (lo.quotaHitCount ?? 0)),
+        0
+      );
+      lockout.firstQuotaAt = earliest.firstQuotaAt ?? earliest.ts;
+      lockout.firstQuotaRaw = earliest.firstQuotaRaw ?? earliest.rawTok;
+      lockout.quotaHitCount = Math.max(prevCount, 1) + 1;
+    } else {
+      lockout.firstQuotaAt = lockout.firstQuotaAt ?? lockout.ts;
+      lockout.firstQuotaRaw = lockout.firstQuotaRaw ?? lockout.rawTok;
+      lockout.quotaHitCount = lockout.quotaHitCount ?? 1;
+    }
+  } else if (prevNonManual.length > 0) {
+    const earliest = prevNonManual[0];
+    const prevCount = prevNonManual.reduce(
+      (sum, lo) => sum + (lo.triggerSource !== 'manual' ? (lo.quotaHitCount ?? 1) : (lo.quotaHitCount ?? 0)),
+      0
+    );
+    lockout.firstQuotaAt = earliest.firstQuotaAt ?? earliest.ts;
+    lockout.firstQuotaRaw = earliest.firstQuotaRaw ?? earliest.rawTok;
+    lockout.quotaHitCount = prevCount;
   }
 
   if (insertIndex === -1) {
@@ -402,6 +644,12 @@ export function computeAnalytics(
     if (!lo.ignored && lo.pstDay === today) lockedToday.add(normalizeModel(lo.model));
   }
 
+  const todayQuotaStateByModel: Record<string, ModelQuotaState> = {};
+  const todayModelSet = new Set<string>([...Object.keys(todayByModel), ...lockedToday]);
+  for (const m of todayModelSet) {
+    todayQuotaStateByModel[m] = computeModelQuotaStateForDay(state, m, today);
+  }
+
   return {
     reset,
     today,
@@ -409,6 +657,7 @@ export function computeAnalytics(
     todayCombined,
     todayTurns: todayTurns.sort((a, b) => (b.ts || 0) - (a.ts || 0)),
     lockedToday,
+    todayQuotaStateByModel,
     daily,
     weekly,
     byModel,

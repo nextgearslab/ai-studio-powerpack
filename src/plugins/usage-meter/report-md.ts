@@ -1,4 +1,10 @@
-import { addTurnToBucket, computeAnalytics, newBucket, turnCountsTowardQuota } from './analytics';
+import {
+  addTurnToBucket,
+  computeAnalytics,
+  computeModelQuotaStateForDay,
+  newBucket,
+  turnCountsTowardQuota,
+} from './analytics';
 import { buildDayBreakdown, buildWeekBreakdown } from './drilldown';
 import { DEFAULT_PLAN_CAPS, getModelRates, normalizeModel } from './pricing';
 import {
@@ -9,7 +15,21 @@ import {
   getPacificParts,
   weekdayLabelFromDayStr,
 } from './timezone';
-import type { UsageBucket, UsageMeterState } from './types';
+import type { ModelQuotaState, UsageBucket, UsageMeterState } from './types';
+
+function formatQuotaStatusMd(qs: ModelQuotaState): string | null {
+  if (qs.status === 'ok') return null;
+  if (qs.status === 'locked') {
+    if (qs.quotaHitsToday > 0) {
+      return `locked (${qs.quotaHitsToday} ${qs.quotaHitsToday === 1 ? 'quota hit' : 'quota hits'})`;
+    }
+    return 'locked (manual lock)';
+  }
+  if (qs.quotaHitsToday > 0) {
+    return `resumed (${qs.quotaHitsToday} ${qs.quotaHitsToday === 1 ? 'quota hit' : 'quota hits'}, +${qs.postLockOkCount} ok since)`;
+  }
+  return `resumed (manual lock, +${qs.postLockOkCount} ok since)`;
+}
 
 export type UsageReportScope = 'all' | 'cycle' | '30d' | '7d' | 'today';
 
@@ -330,6 +350,17 @@ export function buildUsageMarkdownReport(input: UsageReportInput): UsageMarkdown
           `${fmtUsd(an.todayCombined.costUncached)} NoC / ${fmtUsd(an.todayCombined.costCached75)} 75%C`
       );
     }
+
+    const todayStatusEntries = Object.entries(an.todayQuotaStateByModel)
+      .map(([model, qs]) => {
+        const text = formatQuotaStatusMd(qs);
+        return text ? `${escapeMdCell(model)}: ${text}` : null;
+      })
+      .filter((x): x is string => x !== null)
+      .sort();
+    if (todayStatusEntries.length > 0) {
+      lines.push(`- **Today's Quota Status:** ${todayStatusEntries.join(' · ')}`);
+    }
     lines.push('');
   }
 
@@ -431,6 +462,14 @@ export function buildUsageMarkdownReport(input: UsageReportInput): UsageMarkdown
         }
         if (row.custom) {
           notes.push(`custom override ${fmtM(row.custom.raw)} raw / ${fmtM(row.custom.weighted)} 5x`);
+        }
+        const todayDayTypeOrder = an.reset.isWeekend ? 1 : 0;
+        if (row.rowPlan === activePlanUpper && row.dayTypeOrder === todayDayTypeOrder) {
+          const todayQs = an.todayQuotaStateByModel[row.model];
+          const todayStatusText = todayQs ? formatQuotaStatusMd(todayQs) : null;
+          if (todayStatusText) {
+            notes.push(`today: ${todayStatusText}`);
+          }
         }
         lines.push(
           `| ${escapeMdCell(row.model)} | ${row.dayType} | ${capStr} | ${escapeMdCell(notes.join(' · ') || '—')} |`
@@ -571,6 +610,24 @@ export function buildDayDrilldownMarkdown(
     lines.push(
       `- **Estimated API Value:** ${fmtUsd(day.totals.apiNoCache)} (Uncached) · ${fmtUsd(day.totals.apiCached75)} (~75% Cache)`
     );
+    if (day.lockoutCount > 0) {
+      const lockedModelsOnDay = Array.from(
+        new Set(
+          state.lockouts
+            .filter((lo) => !lo.ignored && lo.pstDay === day.dateKey)
+            .map((lo) => normalizeModel(lo.model))
+        )
+      ).sort();
+      const dayStatusEntries = lockedModelsOnDay
+        .map((m) => {
+          const text = formatQuotaStatusMd(computeModelQuotaStateForDay(state, m, day.dateKey));
+          return text ? `${escapeMdCell(m)}: ${text}` : null;
+        })
+        .filter((x): x is string => x !== null);
+      if (dayStatusEntries.length > 0) {
+        lines.push(`- **Quota Status:** ${dayStatusEntries.join(' · ')}`);
+      }
+    }
     lines.push('');
   }
 

@@ -387,6 +387,8 @@ dialog.asum-modal-dialog[open] {
 .asum-btn-primary:hover { background: #2b7de9; }
 .asum-btn-danger { background: #4a2323; border-color: #7d3232; color: #f28b82; }
 .asum-btn-danger:hover { background: #5e2a2a; }
+.asum-btn-amber { background: #423315; border-color: #8a691e; color: #fdd663; }
+.asum-btn-amber:hover { background: #54411b; }
 .asum-btn-success,
 .asum-btn-primary.asum-btn-success {
   background: #1e4620;
@@ -456,6 +458,7 @@ dialog.asum-modal-dialog[open] {
   margin-bottom: 8px;
 }
 .asum-meter-item.locked { border-color: #f28b82; background: #2d2022; }
+.asum-meter-item.resumed { border-color: #f9ab00; background: #2b2519; }
 
 .asum-form-row {
   display: flex;

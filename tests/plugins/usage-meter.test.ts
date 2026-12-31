@@ -15,10 +15,16 @@ import {
 } from '../../src/core/types';
 import { plugin as usageMeterPlugin } from '../../src/plugins/usage-meter';
 import {
+  RESUMED_AFTER_QUOTA_TOOLTIP,
   canonicalizeMeterStateAliases,
   computeAnalytics,
+  computeModelMeterDisplay,
+  computeModelQuotaState,
+  formatResumedCardSubtitle,
+  formatResumedHudSubtitle,
   recomputeLearnedCapsFromLockouts,
   resolveCapForModel,
+  upsertSameDayLockout,
 } from '../../src/plugins/usage-meter/analytics';
 import {
   buildStateJsonBackup,
@@ -4358,5 +4364,519 @@ describe('Usage Meter anonymous Turn Inspector & privacy-safe exports', () => {
     expect(dlg.querySelector('.asum-turn-popover')).toBeNull();
 
     dashboard.close();
+  });
+});
+
+describe('Usage Meter 3-state quota status (ok / locked / resumed)', () => {
+  const fixedNow = new Date('2026-12-31T20:00:00Z'); // 2026-12-31 12:00:00 PST
+  const today = '2026-12-31';
+
+  function makeState(): UsageMeterState {
+    const st = createEmptyMeterState();
+    st.settings.plan = 'PRO';
+    st.settings.timezoneMode = 'fixed_pst';
+    return st;
+  }
+
+  function makeTurn(overrides: Partial<UsageMeterState['turns'][number]> & { id: string; ts: number }) {
+    return {
+      pstDay: today,
+      isWeekend: false,
+      model: 'gemini-helium',
+      chatId: 'chat_1',
+      inTok: 100_000,
+      outTok: 5_000,
+      thinkTok: 5_000,
+      status: 'ok' as const,
+      source: 'update_prompt',
+      note: '',
+      ...overrides,
+    };
+  }
+
+  function makeLockout(overrides: Partial<UsageMeterState['lockouts'][number]> & { id: string; ts: number }) {
+    return {
+      pstDay: today,
+      dayOfWeek: 'Thu',
+      isWeekend: false,
+      plan: 'PRO',
+      model: 'gemini-helium',
+      chats: 1,
+      turns: 10,
+      safetyBlocks: 0,
+      crashes: 0,
+      inTok: 3_000_000,
+      outTok: 200_000,
+      thinkTok: 110_000,
+      rawTok: 3_310_000,
+      w5Tok: 4_550_000,
+      attemptedInTok: 11_000,
+      triggerSource: 'rpc_daily_limit',
+      reasonText: 'Daily limit reached',
+      ignored: false,
+      ...overrides,
+    };
+  }
+
+  it('tracks full lifecycle: ok -> locked -> resumed (+1, +4) -> locked (2nd hit) -> resumed (+1) -> Clear Lock -> ok', () => {
+    const state = makeState();
+    const baseTs = Date.parse('2026-12-31T18:00:00Z');
+
+    // 1. Normal day -> ok
+    state.turns.push(
+      makeTurn({ id: 't1', ts: baseTs, inTok: 3_000_000, outTok: 200_000, thinkTok: 110_000 })
+    );
+    expect(computeModelQuotaState(state, 'gemini-helium', fixedNow)).toEqual({
+      status: 'ok',
+      quotaHitsToday: 0,
+      postLockOkCount: 0,
+    });
+
+    // 2. First quota hit at 3.31M -> locked (quotaHitsToday: 1, postLockOkCount: 0)
+    const hit1Ts = baseTs + 60_000;
+    state.turns.push(
+      makeTurn({
+        id: 'q1',
+        ts: hit1Ts,
+        inTok: 11_000,
+        outTok: 0,
+        thinkTok: 0,
+        status: 'rate_limited',
+        note: 'quota',
+      })
+    );
+    upsertSameDayLockout(state, makeLockout({ id: 'lo1', ts: hit1Ts, rawTok: 3_310_000 }));
+    recomputeLearnedCapsFromLockouts(state);
+
+    expect(computeModelQuotaState(state, 'gemini-helium', fixedNow)).toEqual({
+      status: 'locked',
+      quotaHitsToday: 1,
+      firstQuotaAt: hit1Ts,
+      firstQuotaRaw: 3_310_000,
+      lastLockAt: hit1Ts,
+      lastQuotaRaw: 3_310_000,
+      postLockOkCount: 0,
+    });
+
+    // Non-ok turns (safety_block, canceled, crash_5xx) after lockout do NOT flip to resumed
+    state.turns.push(
+      makeTurn({ id: 'sb1', ts: hit1Ts + 5_000, inTok: 10_000, outTok: 0, thinkTok: 0, status: 'safety_block' }),
+      makeTurn({ id: 'can1', ts: hit1Ts + 10_000, inTok: 10_000, outTok: 0, thinkTok: 0, status: 'canceled' })
+    );
+    expect(computeModelQuotaState(state, 'gemini-helium', fixedNow).status).toBe('locked');
+    expect(computeModelQuotaState(state, 'gemini-helium', fixedNow).postLockOkCount).toBe(0);
+
+    // 3. Next ok turn after quota -> resumed (postLockOkCount: 1)
+    state.turns.push(
+      makeTurn({ id: 't2', ts: hit1Ts + 30_000, inTok: 50_000, outTok: 5_000, thinkTok: 5_000 })
+    );
+    expect(computeModelQuotaState(state, 'gemini-helium', fixedNow)).toMatchObject({
+      status: 'resumed',
+      quotaHitsToday: 1,
+      firstQuotaRaw: 3_310_000,
+      lastQuotaRaw: 3_310_000,
+      postLockOkCount: 1,
+    });
+
+    // 4. Three more ok turns (+160K => 3.55M total) -> still resumed (postLockOkCount: 4)
+    state.turns.push(
+      makeTurn({ id: 't3', ts: hit1Ts + 60_000, inTok: 50_000, outTok: 5_000, thinkTok: 5_000 }),
+      makeTurn({ id: 't4', ts: hit1Ts + 90_000, inTok: 40_000, outTok: 5_000, thinkTok: 5_000 }),
+      makeTurn({ id: 't5', ts: hit1Ts + 120_000, inTok: 40_000, outTok: 5_000, thinkTok: 5_000 })
+    );
+    expect(computeModelQuotaState(state, 'gemini-helium', fixedNow)).toMatchObject({
+      status: 'resumed',
+      quotaHitsToday: 1,
+      postLockOkCount: 4,
+    });
+
+    // 5. Second quota hit later same day (at 3.55M) -> flips back to locked, keeps single lockout & n=1
+    const hit2Ts = hit1Ts + 180_000;
+    state.turns.push(
+      makeTurn({
+        id: 'q2',
+        ts: hit2Ts,
+        inTok: 25_000,
+        outTok: 0,
+        thinkTok: 0,
+        status: 'rate_limited',
+        note: 'quota',
+      })
+    );
+    upsertSameDayLockout(state, makeLockout({ id: 'lo2', ts: hit2Ts, rawTok: 3_550_000 }));
+    recomputeLearnedCapsFromLockouts(state);
+
+    // Same-day dedupe check: still 1 lockout row & n=1 in learnedCaps
+    expect(state.lockouts).toHaveLength(1);
+    expect(state.lockouts[0]).toMatchObject({
+      id: 'lo2',
+      rawTok: 3_550_000,
+      firstQuotaAt: hit1Ts,
+      firstQuotaRaw: 3_310_000,
+      quotaHitCount: 2,
+    });
+    expect(state.learnedCaps['PRO::gemini-helium::wkday']).toMatchObject({
+      samples: 1,
+      raw: 3_550_000,
+    });
+
+    expect(computeModelQuotaState(state, 'gemini-helium', fixedNow)).toEqual({
+      status: 'locked',
+      quotaHitsToday: 2,
+      firstQuotaAt: hit1Ts,
+      firstQuotaRaw: 3_310_000,
+      lastLockAt: hit2Ts,
+      lastQuotaRaw: 3_550_000,
+      postLockOkCount: 0,
+    });
+
+    // 6. Another ok turn after second quota -> resumed (quotaHitsToday: 2, postLockOkCount: 1)
+    state.turns.push(
+      makeTurn({ id: 't6', ts: hit2Ts + 60_000, inTok: 190_000, outTok: 10_000, thinkTok: 10_000 })
+    );
+    expect(computeModelQuotaState(state, 'gemini-helium', fixedNow)).toEqual({
+      status: 'resumed',
+      quotaHitsToday: 2,
+      firstQuotaAt: hit1Ts,
+      firstQuotaRaw: 3_310_000,
+      lastLockAt: hit2Ts,
+      lastQuotaRaw: 3_550_000,
+      postLockOkCount: 1,
+    });
+
+    // 7. Clear Lock -> back to ok
+    state.lockouts = state.lockouts.filter((lo) => lo.pstDay !== today);
+    recomputeLearnedCapsFromLockouts(state);
+    const afterClear = computeModelQuotaState(state, 'gemini-helium', fixedNow);
+    expect(afterClear.status).toBe('ok');
+    expect(afterClear.postLockOkCount).toBe(0);
+    expect(afterClear.lastLockAt).toBeUndefined();
+  });
+
+  it('handles manual Hit Limit Now -> locked -> ok turn -> resumed and same-ms tie-breaking cleanly', () => {
+    const state = makeState();
+    const t0 = Date.parse('2026-12-31T18:00:00Z');
+
+    // Manual lock with pre-lock turn at exact same ms stays locked (not falsely resumed)
+    state.turns.push(makeTurn({ id: 't0', ts: t0, inTok: 900_000, outTok: 50_000, thinkTok: 50_000 }));
+    upsertSameDayLockout(
+      state,
+      makeLockout({
+        id: 'lo-manual',
+        ts: t0,
+        rawTok: 1_000_000,
+        triggerSource: 'manual',
+        reasonText: 'Manual limit snapshot',
+      })
+    );
+
+    const lockedManual = computeModelQuotaState(state, 'gemini-helium', fixedNow);
+    expect(lockedManual).toEqual({
+      status: 'locked',
+      quotaHitsToday: 0,
+      lastLockAt: t0,
+      postLockOkCount: 0,
+    });
+
+    // Subsequent ok turn -> resumed
+    state.turns.push(makeTurn({ id: 't1', ts: t0 + 1000, inTok: 180_000, outTok: 10_000, thinkTok: 10_000 }));
+    const resumedManual = computeModelQuotaState(state, 'gemini-helium', fixedNow);
+    expect(resumedManual).toEqual({
+      status: 'resumed',
+      quotaHitsToday: 0,
+      lastLockAt: t0,
+      postLockOkCount: 1,
+    });
+
+    // Same-ms tie-breaking when a quota turn and subsequent ok turn share exact ms
+    const qTs = t0 + 5000;
+    state.turns.push(
+      makeTurn({ id: 'q-same-ms', ts: qTs, inTok: 10_000, outTok: 0, thinkTok: 0, status: 'rate_limited', note: 'quota' })
+    );
+    expect(computeModelQuotaState(state, 'gemini-helium', fixedNow)).toMatchObject({
+      status: 'locked',
+      quotaHitsToday: 1,
+      lastLockAt: qTs,
+      postLockOkCount: 0,
+    });
+
+    state.turns.push(
+      makeTurn({ id: 'ok-after-same-ms', ts: qTs, inTok: 20_000, outTok: 2_000, thinkTok: 0, source: 'dom_fallback' })
+    );
+    expect(computeModelQuotaState(state, 'gemini-helium', fixedNow)).toMatchObject({
+      status: 'resumed',
+      quotaHitsToday: 1,
+      lastLockAt: qTs,
+      postLockOkCount: 1,
+    });
+  });
+
+  it('formats dashboard card and mini-pill resumed subtitles accurately for 1 hit, 2+ hits, and manual lock with zero "0 left" text', () => {
+    const oneHit = {
+      status: 'resumed' as const,
+      quotaHitsToday: 1,
+      firstQuotaRaw: 3_550_000,
+      lastQuotaRaw: 3_550_000,
+      postLockOkCount: 4,
+    };
+    const cardOne = formatResumedCardSubtitle(oneHit, 3_760_000);
+    const hudOne = formatResumedHudSubtitle(oneHit);
+    expect(cardOne).toBe('Hit quota at 3.55M • +4 ok since • Now 3.76M raw');
+    expect(hudOne).toBe('Quota hit • +4 ok since');
+    expect(cardOne).not.toContain('0 left');
+    expect(hudOne).not.toContain('0 left');
+
+    const twoHits = {
+      status: 'resumed' as const,
+      quotaHitsToday: 2,
+      firstQuotaRaw: 3_310_000,
+      lastQuotaRaw: 3_550_000,
+      postLockOkCount: 4,
+    };
+    const cardTwo = formatResumedCardSubtitle(twoHits, 3_760_000);
+    const hudTwo = formatResumedHudSubtitle(twoHits);
+    expect(cardTwo).toBe('Hit quota 2× today (3.31M → 3.55M) • +4 ok since • Now 3.76M raw');
+    expect(hudTwo).toBe('Quota ×2 • +4 ok since');
+    expect(cardTwo).not.toContain('0 left');
+    expect(hudTwo).not.toContain('0 left');
+
+    const manual = {
+      status: 'resumed' as const,
+      quotaHitsToday: 0,
+      postLockOkCount: 2,
+    };
+    const cardManual = formatResumedCardSubtitle(manual, 1_200_000);
+    const cardManualZero = formatResumedCardSubtitle(manual, 0);
+    const hudManual = formatResumedHudSubtitle(manual);
+    expect(cardManual).toBe('Manual lock • +2 ok since • Now 1.20M raw');
+    expect(cardManualZero).toBe('Manual lock • +2 ok since');
+    expect(hudManual).toBe('Manual lock • +2 ok since');
+    expect(cardManual).not.toContain('0 left');
+    expect(hudManual).not.toContain('0 left');
+
+    // computeModelMeterDisplay bar fill is 100% for resumed without claiming isLocked=true
+    const an = computeAnalytics(makeState(), fixedNow);
+    const disp = computeModelMeterDisplay(
+      an.todayCombined,
+      { raw: 4_000_000, weighted: 5_000_000, source: 'Test' },
+      'raw',
+      'resumed'
+    );
+    expect(disp.status).toBe('resumed');
+    expect(disp.isLocked).toBe(false);
+    expect(disp.barWidthPct).toBe(100);
+  });
+
+  it('renders amber RESUMED UI across Dashboard and HUD without toast spam on post-lock ok turns, flips back to red LOCKED on 2nd quota hit, and clears to ok', async () => {
+    vi.useFakeTimers();
+    const storage = new StorageManager(createMemoryBackend());
+    const bus = new EventBus();
+    const ui = createMockUi();
+    const meterKey = STORAGE_KEYS.dataKey('usage-meter', 'state');
+
+    const now = Date.now();
+    const todayParts = getPacificParts(now, 'pacific');
+    const seed = createEmptyMeterState();
+    seed.settings.plan = 'PRO';
+    seed.turns.push({
+      id: 'seed-turn-1',
+      ts: now - 120_000,
+      pstDay: todayParts.dayStr,
+      isWeekend: todayParts.isWeekend,
+      model: 'gemini-helium',
+      chatId: 'chat-a',
+      inTok: 3_000_000,
+      outTok: 200_000,
+      thinkTok: 110_000,
+      status: 'ok',
+      source: 'usage_metadata',
+      note: '',
+    });
+    await storage.set(meterKey, seed);
+    mountModelSelector('gemini-helium');
+
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    const manager = new PluginManager({ bus, bridge, storage, ui, adapter: aistudioAdapter });
+    manager.register(usageMeterPlugin);
+    try {
+      await manager.boot();
+      await flushMutationsAndTimers(100);
+
+      const hud = ui.mountedPanels.get('usage-meter:hud')!;
+      const dialog = ui.mountedDialogs.get('usage-meter:dashboard')!;
+      if (typeof dialog.showModal !== 'function') {
+        dialog.showModal = () => dialog.setAttribute('open', '');
+        dialog.close = () => dialog.removeAttribute('open');
+      }
+      (hud.querySelector('.asum-hud-body') as HTMLElement | null)?.click();
+      await flushMutationsAndTimers(50);
+
+      const GEN_URL =
+        'https://clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent';
+
+      // 1. First quota hit at 3.31M -> red LOCKED + 1 lockout toast
+      bus.emit('net:rpc-complete', {
+        kind: 'generate',
+        url: GEN_URL,
+        reqBodyText: JSON.stringify(['models/gemini-helium', [['user', 'hit 1']]]),
+        status: 429,
+        resText: JSON.stringify({
+          error: { message: 'You have reached your daily limit of requests for this model.' },
+        }),
+        preDomTokens: 3_310_000,
+        preModel: 'gemini-helium',
+        chatId: 'chat-a',
+        chatTitle: '',
+        transport: 'fetch',
+      });
+      await flushMutationsAndTimers(150);
+
+      const toastSpy = ui.toast as ReturnType<typeof vi.fn>;
+      const initialLockToastCount = toastSpy.mock.calls.filter((c) =>
+        String(c[0]).includes('Daily limit')
+      ).length;
+      expect(initialLockToastCount).toBe(1);
+
+      expect(hud.textContent).toContain('100% · LOCKED');
+      expect(hud.querySelector('.asum-dot')?.className).toContain('asum-dot-crit');
+      expect(dialog.querySelector('.asum-meter-item')?.className).toContain('locked');
+      expect(dialog.textContent).toContain('LOCKED TODAY');
+
+      // 2. Post-lock ok turn (+240K -> 3.55M) -> flips to amber RESUMED with ZERO extra lockout toasts
+      await vi.advanceTimersByTimeAsync(15_000);
+      bus.emit('net:rpc-complete', {
+        kind: 'generate',
+        url: GEN_URL,
+        reqBodyText: JSON.stringify(['models/gemini-helium', [['user', 'worked!']]]),
+        status: 200,
+        resText: JSON.stringify({
+          usageMetadata: {
+            promptTokenCount: 200_000,
+            candidatesTokenCount: 20_000,
+            thoughtsTokenCount: 20_000,
+            totalTokenCount: 240_000,
+          },
+        }),
+        preDomTokens: 200_000,
+        preModel: 'gemini-helium',
+        chatId: 'chat-a',
+        chatTitle: '',
+        transport: 'fetch',
+      });
+      await flushMutationsAndTimers(150);
+
+      expect(
+        toastSpy.mock.calls.filter((c) => String(c[0]).includes('Daily limit')).length
+      ).toBe(initialLockToastCount);
+
+      // Dashboard card: amber resumed state, tooltip, subtitle, Clear Lock, zero "0 left"
+      const resumedCard = dialog.querySelector('.asum-meter-item') as HTMLElement;
+      expect(resumedCard.className).toContain('resumed');
+      expect(resumedCard.className).not.toContain('locked');
+      const resumedBadge = resumedCard.querySelector('.asum-badge-amber') as HTMLElement | null;
+      expect(resumedBadge?.textContent).toBe('RESUMED AFTER QUOTA');
+      expect(resumedBadge?.title).toBe(RESUMED_AFTER_QUOTA_TOOLTIP);
+      expect(resumedCard.querySelector('.asum-bar-fill')?.className).toContain('asum-fill-warn');
+      expect(resumedCard.textContent).toContain('RESUMED');
+      expect(resumedCard.textContent).toContain('Hit quota at 3.31M • +1 ok since • Now 3.55M raw');
+      expect(resumedCard.textContent).toContain('Clear Lock');
+      expect(resumedCard.textContent).not.toContain('0 left');
+
+      // HUD pill: amber dot/bar, RESUMED badge, subtitle without "0 left", Reset visible
+      expect(hud.querySelector('.asum-dot')?.className).toContain('asum-dot-warn');
+      expect(hud.querySelector('.asum-bar-fill')?.className).toContain('asum-fill-warn');
+      expect(hud.textContent).toContain('RESUMED');
+      expect(hud.textContent).toContain('Quota hit • +1 ok since');
+      expect(hud.textContent).toContain('Reset ');
+      expect(hud.textContent).not.toContain('0 left');
+
+      // 3. Second quota hit at 3.55M (even within 10m debounce!) -> flips RIGHT BACK to red LOCKED
+      await vi.advanceTimersByTimeAsync(15_000);
+      bus.emit('net:rpc-complete', {
+        kind: 'generate',
+        url: GEN_URL,
+        reqBodyText: JSON.stringify(['models/gemini-helium', [['user', 'hit 2']]]),
+        status: 429,
+        resText: JSON.stringify({
+          error: { message: 'You have reached your daily limit of requests for this model.' },
+        }),
+        preDomTokens: 200_000,
+        preModel: 'gemini-helium',
+        chatId: 'chat-a',
+        chatTitle: '',
+        transport: 'fetch',
+      });
+      await flushMutationsAndTimers(150);
+
+      expect(dialog.querySelector('.asum-meter-item')?.className).toContain('locked');
+      expect(dialog.textContent).toContain('LOCKED TODAY');
+      expect(hud.textContent).toContain('100% · LOCKED');
+      expect(hud.querySelector('.asum-dot')?.className).toContain('asum-dot-crit');
+
+      // Still only 1 lockout row and n=1 in learnedCaps
+      const dayKey = todayParts.isWeekend ? 'wkend' : 'wkday';
+      const persisted = await storage.get<UsageMeterState>(meterKey, createEmptyMeterState());
+      expect(persisted.lockouts).toHaveLength(1);
+      expect(persisted.learnedCaps[`PRO::gemini-helium::${dayKey}`]?.samples).toBe(1);
+
+      // 4. Another ok turn after 2nd quota (+210K -> 3.76M) -> amber RESUMED with 2× range
+      await vi.advanceTimersByTimeAsync(15_000);
+      bus.emit('net:rpc-complete', {
+        kind: 'generate',
+        url: GEN_URL,
+        reqBodyText: JSON.stringify(['models/gemini-helium', [['user', 'worked again']]]),
+        status: 200,
+        resText: JSON.stringify({
+          usageMetadata: {
+            promptTokenCount: 190_000,
+            candidatesTokenCount: 10_000,
+            thoughtsTokenCount: 10_000,
+            totalTokenCount: 210_000,
+          },
+        }),
+        preDomTokens: 190_000,
+        preModel: 'gemini-helium',
+        chatId: 'chat-a',
+        chatTitle: '',
+        transport: 'fetch',
+      });
+      await flushMutationsAndTimers(150);
+
+      const resumedCard2 = dialog.querySelector('.asum-meter-item') as HTMLElement;
+      expect(resumedCard2.className).toContain('resumed');
+      expect(resumedCard2.textContent).toContain(
+        'Hit quota 2× today (3.31M → 3.55M) • +1 ok since • Now 3.76M raw'
+      );
+      expect(hud.textContent).toContain('Quota ×2 • +1 ok since');
+
+      // Collapsed HUD shows RESUMED in amber
+      (hud.querySelector('button[title="Minimize"]') as HTMLButtonElement | null)?.click();
+      await flushMutationsAndTimers(150);
+      expect(hud.className).toContain('asum-collapsed');
+      expect(hud.textContent).toContain('RESUMED');
+      expect(hud.querySelector('.asum-dot')?.className).toContain('asum-dot-warn');
+
+      // 5. Clicking Clear Lock while resumed returns model cleanly to ok
+      const clearBtn = Array.from(resumedCard2.querySelectorAll('button')).find(
+        (b) => b.textContent === 'Clear Lock'
+      );
+      expect(clearBtn).toBeDefined();
+      clearBtn?.click();
+      await flushMutationsAndTimers(150);
+
+      const clearedCard = dialog.querySelector('.asum-meter-item') as HTMLElement;
+      expect(clearedCard.className).not.toContain('resumed');
+      expect(clearedCard.className).not.toContain('locked');
+      expect(clearedCard.textContent).not.toContain('RESUMED AFTER QUOTA');
+      expect(clearedCard.textContent).not.toContain('Clear Lock');
+    } finally {
+      await manager.setEnabled('usage-meter', false);
+      document.body.textContent = '';
+      vi.useRealTimers();
+    }
   });
 });

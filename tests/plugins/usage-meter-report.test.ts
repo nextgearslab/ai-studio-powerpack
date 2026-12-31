@@ -3,6 +3,7 @@ import { computeAnalytics, recomputeLearnedCapsFromLockouts } from '../../src/pl
 import { UsageMeterDashboard } from '../../src/plugins/usage-meter/dashboard';
 import { createEmptyMeterState } from '../../src/plugins/usage-meter/pricing';
 import {
+  buildDayDrilldownMarkdown,
   buildUsageMarkdownReport,
   type UsageReportScope,
 } from '../../src/plugins/usage-meter/report-md';
@@ -281,6 +282,96 @@ describe('Usage Meter AI-ready Markdown Report generator', () => {
     const freeAll = buildUsageMarkdownReport({ state: freeState, scope: 'all', now: fixedNow });
     expect(freeAll.markdown).not.toContain('ROI vs Plan');
     expect(freeAll.markdown).not.toMatch(/\bNaN\b|\bInfinity\b/);
+  });
+
+  it('reflects today resumed quota status with quotaHitsToday and postLockOkCount in reports without leaking PII', () => {
+    const state = buildSeededState();
+    const hit1Ts = Date.parse('2026-12-29T16:00:00Z');
+    const hit2Ts = Date.parse('2026-12-29T17:00:00Z');
+
+    state.turns.push(
+      makeTurn({
+        id: 't_q1',
+        pstDay: '2026-12-29',
+        ts: hit1Ts,
+        model: 'gemini-helium',
+        chatId: 'prompt_secret_resumed',
+        promptId: 'prompt_secret_resumed',
+        chatTitle: 'Secret Resumed Chat',
+        inTok: 15_000,
+        outTok: 0,
+        thinkTok: 0,
+        status: 'rate_limited',
+        note: 'quota',
+      }),
+      makeTurn({
+        id: 't_q2',
+        pstDay: '2026-12-29',
+        ts: hit2Ts,
+        model: 'gemini-helium',
+        chatId: 'prompt_secret_resumed',
+        promptId: 'prompt_secret_resumed',
+        inTok: 20_000,
+        outTok: 0,
+        thinkTok: 0,
+        status: 'rate_limited',
+        note: 'quota',
+      }),
+      makeTurn({
+        id: 't_post_1',
+        pstDay: '2026-12-29',
+        ts: hit2Ts + 60_000,
+        model: 'gemini-helium',
+        chatId: 'prompt_secret_resumed',
+        promptId: 'prompt_secret_resumed',
+        inTok: 50_000,
+        outTok: 5_000,
+        thinkTok: 0,
+        status: 'ok',
+      }),
+      makeTurn({
+        id: 't_post_2',
+        pstDay: '2026-12-29',
+        ts: hit2Ts + 120_000,
+        model: 'gemini-helium',
+        chatId: 'prompt_secret_resumed',
+        promptId: 'prompt_secret_resumed',
+        inTok: 60_000,
+        outTok: 5_000,
+        thinkTok: 0,
+        status: 'ok',
+      })
+    );
+    state.lockouts.push({
+      ...state.lockouts[0],
+      id: 'lo_today_helium',
+      ts: hit2Ts,
+      pstDay: '2026-12-29',
+      dayOfWeek: 'Tue',
+      isWeekend: false,
+      model: 'gemini-helium',
+      rawTok: 3_550_000,
+      w5Tok: 4_200_000,
+      firstQuotaAt: hit1Ts,
+      firstQuotaRaw: 3_310_000,
+      quotaHitCount: 2,
+    });
+    recomputeLearnedCapsFromLockouts(state);
+
+    const rep = buildUsageMarkdownReport({ state, scope: 'today', now: fixedNow });
+    expect(rep.markdown).toContain(
+      "**Today's Quota Status:** gemini-helium: resumed (2 quota hits, +2 ok since)"
+    );
+    expect(rep.markdown).toContain('today: resumed (2 quota hits, +2 ok since)');
+    expect(rep.markdown).not.toContain('prompt_secret_resumed');
+    expect(rep.markdown).not.toContain('Secret Resumed Chat');
+
+    const dayRep = buildDayDrilldownMarkdown(state, '2026-12-29', fixedNow);
+    expect(dayRep.markdown).toContain(
+      '**Quota Status:** gemini-helium: resumed (2 quota hits, +2 ok since)'
+    );
+    expect(dayRep.markdown).not.toContain('prompt_secret_resumed');
+    expect(dayRep.markdown).not.toContain('Secret Resumed Chat');
   });
 });
 

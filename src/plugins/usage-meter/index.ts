@@ -11,6 +11,7 @@ import type {
 import {
   canonicalizeMeterStateAliases,
   computeAnalytics,
+  computeModelQuotaState,
   newBucket,
   recomputeLearnedCapsFromLockouts,
   upsertSameDayLockout,
@@ -1482,8 +1483,12 @@ class UsageMeterController {
     const usageIncreasedSinceLockout = Boolean(
       existingSameDay && currentRawTok > existingSameDay.rawTok
     );
+    const wasResumed = computeModelQuotaState(this.appState, m).status === 'resumed';
     const bypassDebounce = Boolean(
-      opts.forceSave || opts.triggerSource === 'manual' || usageIncreasedSinceLockout
+      opts.forceSave ||
+        opts.triggerSource === 'manual' ||
+        usageIncreasedSinceLockout ||
+        wasResumed
     );
     if (
       !bypassDebounce &&

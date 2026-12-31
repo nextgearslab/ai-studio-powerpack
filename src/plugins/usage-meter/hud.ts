@@ -19,12 +19,14 @@ import {
 import {
   computeAnalytics,
   computeModelMeterDisplay,
+  computeModelQuotaStateForDay,
+  formatResumedHudSubtitle,
   newBucket,
   resolveCapForModel,
 } from './analytics';
 import { normalizeModel } from './pricing';
 import { fmtM } from './timezone';
-import type { UsageMeterState } from './types';
+import type { ModelLockStatus, UsageMeterState } from './types';
 
 export type DashboardTab = 'live' | 'caps' | 'history' | 'tools' | 'settings';
 
@@ -41,9 +43,13 @@ const DEFAULT_HUD_POS: EdgePosition = {
 
 export function statusColorsForPct(
   pct: number,
-  isLocked: boolean
+  lockStatus: ModelLockStatus | boolean
 ): { dot: string; fill: string } {
-  if (isLocked || pct >= 90) return { dot: 'asum-dot-crit', fill: 'asum-fill-crit' };
+  const status: ModelLockStatus =
+    typeof lockStatus === 'boolean' ? (lockStatus ? 'locked' : 'ok') : lockStatus;
+  if (status === 'locked') return { dot: 'asum-dot-crit', fill: 'asum-fill-crit' };
+  if (status === 'resumed') return { dot: 'asum-dot-warn', fill: 'asum-fill-warn' };
+  if (pct >= 90) return { dot: 'asum-dot-crit', fill: 'asum-fill-crit' };
   if (pct >= 70) return { dot: 'asum-dot-warn', fill: 'asum-fill-warn' };
   return { dot: 'asum-dot-ok', fill: 'asum-fill-ok' };
 }
@@ -211,9 +217,14 @@ export class UsageMeterHud {
     const bucket = an.todayByModel[displayModel] || newBucket();
     const cap = resolveCapForModel(state, settings.plan, displayModel, an.reset.isWeekend);
     const useW5 = settings.primaryMetric === 'w5';
-    const isLocked = an.lockedToday.has(displayModel);
-    const meter = computeModelMeterDisplay(bucket, cap, settings.primaryMetric, isLocked);
-    const colors = statusColorsForPct(meter.displayPct, isLocked);
+    const quotaState =
+      an.todayQuotaStateByModel[displayModel] ??
+      computeModelQuotaStateForDay(state, displayModel, an.today);
+    const lockStatus = quotaState.status;
+    const isLocked = lockStatus === 'locked';
+    const isResumed = lockStatus === 'resumed';
+    const meter = computeModelMeterDisplay(bucket, cap, settings.primaryMetric, lockStatus);
+    const colors = statusColorsForPct(meter.displayPct, lockStatus);
 
     clearChildren(hudNode);
     hudNode.className = settings.hudCollapsed ? 'asum-hud asum-collapsed' : 'asum-hud';
@@ -231,9 +242,13 @@ export class UsageMeterHud {
           'span',
           {
             className: 'asum-mono',
-            style: isLocked ? { fontWeight: '600', color: '#f28b82' } : { fontWeight: '600' },
+            style: isLocked
+              ? { fontWeight: '600', color: '#f28b82' }
+              : isResumed
+                ? { fontWeight: '600', color: '#fdd663' }
+                : { fontWeight: '600' },
           },
-          isLocked ? 'LOCKED' : `${meter.displayPct.toFixed(0)}%`
+          isLocked ? 'LOCKED' : isResumed ? 'RESUMED' : `${meter.displayPct.toFixed(0)}%`
         ),
         h('span', { className: 'asum-muted' }, fmtM(an.todayCombined.rawTok)),
         h(
@@ -314,17 +329,19 @@ export class UsageMeterHud {
               maxWidth: '170px',
             },
           },
-          (isLocked ? '🔒 ' : '') +
+          (isLocked ? '🔒 ' : isResumed ? '⚡ ' : '') +
             (displayModel === 'unknown' ? 'Waiting for turn…' : displayModel)
         ),
-        h(
-          'span',
-          {
-            className: 'asum-mono',
-            style: isLocked ? { fontWeight: '600', color: '#f28b82' } : { fontWeight: '600' },
-          },
-          isLocked ? '100% · LOCKED' : `${meter.displayPct.toFixed(1)}%`
-        )
+        isResumed
+          ? h('span', { className: 'asum-badge asum-badge-amber asum-mono' }, 'RESUMED')
+          : h(
+              'span',
+              {
+                className: 'asum-mono',
+                style: isLocked ? { fontWeight: '600', color: '#f28b82' } : { fontWeight: '600' },
+              },
+              isLocked ? '100% · LOCKED' : `${meter.displayPct.toFixed(1)}%`
+            )
       ),
       h(
         'div',
@@ -342,7 +359,9 @@ export class UsageMeterHud {
           {},
           isLocked
             ? `Locked at ${fmtM(meter.used)} ${useW5 ? '5x' : 'raw'} • 0 left`
-            : `${fmtM(meter.used)} / ${fmtM(meter.limit)} ${useW5 ? '5x' : 'raw'}`
+            : isResumed
+              ? formatResumedHudSubtitle(quotaState)
+              : `${fmtM(meter.used)} / ${fmtM(meter.limit)} ${useW5 ? '5x' : 'raw'}`
         ),
         h('span', {}, `${bucket.turns} turns`)
       ),
