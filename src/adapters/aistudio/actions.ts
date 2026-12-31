@@ -55,8 +55,7 @@ import {
   findSavePromptActionButton,
   findSavePromptDialog,
   findSavePromptNameInput,
-  findSidebarHistoryNavItem,
-  findSidebarPinsAnchor,
+  findSidebarTopAnchor,
   findSystemInstructionsToggle,
   findThinkingLevelControl,
   findToolToggleMap,
@@ -67,7 +66,6 @@ import {
   hasCompletedModelTurnFooter,
   inspectTurnError,
   isGenerating,
-  isLeftSidebarCollapsed,
   isModelSelectionDrawerOpen,
   isNewChatPath,
   isRunSettingsPanelCollapsed,
@@ -77,7 +75,7 @@ import {
   readCarouselRowModelInfo,
   readModelForMeter,
   readThinkingLevel,
-  SIDEBAR_HISTORY_TOGGLE_ATTR,
+  SIDEBAR_PINS_ATTR,
   SIDEBAR_RECENTS_ATTR,
   stripModelBadgeText,
 } from './selectors';
@@ -94,9 +92,9 @@ import type {
   RerunLastTurnOptions,
   SetPromptTextOptions,
   SetSystemInstructionsOptions,
-  SidebarHistoryRecentsCallbacks,
   SidebarPinnedCallbacks,
   SidebarPinnedItem,
+  SidebarRecentCallbacks,
   SidebarRecentItem,
   StreamCompleteResult,
   SubmitPromptOptions,
@@ -283,25 +281,28 @@ export async function setSystemInstructionsValue(
   return true;
 }
 
-const SIDEBAR_PINS_ATTR = 'data-aispp-sidebar-pins';
 const SIDEBAR_PINS_STYLE_ATTR = 'data-aispp-sidebar-pins-style';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const SIDEBAR_PIN_SVG_PATH =
   'M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z';
+const SIDEBAR_CLOCK_SVG_PATH =
+  'M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z';
 const SIDEBAR_CHAIN_SVG_PATH =
   'M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z';
 const SIDEBAR_CHEVRON_SVG_PATH =
   'M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z';
 
 const sidebarPinsCallbacksMap = new WeakMap<HTMLElement, SidebarPinnedCallbacks>();
+const sidebarRecentsCallbacksMap = new WeakMap<HTMLElement, SidebarRecentCallbacks>();
 
 export const SIDEBAR_PINS_CSS = `
-section[${SIDEBAR_PINS_ATTR}="1"] {
+section[${SIDEBAR_PINS_ATTR}="1"],
+section[${SIDEBAR_RECENTS_ATTR}="1"] {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  margin: 4px 0 8px;
-  padding: 2px 8px 10px;
+  margin: 4px 0 6px;
+  padding: 2px 8px 8px;
   background: transparent;
   border: none;
   border-radius: 0;
@@ -309,7 +310,8 @@ section[${SIDEBAR_PINS_ATTR}="1"] {
   font-family: inherit;
   box-sizing: border-box;
 }
-section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed {
+section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed,
+section[${SIDEBAR_RECENTS_ATTR}="1"].is-collapsed {
   gap: 0;
   padding-bottom: 6px;
 }
@@ -361,7 +363,8 @@ section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed {
   opacity: 0.78;
   transition: transform 0.15s ease, opacity 0.12s ease;
 }
-section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed .aispp-sp-chevron {
+section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed .aispp-sp-chevron,
+section[${SIDEBAR_RECENTS_ATTR}="1"].is-collapsed .aispp-sp-chevron {
   transform: rotate(-90deg);
 }
 .aispp-sp-count {
@@ -421,7 +424,8 @@ section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed .aispp-sp-chevron {
   background: rgba(255, 255, 255, 0.2);
   border-radius: 999px;
 }
-.aispp-sp-item {
+.aispp-sp-item,
+.aispp-sr-item {
   position: relative;
   display: flex;
   flex-direction: column;
@@ -430,13 +434,16 @@ section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed .aispp-sp-chevron {
   border-radius: 10px;
   transition: background 0.12s ease;
 }
-.aispp-sp-item:hover {
+.aispp-sp-item:hover,
+.aispp-sr-item:hover {
   background: rgba(255, 255, 255, 0.07);
 }
-.aispp-sp-item.is-active {
+.aispp-sp-item.is-active,
+.aispp-sr-item.is-active {
   background: rgba(255, 255, 255, 0.1);
 }
-.aispp-sp-item.is-active::before {
+.aispp-sp-item.is-active::before,
+.aispp-sr-item.is-active::before {
   content: '';
   position: absolute;
   left: 1px;
@@ -448,7 +455,10 @@ section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed .aispp-sp-chevron {
 }
 .aispp-sp-link,
 .aispp-sp-link:visited,
-.aispp-sp-link:link {
+.aispp-sp-link:link,
+.aispp-sr-link,
+.aispp-sr-link:visited,
+.aispp-sr-link:link {
   display: flex;
   align-items: flex-start;
   gap: 8px;
@@ -459,11 +469,15 @@ section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed .aispp-sp-chevron {
 }
 .aispp-sp-item:hover .aispp-sp-link,
 .aispp-sp-link:hover,
-.aispp-sp-item.is-active .aispp-sp-link {
+.aispp-sp-item.is-active .aispp-sp-link,
+.aispp-sr-item:hover .aispp-sr-link,
+.aispp-sr-link:hover,
+.aispp-sr-item.is-active .aispp-sr-link {
   color: #ffffff !important;
   text-decoration: none !important;
 }
-.aispp-sp-link:focus-visible {
+.aispp-sp-link:focus-visible,
+.aispp-sr-link:focus-visible {
   outline: 2px solid #8ab4f8;
   outline-offset: 2px;
   border-radius: 6px;
@@ -476,10 +490,12 @@ section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed .aispp-sp-chevron {
   color: rgba(227, 227, 227, 0.58);
   transition: color 0.12s ease;
 }
-.aispp-sp-item:hover .aispp-sp-icon {
+.aispp-sp-item:hover .aispp-sp-icon,
+.aispp-sr-item:hover .aispp-sp-icon {
   color: rgba(255, 255, 255, 0.85);
 }
-.aispp-sp-item.is-active .aispp-sp-icon {
+.aispp-sp-item.is-active .aispp-sp-icon,
+.aispp-sr-item.is-active .aispp-sp-icon {
   color: #8ab4f8;
 }
 .aispp-sp-label {
@@ -494,15 +510,72 @@ section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed .aispp-sp-chevron {
   font-weight: 400;
   word-break: break-word;
 }
-.aispp-sp-item.is-active .aispp-sp-label {
+.aispp-sp-item.is-active .aispp-sp-label,
+.aispp-sr-item.is-active .aispp-sp-label {
   font-weight: 500;
 }
 .aispp-sp-sub {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   padding-left: 22px;
 }
-.aispp-sp-chain-btn {
+.aispp-sp-all-link,
+.aispp-sp-all-link:link,
+.aispp-sp-all-link:visited {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  line-height: 1.2;
+  color: rgba(227, 227, 227, 0.56) !important;
+  text-decoration: none !important;
+  opacity: 0.82;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+.aispp-sp-all-link:hover,
+.aispp-sp-all-link:focus-visible {
+  background: rgba(255, 255, 255, 0.09);
+  color: #ffffff !important;
+  text-decoration: none !important;
+  opacity: 1;
+  outline: none;
+}
+.aispp-sp-all-link:focus-visible {
+  outline: 2px solid #8ab4f8;
+  outline-offset: 1px;
+}
+.aispp-sp-age {
+  font-size: 11px;
+  line-height: 1.2;
+  color: rgba(227, 227, 227, 0.48);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.aispp-sp-recent-pin {
+  display: inline-flex;
+  align-items: center;
+  color: rgba(227, 227, 227, 0.46);
+}
+.aispp-sp-recent-pin-icon {
+  width: 11px;
+  height: 11px;
+  display: block;
+}
+.aispp-sp-empty {
+  padding: 6px 8px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: rgba(227, 227, 227, 0.52);
+}
+.aispp-sp-chain-btn,
+.aispp-sr-chain-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -521,7 +594,9 @@ section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed .aispp-sp-chevron {
   transition: background 0.13s ease, border-color 0.13s ease, color 0.13s ease;
 }
 .aispp-sp-chain-btn:hover,
-.aispp-sp-chain-btn.is-open {
+.aispp-sp-chain-btn.is-open,
+.aispp-sr-chain-btn:hover,
+.aispp-sr-chain-btn.is-open {
   background: rgba(138, 180, 248, 0.25);
   border-color: rgba(138, 180, 248, 0.72);
   color: #aecbfa;
@@ -542,7 +617,8 @@ section[${SIDEBAR_PINS_ATTR}="1"].is-collapsed .aispp-sp-chevron {
   border-color: rgba(154, 160, 166, 0.64);
   color: #e8eaed;
 }
-.aispp-sp-chain-btn:focus-visible {
+.aispp-sp-chain-btn:focus-visible,
+.aispp-sr-chain-btn:focus-visible {
   outline: 2px solid #8ab4f8;
   outline-offset: 2px;
 }
@@ -603,15 +679,24 @@ function findNativeSidebarLinkForChat(chatId: string): HTMLAnchorElement | null 
   return null;
 }
 
+function cleanupSidebarSectionsStyleIfUnused(): void {
+  if (
+    !document.querySelector(`section[${SIDEBAR_PINS_ATTR}="1"]`) &&
+    !document.querySelector(`section[${SIDEBAR_RECENTS_ATTR}="1"]`)
+  ) {
+    document.querySelectorAll(`style[${SIDEBAR_PINS_STYLE_ATTR}="1"]`).forEach((el) => el.remove());
+  }
+}
+
 export function removeSidebarPinnedSection(): void {
   document.querySelectorAll(`section[${SIDEBAR_PINS_ATTR}="1"]`).forEach((el) => el.remove());
-  document.querySelectorAll(`style[${SIDEBAR_PINS_STYLE_ATTR}="1"]`).forEach((el) => el.remove());
+  cleanupSidebarSectionsStyleIfUnused();
 }
 
 /**
- * Mounts or updates a clean native-styled "PINNED" section inside AI Studio's
- * expanded left sidebar. Returns true when mounted, false if sidebar is collapsed/absent
- * or item list is empty. Zero innerHTML usage.
+ * Mounts or updates a clean native-styled "PINNED" section at the very top of AI Studio's
+ * expanded left sidebar (strictly above EXPLORE). Returns true when mounted, false if sidebar
+ * is collapsed/absent or item list is empty.
  */
 export function mountSidebarPinnedSection(
   items: readonly SidebarPinnedItem[],
@@ -622,9 +707,9 @@ export function mountSidebarPinnedSection(
     return false;
   }
 
-  const anchor = findSidebarPinsAnchor();
+  const anchor = findSidebarTopAnchor();
   if (!anchor) {
-    document.querySelectorAll(`section[${SIDEBAR_PINS_ATTR}="1"]`).forEach((el) => el.remove());
+    removeSidebarPinnedSection();
     return false;
   }
 
@@ -649,12 +734,24 @@ export function mountSidebarPinnedSection(
     ]),
   });
 
-  let section = document.querySelector<HTMLElement>(`section[${SIDEBAR_PINS_ATTR}="1"]`);
-  if (
-    section &&
+  const existingSections = Array.from(
+    document.querySelectorAll<HTMLElement>(`section[${SIDEBAR_PINS_ATTR}="1"]`)
+  );
+  let section = existingSections[0] ?? null;
+  for (let i = 1; i < existingSections.length; i++) {
+    existingSections[i].remove();
+  }
+
+  const existingRecent = anchor.container.querySelector<HTMLElement>(
+    `:scope > section[${SIDEBAR_RECENTS_ATTR}="1"]`
+  );
+  const desiredBefore = existingRecent ?? anchor.insertBefore;
+  const alreadyInPosition =
+    section !== null &&
     section.parentElement === anchor.container &&
-    section.dataset.aisppPinsSig === signature
-  ) {
+    section.nextElementSibling === desiredBefore;
+
+  if (section && alreadyInPosition && section.dataset.aisppPinsSig === signature) {
     sidebarPinsCallbacksMap.set(section, resolvedCallbacks);
     return true;
   }
@@ -662,6 +759,7 @@ export function mountSidebarPinnedSection(
   if (!section) {
     section = document.createElement('section');
     section.setAttribute(SIDEBAR_PINS_ATTR, '1');
+    section.setAttribute('data-aispp-root', '1');
     section.setAttribute('aria-label', 'Pinned chats');
   } else {
     while (section.firstChild) {
@@ -815,9 +913,9 @@ export function mountSidebarPinnedSection(
 
   section.appendChild(listEl);
 
-  if (section.parentElement !== anchor.container) {
-    if (anchor.insertBefore && anchor.insertBefore.parentElement === anchor.container) {
-      anchor.container.insertBefore(section, anchor.insertBefore);
+  if (!alreadyInPosition) {
+    if (desiredBefore && desiredBefore.parentElement === anchor.container) {
+      anchor.container.insertBefore(section, desiredBefore);
     } else {
       anchor.container.prepend(section);
     }
@@ -826,437 +924,32 @@ export function mountSidebarPinnedSection(
   return true;
 }
 
-const SIDEBAR_RECENTS_STYLE_ATTR = 'data-aispp-sidebar-recents-style';
-const sidebarRecentsToggleCallbacksMap = new WeakMap<HTMLElement, SidebarHistoryRecentsCallbacks>();
-const sidebarRecentsSectionCallbacksMap = new WeakMap<HTMLElement, SidebarHistoryRecentsCallbacks>();
-const sidebarHistoryModifiedHosts = new Map<HTMLElement, string>();
-
-export const SIDEBAR_RECENTS_CSS = `
-button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"] {
-  position: absolute;
-  right: 6px;
-  top: 50%;
-  transform: translateY(-50%);
-  z-index: 10;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  margin: 0;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: rgba(227, 227, 227, 0.66);
-  font-family: inherit;
-  font-size: 12px;
-  line-height: 1;
-  cursor: pointer;
-  user-select: none;
-  transition: background 0.12s ease, color 0.12s ease;
-}
-button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"]:hover,
-button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"][aria-expanded="true"] {
-  background: rgba(255, 255, 255, 0.11);
-  color: #ffffff;
-}
-button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"]:focus-visible {
-  outline: 2px solid #8ab4f8;
-  outline-offset: 1px;
-}
-
-section[${SIDEBAR_RECENTS_ATTR}="1"] {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin: 2px 8px 8px 12px;
-  padding: 5px 5px 4px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.035);
-  border: 1px solid rgba(255, 255, 255, 0.075);
-  font-family: inherit;
-  box-sizing: border-box;
-}
-.aispp-sh-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  max-height: 260px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
-}
-.aispp-sh-list::-webkit-scrollbar {
-  width: 5px;
-}
-.aispp-sh-list::-webkit-scrollbar-track {
-  background: transparent;
-}
-.aispp-sh-list::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.2);
-  border-radius: 999px;
-}
-.aispp-sh-item {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 5px 7px;
-  border-radius: 8px;
-  transition: background 0.12s ease;
-}
-.aispp-sh-item:hover {
-  background: rgba(255, 255, 255, 0.07);
-}
-.aispp-sh-item.is-active {
-  background: rgba(255, 255, 255, 0.1);
-}
-.aispp-sh-item.is-active::before {
-  content: '';
-  position: absolute;
-  left: 1px;
-  top: 6px;
-  bottom: 6px;
-  width: 3px;
-  border-radius: 999px;
-  background: #8ab4f8;
-}
-.aispp-sh-link,
-.aispp-sh-link:visited,
-.aispp-sh-link:link {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 6px;
-  min-width: 0;
-  color: #e3e3e3 !important;
-  text-decoration: none !important;
-  cursor: pointer;
-}
-.aispp-sh-item:hover .aispp-sh-link,
-.aispp-sh-link:hover,
-.aispp-sh-item.is-active .aispp-sh-link {
-  color: #ffffff !important;
-  text-decoration: none !important;
-}
-.aispp-sh-link:focus-visible {
-  outline: 2px solid #8ab4f8;
-  outline-offset: 2px;
-  border-radius: 6px;
-}
-.aispp-sh-title {
-  flex: 1;
-  min-width: 0;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  font-size: 12.5px;
-  line-height: 1.32;
-  font-weight: 400;
-  word-break: break-word;
-}
-.aispp-sh-item.is-active .aispp-sh-title {
-  font-weight: 500;
-}
-.aispp-sh-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-  margin-top: 2px;
-  color: rgba(227, 227, 227, 0.5);
-  font-size: 10.5px;
-  line-height: 1.1;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.aispp-sh-pin-icon {
-  width: 11px;
-  height: 11px;
-  flex-shrink: 0;
-  opacity: 0.72;
-}
-.aispp-sh-sub {
-  display: flex;
-  align-items: center;
-  padding-left: 1px;
-}
-.aispp-sh-chain-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid rgba(138, 180, 248, 0.38);
-  background: rgba(138, 180, 248, 0.13);
-  color: #8ab4f8;
-  font-family: inherit;
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1.25;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 0.13s ease, border-color 0.13s ease, color 0.13s ease;
-}
-.aispp-sh-chain-btn:hover,
-.aispp-sh-chain-btn.is-open {
-  background: rgba(138, 180, 248, 0.25);
-  border-color: rgba(138, 180, 248, 0.72);
-  color: #aecbfa;
-}
-.aispp-sh-chain-btn:focus-visible {
-  outline: 2px solid #8ab4f8;
-  outline-offset: 2px;
-}
-.aispp-sh-empty {
-  padding: 8px 7px;
-  font-size: 11.5px;
-  line-height: 1.4;
-  color: rgba(227, 227, 227, 0.56);
-}
-.aispp-sh-footer {
-  margin-top: 3px;
-  padding-top: 4px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-}
-.aispp-sh-footer-link,
-.aispp-sh-footer-link:visited,
-.aispp-sh-footer-link:link {
-  display: block;
-  padding: 4px 7px;
-  border-radius: 7px;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: rgba(138, 180, 248, 0.9) !important;
-  text-decoration: none !important;
-  transition: background 0.12s ease, color 0.12s ease;
-}
-.aispp-sh-footer-link:hover {
-  background: rgba(138, 180, 248, 0.12);
-  color: #aecbfa !important;
-  text-decoration: none !important;
-}
-.aispp-sh-footer-link:focus-visible {
-  outline: 2px solid #8ab4f8;
-  outline-offset: 1px;
-}
-body.light-theme button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"],
-html.light-theme button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"],
-[data-theme="light"] button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"] {
-  color: rgba(60, 64, 67, 0.72);
-}
-body.light-theme button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"]:hover,
-body.light-theme button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"][aria-expanded="true"],
-html.light-theme button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"]:hover,
-html.light-theme button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"][aria-expanded="true"],
-[data-theme="light"] button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"]:hover,
-[data-theme="light"] button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"][aria-expanded="true"] {
-  background: rgba(60, 64, 67, 0.1);
-  color: #202124;
-}
-body.light-theme section[${SIDEBAR_RECENTS_ATTR}="1"],
-html.light-theme section[${SIDEBAR_RECENTS_ATTR}="1"],
-[data-theme="light"] section[${SIDEBAR_RECENTS_ATTR}="1"] {
-  background: rgba(60, 64, 67, 0.04);
-  border-color: rgba(60, 64, 67, 0.12);
-}
-body.light-theme .aispp-sh-item:hover,
-html.light-theme .aispp-sh-item:hover,
-[data-theme="light"] .aispp-sh-item:hover {
-  background: rgba(60, 64, 67, 0.07);
-}
-body.light-theme .aispp-sh-item.is-active,
-html.light-theme .aispp-sh-item.is-active,
-[data-theme="light"] .aispp-sh-item.is-active {
-  background: rgba(26, 115, 232, 0.1);
-}
-body.light-theme .aispp-sh-item.is-active::before,
-html.light-theme .aispp-sh-item.is-active::before,
-[data-theme="light"] .aispp-sh-item.is-active::before {
-  background: #1a73e8;
-}
-body.light-theme .aispp-sh-link,
-body.light-theme .aispp-sh-link:visited,
-body.light-theme .aispp-sh-link:link,
-html.light-theme .aispp-sh-link,
-html.light-theme .aispp-sh-link:visited,
-html.light-theme .aispp-sh-link:link,
-[data-theme="light"] .aispp-sh-link,
-[data-theme="light"] .aispp-sh-link:visited,
-[data-theme="light"] .aispp-sh-link:link {
-  color: #202124 !important;
-}
-body.light-theme .aispp-sh-meta,
-body.light-theme .aispp-sh-empty,
-html.light-theme .aispp-sh-meta,
-html.light-theme .aispp-sh-empty,
-[data-theme="light"] .aispp-sh-meta,
-[data-theme="light"] .aispp-sh-empty {
-  color: #5f6368;
-}
-body.light-theme .aispp-sh-chain-btn,
-html.light-theme .aispp-sh-chain-btn,
-[data-theme="light"] .aispp-sh-chain-btn {
-  color: #1a73e8;
-  border-color: rgba(26, 115, 232, 0.42);
-  background: rgba(26, 115, 232, 0.1);
-}
-body.light-theme .aispp-sh-footer,
-html.light-theme .aispp-sh-footer,
-[data-theme="light"] .aispp-sh-footer {
-  border-top-color: rgba(60, 64, 67, 0.12);
-}
-body.light-theme .aispp-sh-footer-link,
-body.light-theme .aispp-sh-footer-link:visited,
-body.light-theme .aispp-sh-footer-link:link,
-html.light-theme .aispp-sh-footer-link,
-html.light-theme .aispp-sh-footer-link:visited,
-html.light-theme .aispp-sh-footer-link:link,
-[data-theme="light"] .aispp-sh-footer-link,
-[data-theme="light"] .aispp-sh-footer-link:visited,
-[data-theme="light"] .aispp-sh-footer-link:link {
-  color: #1a73e8 !important;
-}
-`;
-
-function ensureSidebarRecentsStyle(): void {
-  const existing = document.querySelector<HTMLStyleElement>(
-    `style[${SIDEBAR_RECENTS_STYLE_ATTR}="1"]`
-  );
-  if (existing) {
-    if (existing.textContent !== SIDEBAR_RECENTS_CSS) {
-      existing.textContent = SIDEBAR_RECENTS_CSS;
-    }
-    return;
-  }
-  const parent = document.head || document.documentElement;
-  if (!parent) return;
-  const style = document.createElement('style');
-  style.setAttribute(SIDEBAR_RECENTS_STYLE_ATTR, '1');
-  style.textContent = SIDEBAR_RECENTS_CSS;
-  parent.appendChild(style);
-}
-
-function restoreSidebarHistoryHostPositions(keepHost?: HTMLElement | null): void {
-  for (const [host, prevPos] of Array.from(sidebarHistoryModifiedHosts.entries())) {
-    if (host === keepHost && host.isConnected) continue;
-    if (host.isConnected) {
-      host.style.position = prevPos;
-    }
-    sidebarHistoryModifiedHosts.delete(host);
-  }
-}
-
-function removeSidebarHistoryRecentsNodesOnly(): void {
-  document.querySelectorAll(`button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"]`).forEach((el) => el.remove());
+export function removeSidebarRecentSection(): void {
   document.querySelectorAll(`section[${SIDEBAR_RECENTS_ATTR}="1"]`).forEach((el) => el.remove());
-  restoreSidebarHistoryHostPositions(null);
-}
-
-export function removeSidebarHistoryRecents(): void {
-  removeSidebarHistoryRecentsNodesOnly();
-  document.querySelectorAll(`style[${SIDEBAR_RECENTS_STYLE_ATTR}="1"]`).forEach((el) => el.remove());
+  cleanupSidebarSectionsStyleIfUnused();
 }
 
 /**
- * Mounts or updates the inline `History ▸` chevron toggle on AI Studio's native History
- * sidebar item and (when expanded) the collapsible recent-chats dropdown directly below it.
- * Cleanly hides both when the left sidebar is collapsed to icon-only mode.
- * Pure DOM construction; idempotent across Angular re-renders.
+ * Mounts or updates the unified flat "RECENT" section directly below "PINNED" (or at the
+ * very top of the sidebar above EXPLORE when no pins are present). Leaves AI Studio's native
+ * History item completely untouched and hides cleanly when the left sidebar is collapsed.
  */
-export function mountSidebarHistoryRecents(
+export function mountSidebarRecentSection(
   items: readonly SidebarRecentItem[],
-  callbacks: SidebarHistoryRecentsCallbacks
+  callbacks: SidebarRecentCallbacks
 ): boolean {
-  const sidebar = findLeftSidebar();
-  if (!sidebar || isLeftSidebarCollapsed(sidebar)) {
-    removeSidebarHistoryRecentsNodesOnly();
+  const anchor = findSidebarTopAnchor();
+  if (!anchor) {
+    removeSidebarRecentSection();
     return false;
   }
 
-  const historyItem = findSidebarHistoryNavItem(sidebar);
-  if (!historyItem || !historyItem.parentElement) {
-    removeSidebarHistoryRecentsNodesOnly();
-    return false;
-  }
+  ensureSidebarPinsStyle();
 
-  ensureSidebarRecentsStyle();
-  restoreSidebarHistoryHostPositions(historyItem);
-
-  const expanded = Boolean(callbacks.expanded);
-
-  // Remove any stale chevron buttons on previous/detached Angular History nodes
-  document
-    .querySelectorAll<HTMLButtonElement>(`button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"]`)
-    .forEach((btn) => {
-      if (btn.parentElement !== historyItem) {
-        btn.remove();
-      }
-    });
-
-  // Ensure History row can position the right-aligned chevron cleanly
-  if (!sidebarHistoryModifiedHosts.has(historyItem)) {
-    const computedPos = getComputedStyle(historyItem).position;
-    if (computedPos === 'static') {
-      sidebarHistoryModifiedHosts.set(historyItem, historyItem.style.position);
-      historyItem.style.position = 'relative';
-    }
-  }
-
-  let toggleBtn = historyItem.querySelector<HTMLButtonElement>(
-    `:scope > button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"]`
-  );
-  if (!toggleBtn) {
-    toggleBtn = h(
-      'button',
-      {
-        type: 'button',
-        className: 'aispp-sh-toggle',
-        'aria-controls': 'aispp-sh-dropdown',
-        'aria-label': 'Toggle recent chats',
-        title: 'Recent chats',
-      },
-      expanded ? '▾' : '▸'
-    );
-    toggleBtn.setAttribute(SIDEBAR_HISTORY_TOGGLE_ATTR, '1');
-    toggleBtn.setAttribute('data-aispp-root', '1');
-
-    toggleBtn.addEventListener('mousedown', (e) => {
-      e.stopPropagation();
-    });
-    toggleBtn.addEventListener('auxclick', (e) => {
-      e.stopPropagation();
-    });
-    toggleBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const cb = sidebarRecentsToggleCallbacksMap.get(toggleBtn!);
-      if (!cb) return;
-      cb.onToggleExpanded(!cb.expanded);
-    });
-
-    historyItem.appendChild(toggleBtn);
-  }
-
-  sidebarRecentsToggleCallbacksMap.set(toggleBtn, callbacks);
-  toggleBtn.setAttribute('aria-expanded', String(expanded));
-  const glyph = expanded ? '▾' : '▸';
-  if (toggleBtn.textContent !== glyph) {
-    toggleBtn.textContent = glyph;
-  }
-
-  // Collapsed state: keep chevron mounted, remove dropdown section cleanly
-  if (!expanded) {
-    document.querySelectorAll(`section[${SIDEBAR_RECENTS_ATTR}="1"]`).forEach((el) => el.remove());
-    return true;
-  }
-
-  const signature = JSON.stringify(
-    items.map((it) => [
+  const isCollapsed = Boolean(callbacks.collapsed);
+  const signature = JSON.stringify({
+    collapsed: isCollapsed,
+    items: items.map((it) => [
       it.promptId,
       it.title,
       it.href,
@@ -1266,10 +959,9 @@ export function mountSidebarHistoryRecents(
       it.isActive,
       it.isTargetActive,
       it.isPinned,
-    ])
-  );
+    ]),
+  });
 
-  // Deduplicate any stale sections
   const existingSections = Array.from(
     document.querySelectorAll<HTMLElement>(`section[${SIDEBAR_RECENTS_ATTR}="1"]`)
   );
@@ -1278,20 +970,23 @@ export function mountSidebarHistoryRecents(
     existingSections[i].remove();
   }
 
-  const expectedParent = historyItem.parentElement;
-  const alreadyPositioned =
+  const existingPins = anchor.container.querySelector<HTMLElement>(
+    `:scope > section[${SIDEBAR_PINS_ATTR}="1"]`
+  );
+  const alreadyInPosition =
     section !== null &&
-    section.parentElement === expectedParent &&
-    historyItem.nextElementSibling === section;
+    section.parentElement === anchor.container &&
+    (existingPins
+      ? existingPins.nextElementSibling === section
+      : section.nextElementSibling === anchor.insertBefore);
 
-  if (section && alreadyPositioned && section.dataset.aisppRecentsSig === signature) {
-    sidebarRecentsSectionCallbacksMap.set(section, callbacks);
+  if (section && alreadyInPosition && section.dataset.aisppRecentsSig === signature) {
+    sidebarRecentsCallbacksMap.set(section, callbacks);
     return true;
   }
 
   if (!section) {
     section = h('section', {
-      id: 'aispp-sh-dropdown',
       'aria-label': 'Recent chats',
     });
     section.setAttribute(SIDEBAR_RECENTS_ATTR, '1');
@@ -1301,57 +996,95 @@ export function mountSidebarHistoryRecents(
       section.removeChild(section.firstChild);
     }
   }
+  section.classList.toggle('is-collapsed', isCollapsed);
   section.dataset.aisppRecentsSig = signature;
-  sidebarRecentsSectionCallbacksMap.set(section, callbacks);
+  sidebarRecentsCallbacksMap.set(section, callbacks);
 
-  const listEl = h('div', { className: 'aispp-sh-list' });
+  const head = h('div', { className: 'aispp-sp-head' });
+
+  const chevronSvg = createSidebarSvgIcon(SIDEBAR_CHEVRON_SVG_PATH, 'aispp-sp-chevron');
+  const titleSpan = h('span', {}, 'Recent');
+  const toggleBtn = h(
+    'button',
+    {
+      type: 'button',
+      className: 'aispp-sp-toggle',
+      'aria-expanded': String(!isCollapsed),
+      'aria-controls': 'aispp-sp-recents-list',
+      title: isCollapsed ? 'Expand recent chats' : 'Collapse recent chats',
+    },
+    chevronSvg,
+    titleSpan
+  );
+
+  if (isCollapsed) {
+    toggleBtn.appendChild(h('span', { className: 'aispp-sp-count' }, `(${items.length})`));
+  }
+
+  toggleBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const cb = sidebarRecentsCallbacksMap.get(section!);
+    cb?.onToggleCollapsed(!Boolean(cb.collapsed));
+  });
+
+  const allLink = h(
+    'a',
+    {
+      href: '/library',
+      className: 'aispp-sp-all-link',
+      title: 'Open full History',
+      'aria-label': 'Open full History',
+    },
+    'All'
+  );
+  allLink.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) {
+      return;
+    }
+    if (isLibraryRoute(location.pathname)) {
+      e.preventDefault();
+      return;
+    }
+    e.preventDefault();
+    navigateToLibrary();
+  });
+
+  head.append(toggleBtn, allLink);
+  section.appendChild(head);
+
+  const listEl = h('div', {
+    id: 'aispp-sp-recents-list',
+    className: 'aispp-sp-list',
+  });
+  listEl.hidden = isCollapsed;
 
   if (items.length === 0) {
-    listEl.appendChild(
-      h('div', { className: 'aispp-sh-empty' }, 'Open History once to populate recent chats.')
-    );
+    listEl.appendChild(h('div', { className: 'aispp-sp-empty' }, 'Open History once to sync.'));
   } else {
     for (const item of items) {
       const rowEl = h('div', {
-        className: `aispp-sh-item${item.isActive ? ' is-active' : ''}`,
+        className: `aispp-sr-item${item.isActive ? ' is-active' : ''}`,
         dataset: { aisppRecentPrompt: item.promptId },
       });
 
-      const titleSpan = h('span', { className: 'aispp-sh-title' }, item.title);
-      const metaSpan = h('span', { className: 'aispp-sh-meta' });
-
-      if (item.isPinned) {
-        const pinIcon = createSidebarSvgIcon(SIDEBAR_PIN_SVG_PATH, 'aispp-sh-pin-icon');
-        const pinWrap = h(
-          'span',
-          {
-            className: 'aispp-sh-pin',
-            title: 'Pinned',
-            'aria-label': 'Pinned',
-          },
-          pinIcon
-        );
-        metaSpan.appendChild(pinWrap);
-      }
-
-      if (item.ageText) {
-        metaSpan.appendChild(h('span', { className: 'aispp-sh-age' }, item.ageText));
-      }
-
+      const iconSvg = createSidebarSvgIcon(SIDEBAR_CLOCK_SVG_PATH, 'aispp-sp-icon');
+      const labelSpan = h('span', { className: 'aispp-sp-label' }, item.title);
       const link = h(
         'a',
         {
           href: item.href,
-          className: `aispp-sh-link${item.isActive ? ' is-active' : ''}`,
+          className: `aispp-sr-link${item.isActive ? ' is-active' : ''}`,
           title: item.title,
           dataset: { aisppRecentPrompt: item.promptId },
         },
-        titleSpan,
-        metaSpan
+        iconSvg,
+        labelSpan
       );
 
       // Middle-click / modifier-click -> native browser link behavior;
-      // Plain left-click -> SPA link when present or no-op when already on this exact chat.
+      // Plain left-click -> preserve SPA navigation when a sidebar link exists or no-op if already on promptId.
       link.addEventListener('click', (e) => {
         if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) {
           e.stopPropagation();
@@ -1370,32 +1103,59 @@ export function mountSidebarHistoryRecents(
 
       rowEl.appendChild(link);
 
-      // Sibling lineage inspector pill (NEVER nested inside <a>)
-      if (item.chainCount > 1) {
-        const subRow = h('div', { className: 'aispp-sh-sub' });
-        const chainBtn = h(
-          'button',
-          {
-            type: 'button',
-            className: 'aispp-sh-chain-btn',
-            title: `Inspect all ${item.chainCount} chats in this lineage`,
-            'aria-haspopup': 'dialog',
-            'aria-expanded': 'false',
-            dataset: {
-              aisppSidebarRecentChainBtn: '1',
-              aisppLineagePrompt: item.promptId,
+      // Compact sibling metadata row (never nested inside <a>): optional lineage pill + compact age + subtle pin icon
+      const hasSubRow = item.chainCount > 1 || Boolean(item.ageText) || item.isPinned;
+      if (hasSubRow) {
+        const subRow = h('div', { className: 'aispp-sp-sub' });
+
+        if (item.chainCount > 1) {
+          const chainIcon = createSidebarSvgIcon(SIDEBAR_CHAIN_SVG_PATH, 'aispp-sp-chain-icon');
+          const chainText = h('span', {}, `${item.chainCount} chats ▾`);
+          const chainBtn = h(
+            'button',
+            {
+              type: 'button',
+              className: 'aispp-sr-chain-btn',
+              title: `Inspect all ${item.chainCount} chats in this lineage`,
+              'aria-haspopup': 'dialog',
+              'aria-expanded': 'false',
+              dataset: {
+                aisppSidebarRecentChainBtn: '1',
+                aisppLineagePrompt: item.promptId,
+              },
             },
-          },
-          `⛓ ${item.chainCount} chats ▾`
-        );
+            chainIcon,
+            chainText
+          );
 
-        chainBtn.addEventListener('click', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          sidebarRecentsSectionCallbacksMap.get(section!)?.onLineagePillClick?.(item, chainBtn);
-        });
+          chainBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            sidebarRecentsCallbacksMap.get(section!)?.onLineagePillClick?.(item, chainBtn);
+          });
 
-        subRow.appendChild(chainBtn);
+          subRow.appendChild(chainBtn);
+        }
+
+        if (item.ageText) {
+          subRow.appendChild(h('span', { className: 'aispp-sp-age' }, item.ageText));
+        }
+
+        if (item.isPinned) {
+          const pinSvg = createSidebarSvgIcon(SIDEBAR_PIN_SVG_PATH, 'aispp-sp-recent-pin-icon');
+          subRow.appendChild(
+            h(
+              'span',
+              {
+                className: 'aispp-sp-recent-pin',
+                title: 'Pinned',
+                'aria-label': 'Pinned',
+              },
+              pinSvg
+            )
+          );
+        }
+
         rowEl.appendChild(subRow);
       }
 
@@ -1405,32 +1165,14 @@ export function mountSidebarHistoryRecents(
 
   section.appendChild(listEl);
 
-  const footerLink = h(
-    'a',
-    {
-      href: '/library',
-      className: 'aispp-sh-footer-link',
-      title: 'View all chats in History',
-    },
-    'View all in History →'
-  );
-  footerLink.addEventListener('click', (e) => {
-    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) {
-      e.stopPropagation();
-      return;
+  if (!alreadyInPosition) {
+    if (existingPins && existingPins.parentElement === anchor.container) {
+      anchor.container.insertBefore(section, existingPins.nextSibling);
+    } else if (anchor.insertBefore && anchor.insertBefore.parentElement === anchor.container) {
+      anchor.container.insertBefore(section, anchor.insertBefore);
+    } else {
+      anchor.container.prepend(section);
     }
-    if (isLibraryRoute(location.pathname)) {
-      e.preventDefault();
-      return;
-    }
-    e.preventDefault();
-    navigateToLibrary();
-  });
-
-  section.appendChild(h('div', { className: 'aispp-sh-footer' }, footerLink));
-
-  if (!alreadyPositioned) {
-    expectedParent.insertBefore(section, historyItem.nextSibling);
   }
 
   return true;
@@ -3653,8 +3395,8 @@ export const aistudioActions: AiStudioActions = {
   setSystemInstructionsValue,
   mountSidebarPinnedSection,
   removeSidebarPinnedSection,
-  mountSidebarHistoryRecents,
-  removeSidebarHistoryRecents,
+  mountSidebarRecentSection,
+  removeSidebarRecentSection,
   replacePromptRange,
   setPromptText,
   writePromptTextSync,

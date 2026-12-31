@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  SIDEBAR_HISTORY_TOGGLE_ATTR,
+  SIDEBAR_PINS_ATTR,
   SIDEBAR_RECENTS_ATTR,
   aistudioAdapter,
-  findSidebarHistoryNavItem,
+  findSidebarTopAnchor,
   isLeftSidebarCollapsed,
-  removeSidebarHistoryRecents,
   removeSidebarPinnedSection,
+  removeSidebarRecentSection,
 } from '../src/adapters/aistudio';
 import { EventBus } from '../src/core/event-bus';
 import { PluginManager } from '../src/core/plugin-manager';
@@ -124,34 +124,72 @@ function createMockBridge(): MainBridgeClient {
   };
 }
 
-function createSidebarDom(opts: { width?: number; chatTitle?: string } = {}): {
+/**
+ * Mirrors AI Studio's live left sidebar DOM:
+ * ms-navbar -> .sidenav-content -> [EXPLORE group (Playground..History native <a> links), BUILD group]
+ */
+function createRealisticSidebarDom(opts: { width?: number; chatTitle?: string } = {}): {
   nav: HTMLElement;
-  historyLi: HTMLLIElement;
+  scrollContainer: HTMLDivElement;
+  exploreGroup: HTMLDivElement;
+  buildGroup: HTMLDivElement;
+  historyLink: HTMLAnchorElement;
   setWidth: (nextWidth: number) => void;
 } {
   let width = opts.width ?? 240;
-  const nav = document.createElement('nav');
+  const nav = document.createElement('ms-navbar');
   vi.spyOn(nav, 'getBoundingClientRect').mockImplementation(() => ({
     left: 0,
     top: 0,
     width,
-    height: 700,
+    height: 760,
     right: width,
-    bottom: 700,
+    bottom: 760,
     x: 0,
     y: 0,
     toJSON: () => ({}),
   }));
 
-  const ul = document.createElement('ul');
-  const playgroundLi = document.createElement('li');
-  playgroundLi.textContent = 'Playground';
-  const historyLi = document.createElement('li');
-  historyLi.textContent = 'History';
-  const buildLi = document.createElement('li');
-  buildLi.textContent = 'Build';
-  ul.append(playgroundLi, historyLi, buildLi);
-  nav.appendChild(ul);
+  const scrollContainer = document.createElement('div');
+  scrollContainer.className = 'sidenav-content';
+
+  const exploreGroup = document.createElement('div');
+  exploreGroup.className = 'nav-section';
+  const exploreLabel = document.createElement('div');
+  exploreLabel.className = 'nav-section-header';
+  exploreLabel.textContent = 'EXPLORE';
+
+  const makeLink = (href: string, label: string): HTMLAnchorElement => {
+    const a = document.createElement('a');
+    a.setAttribute('href', href);
+    a.textContent = label;
+    return a;
+  };
+
+  const playgroundLink = makeLink('/prompts/new_chat', 'Playground');
+  const imagesLink = makeLink('/generate-image', 'Images');
+  const videoLink = makeLink('/generate-video', 'Video');
+  const decisionsLink = makeLink('/decisions', 'Decisions');
+  const historyLink = makeLink('/library', 'History');
+  exploreGroup.append(
+    exploreLabel,
+    playgroundLink,
+    imagesLink,
+    videoLink,
+    decisionsLink,
+    historyLink
+  );
+
+  const buildGroup = document.createElement('div');
+  buildGroup.className = 'nav-section';
+  const buildLabel = document.createElement('div');
+  buildLabel.className = 'nav-section-header';
+  buildLabel.textContent = 'BUILD';
+  const appsLink = makeLink('/apps', 'Apps');
+  buildGroup.append(buildLabel, appsLink);
+
+  scrollContainer.append(exploreGroup, buildGroup);
+  nav.appendChild(scrollContainer);
   document.body.appendChild(nav);
 
   if (opts.chatTitle !== undefined) {
@@ -164,7 +202,10 @@ function createSidebarDom(opts: { width?: number; chatTitle?: string } = {}): {
 
   return {
     nav,
-    historyLi,
+    scrollContainer,
+    exploreGroup,
+    buildGroup,
+    historyLink,
     setWidth: (nextWidth: number) => {
       width = nextWidth;
     },
@@ -235,8 +276,14 @@ describe('recent-chats pure store & helpers', () => {
     );
     expect(list.map((e) => e.promptId)).toEqual(['prompt_beta_01', 'prompt_alpha_01']);
 
-    // Refuses to overwrite known title with empty, "Untitled", "Google AI Studio", or raw promptId
-    for (const badTitle of ['', '   ', 'Untitled', 'Untitled prompt', 'Google AI Studio', 'prompt_alpha_01']) {
+    for (const badTitle of [
+      '',
+      '   ',
+      'Untitled',
+      'Untitled prompt',
+      'Google AI Studio',
+      'prompt_alpha_01',
+    ]) {
       list = upsertRecentChat(
         list,
         { promptId: 'prompt_alpha_01', title: badTitle, updatedAt: 5000 },
@@ -249,7 +296,6 @@ describe('recent-chats pure store & helpers', () => {
       });
     }
 
-    // Prefers newer timestamp when incoming timestamp is older
     list = upsertRecentChat(
       list,
       { promptId: 'prompt_alpha_01', title: 'Project Alpha Renamed', updatedAt: 3000 },
@@ -261,7 +307,6 @@ describe('recent-chats pure store & helpers', () => {
       updatedAt: 5000,
     });
 
-    // Explicit touch updates timestamp even if different
     list = upsertRecentChat(
       list,
       { promptId: 'prompt_alpha_01', title: 'Project Alpha Renamed', updatedAt: 4500 },
@@ -270,7 +315,6 @@ describe('recent-chats pure store & helpers', () => {
     );
     expect(list[0].updatedAt).toBe(4500);
 
-    // Enforces maxEntries cap by keeping newest entries
     list = upsertRecentChat(
       list,
       { promptId: 'prompt_gamma_01', title: 'Project Gamma', updatedAt: 6000 },
@@ -358,9 +402,7 @@ describe('recent-chats pure store & helpers', () => {
   it('deduplicates lineage chains to latest member, respects limit, and flags active & pinned chats in chronological order', () => {
     const lineage = buildAlphaLineage();
     const pins: PinnedChat[] = [
-      // Pinned on root of Alpha chain -> lineage-aware isPinned should mark the deduplicated Alpha row
       { id: 'prompt_alpha_01', title: 'Project Alpha', pinnedAt: 1000, followLineage: true },
-      // Pinned standalone Gamma
       { id: 'prompt_gamma_01', title: 'Project Gamma', pinnedAt: 1000, followLineage: true },
     ];
 
@@ -382,7 +424,6 @@ describe('recent-chats pure store & helpers', () => {
     });
 
     expect(items).toHaveLength(3);
-    // Strict newest-first chronological order (pinned chats stay in order, not hidden or hoisted)
     expect(items.map((i) => i.promptId)).toEqual([
       'prompt_beta_01',
       'prompt_alpha_03',
@@ -423,7 +464,6 @@ describe('recent-chats pure store & helpers', () => {
   it('picks chain member by highest updatedAt and falls back to lineage head on ties or missing timestamps', () => {
     const lineage = buildAlphaLineage();
 
-    // Case 1: Older member in chain was revisited more recently -> highest updatedAt wins
     const byHighestTs = buildRecentDropdownItems({
       recents: [
         { promptId: 'prompt_alpha_01', title: 'Project Alpha Part 1', updatedAt: 9000 },
@@ -436,7 +476,6 @@ describe('recent-chats pure store & helpers', () => {
     expect(byHighestTs[0].promptId).toBe('prompt_alpha_01');
     expect(byHighestTs[0].chainCount).toBe(3);
 
-    // Case 2: Equal updatedAt -> falls back to lineage head (prompt_alpha_03)
     const byTieFallback = buildRecentDropdownItems({
       recents: [
         { promptId: 'prompt_alpha_01', title: 'Project Alpha Part 1', updatedAt: 5000 },
@@ -448,7 +487,6 @@ describe('recent-chats pure store & helpers', () => {
     expect(byTieFallback).toHaveLength(1);
     expect(byTieFallback[0].promptId).toBe('prompt_alpha_03');
 
-    // Case 3: Works cleanly when lineage and pins are null/omitted
     const standaloneOnly = buildRecentDropdownItems({
       recents: [{ promptId: 'prompt_beta_01', title: 'Project Beta', updatedAt: 2000 }],
       lineage: null,
@@ -466,7 +504,7 @@ describe('recent-chats pure store & helpers', () => {
   });
 
   it('formats compact relative ages across seconds, minutes, hours, days, and older dates', () => {
-    const now = new Date(2026, 11, 31, 14, 0, 0).getTime(); // Dec 31, 2026 14:00 local
+    const now = new Date(2026, 11, 31, 14, 0, 0).getTime();
 
     expect(formatCompactAge(0, now)).toBe('');
     expect(formatCompactAge(Number.NaN, now)).toBe('');
@@ -481,7 +519,7 @@ describe('recent-chats pure store & helpers', () => {
   });
 });
 
-describe('real-links History sidebar dropdown integration', () => {
+describe('real-links unified top-of-sidebar PINNED + RECENT integration', () => {
   let manager: PluginManager | null = null;
 
   afterEach(async () => {
@@ -489,28 +527,38 @@ describe('real-links History sidebar dropdown integration', () => {
       await manager.setEnabled('real-links', false);
       manager = null;
     }
-    removeSidebarHistoryRecents();
+    removeSidebarRecentSection();
     removeSidebarPinnedSection();
     document.body.textContent = '';
     window.history.replaceState({}, '', '/');
     vi.restoreAllMocks();
   });
 
-  it('starts collapsed by default, toggles only via chevron, hides when sidebar collapses, and emits lineage:toggle-popover', async () => {
+  it('mounts PINNED at top above EXPLORE, RECENT directly below PINNED above EXPLORE, and leaves native History completely untouched', async () => {
     window.history.replaceState({}, '', '/prompts/prompt_alpha_03');
-    const { nav, historyLi, setWidth } = createSidebarDom({
-      width: 240,
-      chatTitle: 'Project Alpha Part 3',
-    });
-
-    const historyClickSpy = vi.fn();
-    historyLi.addEventListener('click', historyClickSpy);
+    const { nav, scrollContainer, exploreGroup, buildGroup, historyLink, setWidth } =
+      createRealisticSidebarDom({
+        width: 240,
+        chatTitle: 'Project Alpha Part 3',
+      });
 
     const lineage = buildAlphaLineage();
     const initialRecents: RecentChatEntry[] = [
-      { promptId: 'prompt_alpha_01', title: 'Project Alpha Part 1', updatedAt: Date.now() - 3 * 3_600_000 },
-      { promptId: 'prompt_alpha_03', title: 'Project Alpha Part 3', updatedAt: Date.now() - 4 * 60_000 },
-      { promptId: 'prompt_beta_01', title: 'Project Beta', updatedAt: Date.now() - 2 * 3_600_000 },
+      {
+        promptId: 'prompt_alpha_01',
+        title: 'Project Alpha Part 1',
+        updatedAt: Date.now() - 3 * 3_600_000,
+      },
+      {
+        promptId: 'prompt_alpha_03',
+        title: 'Project Alpha Part 3',
+        updatedAt: Date.now() - 4 * 60_000,
+      },
+      {
+        promptId: 'prompt_beta_01',
+        title: 'Project Beta',
+        updatedAt: Date.now() - 2 * 3_600_000,
+      },
     ];
     const initialPins: PinnedChat[] = [
       { id: 'prompt_alpha_01', title: 'Project Alpha', pinnedAt: 1000, followLineage: true },
@@ -536,65 +584,120 @@ describe('real-links History sidebar dropdown integration', () => {
     manager.register(realLinksPlugin);
     await manager.boot();
 
-    expect(findSidebarHistoryNavItem(nav)).toBe(historyLi);
-    expect(isLeftSidebarCollapsed(nav)).toBe(false);
+    // Anchor resolves strictly above EXPLORE
+    const anchor = findSidebarTopAnchor(nav);
+    expect(anchor?.container).toBe(scrollContainer);
+    expect(anchor?.insertBefore).toBe(exploreGroup);
 
-    // Collapsed by default: chevron present (▸), dropdown absent
-    const toggleBtn = historyLi.querySelector<HTMLButtonElement>(
-      `button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"]`
+    const pinsSection = scrollContainer.querySelector<HTMLElement>(
+      `section[${SIDEBAR_PINS_ATTR}="1"]`
     );
-    expect(toggleBtn).not.toBeNull();
-    expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
-    expect(toggleBtn?.textContent).toBe('▸');
-    expect(document.querySelector(`section[${SIDEBAR_RECENTS_ATTR}="1"]`)).toBeNull();
+    const recentSection = scrollContainer.querySelector<HTMLElement>(
+      `section[${SIDEBAR_RECENTS_ATTR}="1"]`
+    );
+    expect(pinsSection).not.toBeNull();
+    expect(recentSection).not.toBeNull();
 
-    // Clicking chevron toggles dropdown without triggering History row navigation
-    toggleBtn!.click();
+    // Exact top-of-sidebar ordering: [PINNED, RECENT, EXPLORE, BUILD]
+    expect(Array.from(scrollContainer.children)).toEqual([
+      pinsSection,
+      recentSection,
+      exploreGroup,
+      buildGroup,
+    ]);
+
+    // Native History nav link is 100% untouched (zero injected buttons, zero attributes, zero siblings)
+    expect(historyLink.children).toHaveLength(0);
+    expect(historyLink.textContent).toBe('History');
+    expect(historyLink.style.position).toBe('');
+    expect(historyLink.nextElementSibling).toBeNull();
+
+    // RECENT starts collapsed by default with count badge and flat unified header
+    expect(recentSection!.classList.contains('is-collapsed')).toBe(true);
+    const toggleBtn = recentSection!.querySelector<HTMLButtonElement>('button.aispp-sp-toggle')!;
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(toggleBtn.textContent).toContain('Recent');
+    expect(toggleBtn.querySelector('.aispp-sp-count')?.textContent).toBe('(2)');
+    const listEl = recentSection!.querySelector<HTMLElement>('.aispp-sp-list')!;
+    expect(listEl.hidden).toBe(true);
+
+    // Header right-side All link points to /library and does NOT toggle collapse
+    const allLink = recentSection!.querySelector<HTMLAnchorElement>('a.aispp-sp-all-link')!;
+    expect(allLink.getAttribute('href')).toBe('/library');
+    allLink.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    expect(recentSection!.classList.contains('is-collapsed')).toBe(true);
+
+    // Clicking RECENT header toggle expands flat list cleanly
+    toggleBtn.click();
     await vi.waitFor(() => {
-      expect(document.querySelector(`section[${SIDEBAR_RECENTS_ATTR}="1"]`)).not.toBeNull();
+      expect(recentSection!.classList.contains('is-collapsed')).toBe(false);
     });
-    expect(historyClickSpy).not.toHaveBeenCalled();
-    expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true');
-    expect(toggleBtn?.textContent).toBe('▾');
+    const expandedToggle = recentSection!.querySelector<HTMLButtonElement>('button.aispp-sp-toggle')!;
+    expect(expandedToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(expandedToggle.querySelector('.aispp-sp-count')).toBeNull();
+    expect(recentSection!.querySelector<HTMLElement>('.aispp-sp-list')!.hidden).toBe(false);
 
-    const dropdown = document.querySelector<HTMLElement>(`section[${SIDEBAR_RECENTS_ATTR}="1"]`)!;
-    // Mounted right after History row
-    expect(historyLi.nextElementSibling).toBe(dropdown);
-
-    // Chain deduplication rendered 2 rows (Alpha chain collapsed + Beta standalone)
-    const links = Array.from(dropdown.querySelectorAll<HTMLAnchorElement>('a.aispp-sh-link'));
+    // Flat unified rows: native <a> links, active highlight, compact age, muted pin icon, sibling lineage pill
+    const links = Array.from(recentSection!.querySelectorAll<HTMLAnchorElement>('a.aispp-sr-link'));
     expect(links).toHaveLength(2);
     expect(links[0].getAttribute('href')).toBe('/prompts/prompt_alpha_03');
     expect(links[0].classList.contains('is-active')).toBe(true);
     expect(links[1].getAttribute('href')).toBe('/prompts/prompt_beta_01');
+    expect(recentSection!.querySelectorAll('.aispp-sp-recent-pin')).toHaveLength(1);
+    expect(recentSection!.querySelectorAll('.aispp-sp-age')).toHaveLength(2);
 
-    // Pinned indicator present on deduplicated Alpha chain row
-    expect(dropdown.querySelectorAll('.aispp-sh-pin')).toHaveLength(1);
-
-    // Chain pill emits lineage:toggle-popover and does not trigger navigation
-    const chainBtn = dropdown.querySelector<HTMLButtonElement>('.aispp-sh-chain-btn');
+    // Sibling lineage pill (never nested inside <a>) emits lineage:toggle-popover
+    const chainBtn = recentSection!.querySelector<HTMLButtonElement>('button.aispp-sr-chain-btn')!;
     expect(chainBtn).not.toBeNull();
-    expect(chainBtn?.textContent).toBe('⛓ 3 chats ▾');
-    chainBtn!.click();
+    expect(links[0].contains(chainBtn)).toBe(false);
+    expect(chainBtn.textContent).toContain('3 chats ▾');
+    chainBtn.click();
     expect(popoverEvents).toHaveLength(1);
     expect(popoverEvents[0].promptId).toBe('prompt_alpha_03');
 
-    // Footer link points to /library
-    const footerLink = dropdown.querySelector<HTMLAnchorElement>('a.aispp-sh-footer-link');
-    expect(footerLink?.getAttribute('href')).toBe('/library');
-    expect(footerLink?.textContent).toBe('View all in History →');
+    // Removing all pins keeps RECENT at top strictly before EXPLORE
+    await storage.set(STORAGE_KEYS.dataKey('real-links', PINS_DATA_KEY), []);
+    await vi.waitFor(() => {
+      expect(scrollContainer.querySelector(`section[${SIDEBAR_PINS_ATTR}="1"]`)).toBeNull();
+    });
+    expect(Array.from(scrollContainer.children)).toEqual([
+      recentSection,
+      exploreGroup,
+      buildGroup,
+    ]);
 
-    // Collapsed sidebar hides BOTH chevron and dropdown
+    // Adding a pin back places PINNED strictly BEFORE RECENT and BEFORE EXPLORE
+    await storage.set(STORAGE_KEYS.dataKey('real-links', PINS_DATA_KEY), initialPins);
+    await vi.waitFor(() => {
+      expect(scrollContainer.querySelector(`section[${SIDEBAR_PINS_ATTR}="1"]`)).not.toBeNull();
+    });
+    const reMountedPins = scrollContainer.querySelector<HTMLElement>(
+      `section[${SIDEBAR_PINS_ATTR}="1"]`
+    );
+    expect(Array.from(scrollContainer.children)).toEqual([
+      reMountedPins,
+      recentSection,
+      exploreGroup,
+      buildGroup,
+    ]);
+
+    // Collapsed left sidebar cleanly hides BOTH PINNED and RECENT
     setWidth(64);
     expect(isLeftSidebarCollapsed(nav)).toBe(true);
-    aistudioAdapter.actions.mountSidebarHistoryRecents([], {
-      expanded: true,
-      onToggleExpanded: () => {},
+    bus.emit('route:change', {
+      url: 'https://aistudio.google.com/prompts/prompt_alpha_03',
+      pathname: '/prompts/prompt_alpha_03',
+      search: '',
+      prevUrl: 'https://aistudio.google.com/prompts/prompt_alpha_03',
+      prevPathname: '/prompts/prompt_alpha_03',
+      source: 'pushState',
     });
-    expect(document.querySelector(`button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"]`)).toBeNull();
-    expect(document.querySelector(`section[${SIDEBAR_RECENTS_ATTR}="1"]`)).toBeNull();
+    await vi.waitFor(() => {
+      expect(document.querySelector(`section[${SIDEBAR_PINS_ATTR}="1"]`)).toBeNull();
+      expect(document.querySelector(`section[${SIDEBAR_RECENTS_ATTR}="1"]`)).toBeNull();
+    });
 
-    // Expanding sidebar restores chevron & dropdown without duplicates
+    // Expanding sidebar restores [PINNED, RECENT, EXPLORE, BUILD] without duplicates
     setWidth(240);
     bus.emit('route:change', {
       url: 'https://aistudio.google.com/prompts/prompt_alpha_03',
@@ -605,16 +708,21 @@ describe('real-links History sidebar dropdown integration', () => {
       source: 'pushState',
     });
     await vi.waitFor(() => {
-      expect(document.querySelectorAll(`button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"]`)).toHaveLength(1);
+      expect(document.querySelectorAll(`section[${SIDEBAR_PINS_ATTR}="1"]`)).toHaveLength(1);
       expect(document.querySelectorAll(`section[${SIDEBAR_RECENTS_ATTR}="1"]`)).toHaveLength(1);
     });
+    expect(Array.from(scrollContainer.children)).toEqual([
+      scrollContainer.querySelector(`section[${SIDEBAR_PINS_ATTR}="1"]`),
+      scrollContainer.querySelector(`section[${SIDEBAR_RECENTS_ATTR}="1"]`),
+      exploreGroup,
+      buildGroup,
+    ]);
   });
 
-  it('bootstraps from chatStats, tracks usage:turn-recorded, syncs /library rows, and renders clean empty state', async () => {
+  it('bootstraps from chatStats, tracks usage:turn-recorded, syncs /library rows, renders empty state, and disposes cleanly', async () => {
     window.history.replaceState({}, '', '/library');
-    createSidebarDom({ width: 240 });
+    createRealisticSidebarDom({ width: 240 });
 
-    // Create a /library table with one row
     const lib = document.createElement('ms-library');
     const tableWrap = document.createElement('ms-library-table');
     const table = document.createElement('table');
@@ -676,7 +784,6 @@ describe('real-links History sidebar dropdown integration', () => {
     manager.register(realLinksPlugin);
     await manager.boot();
 
-    // Both chatStats bootstrap and /library row should be persisted in recents
     await vi.waitFor(async () => {
       const saved = await storage.get<RecentChatEntry[]>(
         STORAGE_KEYS.dataKey('real-links', RECENTS_DATA_KEY),
@@ -688,7 +795,6 @@ describe('real-links History sidebar dropdown integration', () => {
       ).toBe(true);
     });
 
-    // Emitting usage:turn-recorded upserts active chat
     const turnTs = Date.now() + 1000;
     bus.emit('usage:turn-recorded', {
       promptId: 'prompt_gamma_01',
@@ -711,16 +817,15 @@ describe('real-links History sidebar dropdown integration', () => {
       expect(saved[0].updatedAt).toBe(turnTs);
     });
 
-    // Clearing recents shows clean empty state
     await storage.set(STORAGE_KEYS.dataKey('real-links', RECENTS_DATA_KEY), []);
     await vi.waitFor(() => {
-      const emptyEl = document.querySelector('.aispp-sh-empty');
-      expect(emptyEl?.textContent).toBe('Open History once to populate recent chats.');
+      const emptyEl = document.querySelector('.aispp-sp-empty');
+      expect(emptyEl?.textContent).toBe('Open History once to sync.');
     });
 
-    // Disposing removes chevron and dropdown cleanly
     await manager.setEnabled('real-links', false);
-    expect(document.querySelector(`button[${SIDEBAR_HISTORY_TOGGLE_ATTR}="1"]`)).toBeNull();
+    expect(document.querySelector(`section[${SIDEBAR_PINS_ATTR}="1"]`)).toBeNull();
     expect(document.querySelector(`section[${SIDEBAR_RECENTS_ATTR}="1"]`)).toBeNull();
+    expect(document.querySelector('style[data-aispp-sidebar-pins-style="1"]')).toBeNull();
   });
 });

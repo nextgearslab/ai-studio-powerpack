@@ -228,9 +228,11 @@ export interface SidebarRecentItem {
   isPinned: boolean;
 }
 
-export interface SidebarHistoryRecentsCallbacks {
-  expanded: boolean;
-  onToggleExpanded: (nextExpanded: boolean) => void;
+export interface SidebarRecentCallbacks {
+  /** Whether the sidebar RECENT list is currently collapsed (defaults to true). */
+  collapsed: boolean;
+  /** Called when the user clicks the RECENT header toggle to collapse or expand. */
+  onToggleCollapsed: (nextCollapsed: boolean) => void;
   onLineagePillClick?: (item: SidebarRecentItem, buttonEl: HTMLButtonElement) => void;
 }
 
@@ -383,7 +385,6 @@ export interface AiStudioSelectors {
   findLeftSidebar(): HTMLElement | null;
   isLeftSidebarExpanded(sidebar?: HTMLElement | null): boolean;
   isLeftSidebarCollapsed(sidebar?: HTMLElement | null): boolean;
-  findSidebarHistoryNavItem(sidebar?: HTMLElement | null): HTMLElement | null;
   getSidebarItemCandidates(sidebar: HTMLElement): HTMLElement[];
   getCleanSidebarLabel(el: HTMLElement): string;
   isAlreadyNativeLink(el: HTMLElement): boolean;
@@ -444,11 +445,11 @@ export interface AiStudioActions {
     callbacks?: (() => void) | SidebarPinnedCallbacks
   ): boolean;
   removeSidebarPinnedSection(): void;
-  mountSidebarHistoryRecents(
+  mountSidebarRecentSection(
     items: readonly SidebarRecentItem[],
-    callbacks: SidebarHistoryRecentsCallbacks
+    callbacks: SidebarRecentCallbacks
   ): boolean;
-  removeSidebarHistoryRecents(): void;
+  removeSidebarRecentSection(): void;
   replacePromptRange(
     textarea: HTMLTextAreaElement,
     start: number,

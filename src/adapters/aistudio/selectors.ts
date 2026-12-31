@@ -36,8 +36,8 @@ export const TOOL_LABELS = [
 ] as const;
 
 export const OVERLAY_LINK_CLASS = 'ais-real-link-overlay';
+export const SIDEBAR_PINS_ATTR = 'data-aispp-sidebar-pins';
 export const SIDEBAR_RECENTS_ATTR = 'data-aispp-sidebar-recents';
-export const SIDEBAR_HISTORY_TOGGLE_ATTR = 'data-aispp-history-toggle';
 
 function isOwnUiNode(node: EventTarget | null): boolean {
   if (!(node instanceof Element)) return false;
@@ -600,79 +600,151 @@ export function isLeftSidebarCollapsed(sidebar?: HTMLElement | null): boolean {
   return !isLeftSidebarExpanded(sidebar);
 }
 
-/**
- * Locates the native `History` sidebar navigation item (returning its canonical row element)
- * inside AI Studio's left navigation sidebar, excluding Powerpack-injected UI nodes.
- */
-export function findSidebarHistoryNavItem(sidebar?: HTMLElement | null): HTMLElement | null {
-  const target = sidebar ?? findLeftSidebar();
-  if (!target) return null;
-
-  const isPowerpackNode = (el: Element): boolean =>
+function isSidebarOwnSectionNode(el: Element | null): boolean {
+  if (!el) return false;
+  return (
     isOwnUiNode(el) ||
-    el.classList.contains(OVERLAY_LINK_CLASS) ||
-    el.hasAttribute(SIDEBAR_HISTORY_TOGGLE_ATTR) ||
-    Boolean(
-      el.closest(`[data-aispp-sidebar-pins="1"], [${SIDEBAR_RECENTS_ATTR}="1"]`)
-    );
-
-  const promoteToRow = (el: HTMLElement): HTMLElement => {
-    const row = el.closest<HTMLElement>('li, ms-nav-item, .nav-item');
-    if (row && target.contains(row) && !isPowerpackNode(row)) {
-      return row;
-    }
-    return el;
-  };
-
-  const candidates = Array.from(
-    target.querySelectorAll<HTMLElement>(
-      'a, button, [role="button"], [role="menuitem"], [role="link"], li, ms-nav-item, .nav-item'
-    )
-  ).filter((el) => !isPowerpackNode(el));
-
-  for (const el of candidates) {
-    if (getCleanSidebarLabel(el) === 'history') {
-      return promoteToRow(el);
-    }
-  }
-
-  // Fallback: match by native library link / routerlink attribute if label text differs
-  const libraryLink = target.querySelector<HTMLElement>(
-    'a[href="/library"], a[href$="/library"], a[href="/app/library"], [routerlink="/library"], [ng-reflect-router-link="/library"]'
+    el.hasAttribute(SIDEBAR_PINS_ATTR) ||
+    el.hasAttribute(SIDEBAR_RECENTS_ATTR) ||
+    Boolean(el.closest(`[${SIDEBAR_PINS_ATTR}="1"], [${SIDEBAR_RECENTS_ATTR}="1"]`))
   );
-  if (libraryLink && !isPowerpackNode(libraryLink)) {
-    return promoteToRow(libraryLink);
-  }
+}
 
+function findFirstNativeSidebarChild(container: HTMLElement): HTMLElement | null {
+  for (const child of Array.from(container.children)) {
+    if (child instanceof HTMLElement && !isSidebarOwnSectionNode(child)) {
+      return child;
+    }
+  }
   return null;
 }
 
-export function findSidebarPinsAnchor(
+function findLowestCommonAncestorWithin(
+  a: HTMLElement,
+  b: HTMLElement,
+  boundary: HTMLElement
+): HTMLElement | null {
+  const ancestorsA = new Set<HTMLElement>();
+  let cur: HTMLElement | null = a;
+  while (cur) {
+    ancestorsA.add(cur);
+    if (cur === boundary) break;
+    cur = cur.parentElement;
+  }
+  cur = b;
+  while (cur) {
+    if (ancestorsA.has(cur)) return cur;
+    if (cur === boundary) break;
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function findDirectChildContainingNode(
+  parent: HTMLElement,
+  descendant: HTMLElement
+): HTMLElement | null {
+  let cur: HTMLElement | null = descendant;
+  while (cur && cur.parentElement && cur.parentElement !== parent) {
+    cur = cur.parentElement;
+  }
+  return cur && cur.parentElement === parent ? cur : null;
+}
+
+function containsOtherSidebarSection(root: HTMLElement): boolean {
+  const nodes = Array.from(root.querySelectorAll<HTMLElement>('*'));
+  for (const el of nodes) {
+    if (isSidebarOwnSectionNode(el) || el.children.length > 0) continue;
+    const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (txt === 'build' || txt === 'manage') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Finds the top-of-sidebar anchor container and insertion point strictly ABOVE AI Studio's
+ * native `EXPLORE` section (or first native nav item), so Powerpack's `PINNED` and `RECENT`
+ * sections always stack cleanly at the very top of the expanded left sidebar.
+ */
+export function findSidebarTopAnchor(
   sidebar?: HTMLElement | null
 ): { container: HTMLElement; insertBefore: HTMLElement | null } | null {
   const target = sidebar ?? findLeftSidebar();
   if (!target || !isLeftSidebarExpanded(target)) return null;
 
-  const historyRow = findSidebarHistoryNavItem(target);
-  if (historyRow && historyRow.parentElement && target.contains(historyRow.parentElement)) {
-    return { container: historyRow.parentElement, insertBefore: historyRow };
+  let exploreEl: HTMLElement | null = null;
+  let playgroundEl: HTMLElement | null = null;
+
+  const nodes = Array.from(target.querySelectorAll<HTMLElement>('*'));
+  for (const el of nodes) {
+    if (isSidebarOwnSectionNode(el) || el.classList.contains(OVERLAY_LINK_CLASS)) continue;
+
+    if (!exploreEl && el.children.length === 0) {
+      const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (txt === 'explore') {
+        exploreEl = el;
+      }
+    }
+
+    if (
+      !playgroundEl &&
+      el.matches('a, button, [role="button"], [role="menuitem"], [role="link"], li, ms-nav-item')
+    ) {
+      if (getCleanSidebarLabel(el) === 'playground') {
+        playgroundEl = el;
+      }
+    }
+
+    if (exploreEl && playgroundEl) break;
   }
 
-  const candidates = getSidebarItemCandidates(target);
-  const findNavItem = (labelMatch: string): HTMLElement | null =>
-    candidates.find((el) => getCleanSidebarLabel(el) === labelMatch) ?? null;
+  if (exploreEl) {
+    const lca =
+      playgroundEl !== null
+        ? findLowestCommonAncestorWithin(exploreEl, playgroundEl, target)
+        : exploreEl.parentElement && target.contains(exploreEl.parentElement)
+          ? exploreEl.parentElement
+          : target;
 
-  const playgroundEl = findNavItem('playground');
-  if (playgroundEl) {
-    const row = playgroundEl.closest<HTMLElement>('li, ms-nav-item, .nav-item, a, button') ?? playgroundEl;
-    if (row.parentElement && target.contains(row.parentElement)) {
-      return { container: row.parentElement, insertBefore: row.nextElementSibling as HTMLElement | null };
+    if (lca && !isSidebarOwnSectionNode(lca)) {
+      const parent = lca.parentElement;
+      const lcaHasOtherSections = containsOtherSidebarSection(lca);
+      if (
+        lca !== target &&
+        parent &&
+        (parent === target || target.contains(parent)) &&
+        !isSidebarOwnSectionNode(parent) &&
+        !lcaHasOtherSections &&
+        containsOtherSidebarSection(parent)
+      ) {
+        return { container: parent, insertBefore: lca };
+      }
+
+      const exploreChild = findDirectChildContainingNode(lca, exploreEl);
+      return {
+        container: lca,
+        insertBefore: exploreChild ?? findFirstNativeSidebarChild(lca),
+      };
     }
   }
 
+  const navCandidate = target.querySelector<HTMLElement>(
+    'ul, [role="list"], .nav-items, .sidenav-content'
+  );
   const navContainer =
-    target.querySelector<HTMLElement>('ul, [role="list"], .nav-items, .sidenav-content') ?? target;
-  return { container: navContainer, insertBefore: navContainer.firstElementChild as HTMLElement | null };
+    navCandidate && !isSidebarOwnSectionNode(navCandidate) ? navCandidate : target;
+  return {
+    container: navContainer,
+    insertBefore: findFirstNativeSidebarChild(navContainer),
+  };
+}
+
+export function findSidebarPinsAnchor(
+  sidebar?: HTMLElement | null
+): { container: HTMLElement; insertBefore: HTMLElement | null } | null {
+  return findSidebarTopAnchor(sidebar);
 }
 
 export function getSidebarItemCandidates(sidebar: HTMLElement): HTMLElement[] {
@@ -680,12 +752,7 @@ export function getSidebarItemCandidates(sidebar: HTMLElement): HTMLElement[] {
     sidebar.querySelectorAll<HTMLElement>(
       'button, [role="button"], [role="menuitem"], [role="link"], a:not([href]), li'
     )
-  ).filter(
-    (el) =>
-      !isOwnUiNode(el) &&
-      !el.hasAttribute(SIDEBAR_HISTORY_TOGGLE_ATTR) &&
-      !el.closest(`[data-aispp-sidebar-pins="1"], [${SIDEBAR_RECENTS_ATTR}="1"]`)
-  );
+  ).filter((el) => !isSidebarOwnSectionNode(el));
 }
 
 export function getCleanSidebarLabel(el: HTMLElement): string {
@@ -705,7 +772,7 @@ export function getCleanSidebarLabel(el: HTMLElement): string {
     if (
       elem.classList.contains(OVERLAY_LINK_CLASS) ||
       elem.getAttribute('data-aispp-root') === '1' ||
-      elem.hasAttribute(SIDEBAR_HISTORY_TOGGLE_ATTR) ||
+      elem.hasAttribute(SIDEBAR_PINS_ATTR) ||
       elem.hasAttribute(SIDEBAR_RECENTS_ATTR)
     ) {
       return;
@@ -3155,7 +3222,6 @@ export const aistudioSelectors: AiStudioSelectors = {
   findLeftSidebar,
   isLeftSidebarExpanded,
   isLeftSidebarCollapsed,
-  findSidebarHistoryNavItem,
   getSidebarItemCandidates,
   getCleanSidebarLabel,
   isAlreadyNativeLink,

@@ -318,7 +318,7 @@ class RealLinksController {
 
     if (this.ctx) {
       this.ctx.adapter.actions.removeSidebarPinnedSection();
-      this.ctx.adapter.actions.removeSidebarHistoryRecents();
+      this.ctx.adapter.actions.removeSidebarRecentSection();
       this.ctx.ui.unregisterQuickAction(QA_PIN_CURRENT_ID);
       this.ctx.ui.unregisterQuickAction(QA_MANAGE_PINS_ID);
       for (const id of this.registeredPinJumpIds) {
@@ -622,10 +622,10 @@ class RealLinksController {
       isPinned: item.isPinned,
     }));
 
-    ctx.adapter.actions.mountSidebarHistoryRecents(sidebarItems, {
-      expanded: Boolean(this.settings.sidebarHistoryExpanded),
-      onToggleExpanded: (nextExpanded) => {
-        void this.handleToggleSidebarHistoryExpanded(nextExpanded);
+    ctx.adapter.actions.mountSidebarRecentSection(sidebarItems, {
+      collapsed: !Boolean(this.settings.sidebarHistoryExpanded),
+      onToggleCollapsed: (nextCollapsed) => {
+        void this.handleToggleSidebarHistoryExpanded(!nextCollapsed);
       },
       onLineagePillClick: (item, buttonEl) => {
         const rect = buttonEl.getBoundingClientRect();
