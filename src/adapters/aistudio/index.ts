@@ -93,6 +93,8 @@ export {
   extractReadableTurnText,
   extractResponseMarkdown,
   hasCodeBlockCopyButton,
+  hasFencedCodeBlock,
+  hasRenderedCodeBlock,
   isTimestampOrChromeOnly,
   unwrapSingleFencedBlock,
 } from './extraction';

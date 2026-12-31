@@ -1,3 +1,4 @@
+import { hasFencedCodeBlock } from '../../adapters/aistudio/extraction';
 import type { TranscriptTurn } from '../../adapters/aistudio/types';
 
 export const HYDRATION_CACHE_MAX_CHATS = 5;
@@ -25,6 +26,10 @@ export interface ChatHydrationCacheEntry {
   turns: CachedTurnEntry[];
   byDomId: Record<string, CachedTurnEntry>;
   turnCountAtLastHydration: number;
+  /** True once explicit hydration (Index chat or Export .md) has populated this entry. */
+  hasExplicitHydration: boolean;
+  /** Total turn count when this chat last achieved full explicit index coverage. */
+  lastFullIndexTurnCount: number;
   updatedAt: number;
 }
 
@@ -65,6 +70,19 @@ export interface IncrementalHydrationPlan {
   invalidationReason?: CacheInvalidationReason;
 }
 
+export interface ChatIndexCoverage {
+  totalTurns: number;
+  indexedCount: number;
+  missingCount: number;
+  /** Sorted 0-based indices of turns still needing hydration. */
+  missingIndices: number[];
+  /** True when this chat was previously indexed and new unindexed turns have appeared. */
+  isUpdate: boolean;
+  /** Action button label when `missingCount > 0` ("Index chat" or "Update index (+N)"). */
+  actionLabel: string;
+  plan: IncrementalHydrationPlan;
+}
+
 export function buildTurnKey(index: number, role: 'user' | 'model', domId?: string): string {
   const cleanId = domId?.trim();
   return cleanId ? cleanId : `${index}:${role}`;
@@ -95,8 +113,7 @@ function isLiveTurnCompleteOnScreen(live: LiveTurnSnapshot): boolean {
   if (!live.isRenderedOnScreen) return false;
   return (
     live.liveText.trim().length > 0 ||
-    Boolean(live.thoughts && live.thoughts.trim().length > 0) ||
-    live.hasCode
+    Boolean(live.thoughts && live.thoughts.trim().length > 0)
   );
 }
 
@@ -108,7 +125,7 @@ function buildTurnFromLive(live: LiveTurnSnapshot, virtualized: boolean): Transc
     text: live.liveText,
     ...(live.thoughts ? { thought: live.thoughts } : {}),
     ...(live.timestamp ? { timestamp: live.timestamp } : {}),
-    hasCode: live.hasCode,
+    hasCode: virtualized ? false : live.hasCode || hasFencedCodeBlock(live.liveText),
     virtualized,
     ...(live.element ? { element: live.element } : {}),
   };
@@ -123,7 +140,7 @@ function buildTurnFromCache(live: LiveTurnSnapshot, cached: CachedTurnEntry): Tr
     text: cached.text,
     ...(cached.thoughts ? { thought: cached.thoughts } : {}),
     ...(cached.timestamp ? { timestamp: cached.timestamp } : {}),
-    hasCode: cached.hasCode || live.hasCode,
+    hasCode: cached.hasCode || hasFencedCodeBlock(cached.text),
     virtualized: false,
     ...(live.element ? { element: live.element } : {}),
   };
@@ -343,6 +360,49 @@ export function planIncrementalHydration(
 }
 
 /**
+ * Computes search-index coverage stats for the current chat against its in-memory
+ * cache entry, distinguishing first-time indexing (`Index chat`) from incremental
+ * updates after new turns arrive (`Update index (+N)`).
+ */
+export function computeIndexCoverage(
+  liveTurns: readonly LiveTurnSnapshot[],
+  cacheEntry: ChatHydrationCacheEntry | null | undefined,
+  nowMs: number = Date.now(),
+  ttlMs: number = HYDRATION_CACHE_TTL_MS
+): ChatIndexCoverage {
+  const plan = planIncrementalHydration(liveTurns, cacheEntry, nowMs, ttlMs);
+  const totalTurns = liveTurns.length;
+  const missingIndices = plan.turnsToHydrate;
+  const missingCount = missingIndices.length;
+  const indexedCount = Math.max(0, totalTurns - missingCount);
+
+  const isUpdate =
+    missingCount > 0 &&
+    Boolean(cacheEntry) &&
+    !plan.cacheInvalidated &&
+    cacheEntry!.hasExplicitHydration &&
+    cacheEntry!.lastFullIndexTurnCount > 0 &&
+    totalTurns > cacheEntry!.lastFullIndexTurnCount;
+
+  const actionLabel =
+    missingCount === 0
+      ? ''
+      : isUpdate
+        ? `Update index (+${missingCount})`
+        : 'Index chat';
+
+  return {
+    totalTurns,
+    indexedCount,
+    missingCount,
+    missingIndices,
+    isUpdate,
+    actionLabel,
+    plan,
+  };
+}
+
+/**
  * Merges newly scroll-hydrated turns on top of an existing plan's merged turns so cached turns,
  * freshly hydrated turns, and live on-screen turns combine into one complete ordered list.
  */
@@ -362,18 +422,19 @@ export function mergeHydratedTurns(
         index: i,
         thought: fresh.thought ?? planned?.thought,
         timestamp: fresh.timestamp ?? planned?.timestamp,
-        hasCode: fresh.hasCode || Boolean(planned?.hasCode),
+        hasCode: fresh.hasCode || hasFencedCodeBlock(fresh.text),
       });
     } else if (planned && !planned.virtualized) {
       out.push({
         ...planned,
         index: i,
+        hasCode: planned.hasCode || hasFencedCodeBlock(planned.text),
         element: fresh?.element ?? planned.element,
       });
     } else if (fresh) {
-      out.push({ ...fresh, index: i });
+      out.push({ ...fresh, index: i, hasCode: false });
     } else if (planned) {
-      out.push({ ...planned, index: i });
+      out.push({ ...planned, index: i, hasCode: false });
     }
   }
   return out;
@@ -431,9 +492,11 @@ export class ChatHydrationCache {
   setFromTurns(
     promptId: string,
     turns: readonly TranscriptTurn[],
-    nowMs: number = Date.now()
+    nowMs: number = Date.now(),
+    opts: { explicit?: boolean } = {}
   ): ChatHydrationCacheEntry {
     const prev = this.peek(promptId, nowMs);
+    const explicit = opts.explicit ?? true;
     const cachedTurns: CachedTurnEntry[] = [];
     const byDomId: Record<string, CachedTurnEntry> = {};
 
@@ -462,7 +525,7 @@ export class ChatHydrationCache {
         text: turn.text,
         ...(turn.thought ? { thoughts: turn.thought } : {}),
         ...(turn.timestamp ? { timestamp: turn.timestamp } : {}),
-        hasCode: turn.hasCode,
+        hasCode: complete ? turn.hasCode || hasFencedCodeBlock(turn.text) : false,
         complete,
         hydratedAt: unchanged && prevMatch ? prevMatch.hydratedAt : nowMs,
       };
@@ -472,11 +535,26 @@ export class ChatHydrationCache {
       }
     }
 
+    const hasExplicitHydration = explicit || Boolean(prev?.hasExplicitHydration);
+    const allComplete = cachedTurns.length > 0 && cachedTurns.every((t) => t.complete);
+    let lastFullIndexTurnCount = 0;
+    if (allComplete && hasExplicitHydration) {
+      lastFullIndexTurnCount = cachedTurns.length;
+    } else if (
+      prev &&
+      prev.lastFullIndexTurnCount > 0 &&
+      cachedTurns.length >= prev.lastFullIndexTurnCount
+    ) {
+      lastFullIndexTurnCount = prev.lastFullIndexTurnCount;
+    }
+
     const entry: ChatHydrationCacheEntry = {
       promptId,
       turns: cachedTurns,
       byDomId,
       turnCountAtLastHydration: turns.length,
+      hasExplicitHydration,
+      lastFullIndexTurnCount,
       updatedAt: nowMs,
     };
 
@@ -490,6 +568,21 @@ export class ChatHydrationCache {
     }
 
     return entry;
+  }
+
+  /**
+   * Passively records currently rendered on-screen turns into the in-memory LRU cache
+   * without triggering scrolling or marking the chat as explicitly full-indexed.
+   */
+  observeRenderedTurns(
+    promptId: string,
+    mergedTurns: readonly TranscriptTurn[],
+    nowMs: number = Date.now()
+  ): ChatHydrationCacheEntry | null {
+    if (!mergedTurns.some((t) => !t.virtualized)) {
+      return this.peek(promptId, nowMs);
+    }
+    return this.setFromTurns(promptId, mergedTurns, nowMs, { explicit: false });
   }
 
   invalidate(promptId: string): void {

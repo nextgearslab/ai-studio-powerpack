@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   aistudioAdapter,
+  hasFencedCodeBlock,
+  hasRenderedCodeBlock,
   hydrateAndReadAllTurns,
   readRenderedTurns,
   scrollToTurnIndex,
@@ -18,10 +20,17 @@ import {
 import {
   ChatHydrationCache,
   HYDRATION_CACHE_TTL_MS,
+  computeIndexCoverage,
   planIncrementalHydration,
   toLiveTurnSnapshot,
   type LiveTurnSnapshot,
 } from '../../src/plugins/turn-navigator/hydration-cache';
+import {
+  extractMatchSnippet,
+  isPureTurnNumberJump,
+  searchTurns,
+  splitHighlightSegments,
+} from '../../src/plugins/turn-navigator/search';
 import { formatHydrationProgressText } from '../../src/plugins/turn-navigator/ui';
 
 function createMemoryBackend(): StorageBackend {
@@ -963,6 +972,604 @@ describe('Turn Navigator plugin: cache reuse, notifications, clipboard recovery 
     } finally {
       URL.createObjectURL = origCreateObjectURL;
       URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+});
+
+describe('Per-chat search indexing, coverage stats, snippets & hasCode regressions', () => {
+  beforeEach(() => {
+    document.body.textContent = '';
+  });
+
+  afterEach(() => {
+    document.body.textContent = '';
+    vi.restoreAllMocks();
+  });
+
+  it('computes index coverage stats and detects Update index (+N) when new turns append', () => {
+    const cache = new ChatHydrationCache({ maxChats: 5 });
+    const baseTime = 50_000;
+
+    // 1. Fresh chat: 4 rendered + 7 off-screen = 11 turns -> "Index chat"
+    const initialLive: LiveTurnSnapshot[] = Array.from({ length: 11 }, (_, i) =>
+      toLiveTurnSnapshot({
+        index: i,
+        domId: `turn_${i}`,
+        role: i % 2 === 0 ? 'user' : 'model',
+        text: i >= 7 ? `Sample plain reply ${i + 1}` : '',
+        hasCode: false,
+        virtualized: i < 7,
+      })
+    );
+    const freshCoverage = computeIndexCoverage(initialLive, null, baseTime);
+    expect(freshCoverage.totalTurns).toBe(11);
+    expect(freshCoverage.indexedCount).toBe(4);
+    expect(freshCoverage.missingCount).toBe(7);
+    expect(freshCoverage.missingIndices).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(freshCoverage.isUpdate).toBe(false);
+    expect(freshCoverage.actionLabel).toBe('Index chat');
+
+    // 2. After full index of 11 turns -> 0 missing
+    const full11: TranscriptTurn[] = Array.from({ length: 11 }, (_, i) => ({
+      index: i,
+      domId: `turn_${i}`,
+      role: i % 2 === 0 ? 'user' : 'model',
+      text: `Sample indexed body ${i + 1}`,
+      hasCode: false,
+      virtualized: false,
+    }));
+    const entry = cache.setFromTurns('prompt_alpha_01', full11, baseTime);
+    const completeCoverage = computeIndexCoverage(initialLive, entry, baseTime + 5_000);
+    expect(completeCoverage.indexedCount).toBe(11);
+    expect(completeCoverage.missingCount).toBe(0);
+    expect(completeCoverage.isUpdate).toBe(false);
+    expect(completeCoverage.actionLabel).toBe('');
+
+    // 3. Two new off-screen turns append (total 13) -> "Update index (+2)" targeting only [11, 12]
+    const grownLive: LiveTurnSnapshot[] = [
+      ...initialLive,
+      toLiveTurnSnapshot({
+        index: 11,
+        domId: 'turn_11',
+        role: 'model',
+        text: '',
+        hasCode: false,
+        virtualized: true,
+      }),
+      toLiveTurnSnapshot({
+        index: 12,
+        domId: 'turn_12',
+        role: 'user',
+        text: '',
+        hasCode: false,
+        virtualized: true,
+      }),
+    ];
+    const updateCoverage = computeIndexCoverage(grownLive, entry, baseTime + 10_000);
+    expect(updateCoverage.totalTurns).toBe(13);
+    expect(updateCoverage.indexedCount).toBe(11);
+    expect(updateCoverage.missingCount).toBe(2);
+    expect(updateCoverage.missingIndices).toEqual([11, 12]);
+    expect(updateCoverage.isUpdate).toBe(true);
+    expect(updateCoverage.actionLabel).toBe('Update index (+2)');
+  });
+
+  it('reuses incremental cache on second pass and enforces bounded LRU eviction across chats', () => {
+    const cache = new ChatHydrationCache({ maxChats: 4 });
+    const makeTurns = (prefix: string, count: number): TranscriptTurn[] =>
+      Array.from({ length: count }, (_, i) => ({
+        index: i,
+        domId: `${prefix}_${i}`,
+        role: i % 2 === 0 ? 'user' : 'model',
+        text: `${prefix} sample reply ${i + 1}`,
+        hasCode: false,
+        virtualized: false,
+      }));
+
+    // Fill 4 chats (at limit), touch prompt_alpha_01, then add 5th chat -> evicts prompt_beta_02
+    cache.setFromTurns('prompt_alpha_01', makeTurns('alpha', 3), 100);
+    cache.setFromTurns('prompt_beta_02', makeTurns('beta', 3), 200);
+    cache.setFromTurns('prompt_gamma_03', makeTurns('gamma', 3), 300);
+    cache.setFromTurns('prompt_delta_04', makeTurns('delta', 3), 400);
+    expect(cache.get('prompt_alpha_01', 450)).not.toBeNull();
+    cache.setFromTurns('prompt_epsilon_05', makeTurns('epsilon', 3), 500);
+
+    expect(cache.size()).toBe(4);
+    expect(cache.hasValidCache('prompt_beta_02', 550)).toBe(false);
+    expect(cache.hasValidCache('prompt_alpha_01', 550)).toBe(true);
+    expect(cache.hasValidCache('prompt_epsilon_05', 550)).toBe(true);
+
+    // Second pass on prompt_alpha_01 after 1 new turn arrives only schedules index [3]
+    const liveAlpha: LiveTurnSnapshot[] = [
+      toLiveTurnSnapshot({ index: 0, domId: 'alpha_0', role: 'user', text: '', hasCode: false, virtualized: true }),
+      toLiveTurnSnapshot({ index: 1, domId: 'alpha_1', role: 'model', text: '', hasCode: false, virtualized: true }),
+      toLiveTurnSnapshot({ index: 2, domId: 'alpha_2', role: 'user', text: '', hasCode: false, virtualized: true }),
+      toLiveTurnSnapshot({ index: 3, domId: 'alpha_3', role: 'model', text: '', hasCode: false, virtualized: true }),
+    ];
+    const cov = computeIndexCoverage(liveAlpha, cache.get('prompt_alpha_01', 600), 600);
+    expect(cov.missingIndices).toEqual([3]);
+    expect(cov.indexedCount).toBe(3);
+  });
+
+  it('retains already-hydrated turns and restores scrollTop when canceled via AbortSignal mid-sweep', async () => {
+    const scroller = document.createElement('ms-autoscroll-container');
+    Object.defineProperty(scroller, 'scrollHeight', { value: 4000, configurable: true });
+    Object.defineProperty(scroller, 'clientHeight', { value: 600, configurable: true });
+    scroller.scrollTop = 750;
+
+    const t0 = buildDomTurn('User', { domId: 'cancel_0', virtualized: true });
+    const t1 = buildDomTurn('Model', { domId: 'cancel_1', virtualized: true });
+    const t2 = buildDomTurn('User', { domId: 'cancel_2', text: 'Sample plain reply visible' });
+
+    const abortController = new AbortController();
+
+    t0.scrollIntoView = vi.fn(() => {
+      scroller.scrollTop = 50;
+      const wrap = t0.querySelector('[data-turn-role="User"]');
+      if (wrap && !wrap.querySelector('p')) {
+        const p = document.createElement('p');
+        p.textContent = 'First hydrated turn before cancel';
+        wrap.appendChild(p);
+      }
+    });
+    const scrollT1 = vi.fn(() => {
+      scroller.scrollTop = 200;
+    });
+    t1.scrollIntoView = scrollT1;
+
+    scroller.append(t0, t1, t2);
+    document.body.appendChild(scroller);
+
+    const partial = await hydrateAndReadAllTurns({
+      doc: document,
+      settleMs: 20,
+      targetIndices: [0, 1],
+      signal: abortController.signal,
+      onProgress: (loaded) => {
+        if (loaded >= 1) {
+          abortController.abort();
+        }
+      },
+    });
+
+    expect(partial[0].virtualized).toBe(false);
+    expect(partial[0].text).toBe('First hydrated turn before cancel');
+    expect(partial[1].virtualized).toBe(true);
+    expect(scrollT1).not.toHaveBeenCalled();
+    expect(scroller.scrollTop).toBe(750);
+  });
+
+  it('extracts focused mid-turn snippets, splits case-insensitive highlights safely, and keeps #number lookup working', () => {
+    const longReply = [
+      'This opening paragraph provides generic background context so that the target keyword sits far in the middle of the turn.',
+      'During the migration step we configure the RetryBackoffPolicy handler with jitter and exponential backoff for resilient requests.',
+      'Finally we verify the health summary and clean up temporary buffers at the end of the pipeline.',
+    ].join(' ');
+
+    const snippet = extractMatchSnippet(longReply, 'retrybackoffpolicy', {
+      maxLength: 110,
+      leadingContext: 32,
+    });
+    expect(snippet).not.toBeNull();
+    expect(snippet!.startsWith('…')).toBe(true);
+    expect(snippet!.endsWith('…')).toBe(true);
+    expect(snippet!.toLowerCase()).toContain('retrybackoffpolicy');
+
+    const segments = splitHighlightSegments(
+      'Configure RetryBackoffPolicy and retrybackoffpolicy cleanly',
+      'RETRYBACKOFFPOLICY'
+    );
+    expect(segments).toEqual([
+      { text: 'Configure ', match: false },
+      { text: 'RetryBackoffPolicy', match: true },
+      { text: ' and ', match: false },
+      { text: 'retrybackoffpolicy', match: true },
+      { text: ' cleanly', match: false },
+    ]);
+
+    const turns: TranscriptTurn[] = [
+      { index: 0, role: 'user', text: 'Sample plain question', hasCode: false, virtualized: false },
+      {
+        index: 1,
+        role: 'model',
+        text: longReply,
+        thought: 'Consider using SentinelTokenAlpha in internal reasoning.',
+        hasCode: false,
+        virtualized: false,
+      },
+      {
+        index: 2,
+        role: 'model',
+        text: 'Code example:\n\n```ts\nexport const sentinelCodeFn = () => 42;\n```',
+        hasCode: true,
+        virtualized: false,
+      },
+      { index: 3, role: 'user', text: '', hasCode: false, virtualized: true },
+    ];
+
+    // Pure #number jump still works even for virtualized turns
+    expect(isPureTurnNumberJump('#4')).toBe(true);
+    expect(isPureTurnNumberJump('RetryBackoffPolicy')).toBe(false);
+    const numHits = searchTurns(turns, '#4');
+    expect(numHits).toHaveLength(1);
+    expect(numHits[0].turn.index).toBe(3);
+
+    // Full-text search matches code content and returns a snippet
+    const codeHits = searchTurns(turns, 'sentinelCodeFn');
+    expect(codeHits).toHaveLength(1);
+    expect(codeHits[0].turn.index).toBe(2);
+    expect(codeHits[0].snippet).toContain('sentinelCodeFn');
+
+    // Thought text is searched ONLY when includeThoughts is true
+    expect(searchTurns(turns, 'SentinelTokenAlpha', { includeThoughts: false })).toHaveLength(0);
+    const thoughtHits = searchTurns(turns, 'SentinelTokenAlpha', { includeThoughts: true });
+    expect(thoughtHits).toHaveLength(1);
+    expect(thoughtHits[0].turn.index).toBe(1);
+    expect(thoughtHits[0].snippetFromThought).toBe(true);
+    expect(thoughtHits[0].snippet).toContain('SentinelTokenAlpha');
+  });
+
+  it('fixes false-positive hasCode detection on plain-text turns, generic wrappers, and unhydrated placeholders', () => {
+    // 1. Plain 3-word user message with a generic UI wrapper carrying a "code-block" class & hidden empty <pre>
+    const plainUserTurn = buildDomTurn('User', { domId: 'hc_u1', text: 'Sample plain prompt' });
+    const uiWrapper = document.createElement('div');
+    uiWrapper.className = 'hide-code-block-header turn-ui-wrapper';
+    const emptyPre = document.createElement('pre');
+    uiWrapper.appendChild(emptyPre);
+    plainUserTurn.querySelector('[data-turn-role="User"]')!.appendChild(uiWrapper);
+
+    // 2. Plain model reply with inline <code> (not a code block) and thought-only code block
+    const plainModelTurn = buildDomTurn('Model', { domId: 'hc_m1', text: 'Sample plain reply' });
+    const inlineCode = document.createElement('code');
+    inlineCode.textContent = 'inlineVar';
+    plainModelTurn.querySelector('p')!.append(document.createTextNode(' using '), inlineCode);
+    const thoughtWithCode = document.createElement('ms-thought-chunk');
+    const thoughtBlock = document.createElement('ms-code-block');
+    const thoughtPre = document.createElement('pre');
+    const thoughtCode = document.createElement('code');
+    thoughtCode.textContent = 'const hiddenThoughtCode = 1;';
+    thoughtPre.appendChild(thoughtCode);
+    thoughtBlock.appendChild(thoughtPre);
+    thoughtWithCode.appendChild(thoughtBlock);
+    plainModelTurn.querySelector('[data-turn-role="Model"]')!.prepend(thoughtWithCode);
+
+    // 3. Unhydrated off-screen placeholder with a wrapper matching [class*="code-block"] & empty ms-code-block
+    const virtualizedTurn = buildDomTurn('Model', { domId: 'hc_v1', virtualized: true });
+    const ghostWrap = document.createElement('div');
+    ghostWrap.className = 'code-block-container';
+    ghostWrap.appendChild(document.createElement('ms-code-block'));
+    virtualizedTurn.querySelector('[data-turn-role="Model"]')!.appendChild(ghostWrap);
+
+    // 4. Genuine model turn with rendered ms-code-block
+    const msCodeTurn = buildDomTurn('Model', {
+      domId: 'hc_m2',
+      text: 'Sample reply with code:',
+      code: { lang: 'ts', body: 'export const value = 123;' },
+    });
+
+    // 5. Genuine turn with rendered <pre><code> (no ms-code-block)
+    const preCodeTurn = buildDomTurn('Model', { domId: 'hc_m3' });
+    const pre = document.createElement('pre');
+    const code = document.createElement('code');
+    code.textContent = 'console.log("hello");';
+    pre.appendChild(code);
+    preCodeTurn.querySelector('[data-turn-role="Model"]')!.appendChild(pre);
+
+    // 6. Plain user turn with literal multiline fenced markdown code block (via textarea)
+    const fencedUserTurn = buildDomTurn('User', { domId: 'hc_u2' });
+    const userTa = document.createElement('textarea');
+    userTa.value = 'Check this snippet:\n```js\nreturn true;\n```';
+    fencedUserTurn.querySelector('[data-turn-role="User"]')!.appendChild(userTa);
+
+    document.body.append(
+      plainUserTurn,
+      plainModelTurn,
+      virtualizedTurn,
+      msCodeTurn,
+      preCodeTurn,
+      fencedUserTurn
+    );
+
+    const turns = readRenderedTurns(document);
+    expect(turns).toHaveLength(6);
+    expect(turns[0].hasCode).toBe(false);
+    expect(turns[1].hasCode).toBe(false);
+    expect(turns[2].virtualized).toBe(true);
+    expect(turns[2].hasCode).toBe(false);
+    expect(turns[3].hasCode).toBe(true);
+    expect(turns[4].hasCode).toBe(true);
+    expect(turns[5].hasCode).toBe(true);
+
+    // Cached text with fenced code block preserves hasCode: true; unhydrated placeholder stays false
+    const cache = new ChatHydrationCache();
+    const cachedEntry = cache.setFromTurns('prompt_code_01', [
+      { index: 0, role: 'user', text: 'Sample plain prompt', hasCode: false, virtualized: false },
+      { index: 1, role: 'model', text: 'Answer:\n```ts\nconst ok = true;\n```', hasCode: false, virtualized: false },
+      { index: 2, role: 'model', text: '', hasCode: true, virtualized: true },
+    ]);
+    expect(cachedEntry.turns[0].hasCode).toBe(false);
+    expect(cachedEntry.turns[1].hasCode).toBe(true);
+    expect(cachedEntry.turns[2].hasCode).toBe(false);
+
+    // Direct helper checks
+    expect(hasRenderedCodeBlock(plainUserTurn)).toBe(false);
+    expect(hasRenderedCodeBlock(virtualizedTurn)).toBe(false);
+    expect(hasRenderedCodeBlock(msCodeTurn)).toBe(true);
+    expect(hasRenderedCodeBlock(preCodeTurn)).toBe(true);
+    expect(hasFencedCodeBlock('Sample plain reply with ``` backticks inline')).toBe(false);
+    expect(hasFencedCodeBlock('```\n   \n```')).toBe(false);
+    expect(hasFencedCodeBlock('Intro\n```py\nprint(1)\n```')).toBe(true);
+  });
+});
+
+describe('Turn Navigator UI: on-demand search indexing, status bar, nudge & <mark> snippets', () => {
+  let manager: PluginManager | null = null;
+  let ui: ReturnType<typeof createMockUi>;
+  let storageBackend: StorageBackend;
+
+  beforeEach(() => {
+    document.body.textContent = '';
+    ui = createMockUi();
+    storageBackend = createMemoryBackend();
+    window.history.replaceState({}, '', '/prompts/prompt_alpha_01');
+  });
+
+  afterEach(async () => {
+    if (manager) {
+      await manager.setEnabled('turn-navigator', false);
+      manager = null;
+    }
+    vi.restoreAllMocks();
+    document.body.textContent = '';
+  });
+
+  async function bootWithOverrides(
+    overrides?: Partial<typeof aistudioAdapter.actions>
+  ): Promise<{ dialog: HTMLDialogElement }> {
+    const bus = new EventBus();
+    const storage = new StorageManager(storageBackend);
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    const adapter = {
+      selectors: aistudioAdapter.selectors,
+      actions: {
+        ...aistudioAdapter.actions,
+        ...overrides,
+      },
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter });
+    manager.register(turnNavigatorPlugin);
+    await manager.boot();
+    return { dialog: ui.dialogs.get('turn-navigator:turn-navigator')! };
+  }
+
+  it('shows compact index bar, search-time nudge, highlights <mark> snippets after Index & search, warms .md export, and persists zero chat text', async () => {
+    let liveTurns: TranscriptTurn[] = [
+      { index: 0, domId: 's0', role: 'user', text: '', hasCode: false, virtualized: true },
+      { index: 1, domId: 's1', role: 'model', text: '', hasCode: false, virtualized: true },
+      { index: 2, domId: 's2', role: 'user', text: 'Sample plain prompt', hasCode: false, virtualized: false },
+    ];
+    let hydratedByIdx: Record<number, TranscriptTurn> = {
+      0: {
+        index: 0,
+        domId: 's0',
+        role: 'user',
+        text: 'Please review the AlphaCheckpointService module behavior',
+        hasCode: false,
+        virtualized: false,
+      },
+      1: {
+        index: 1,
+        domId: 's1',
+        role: 'model',
+        text: 'Sure, here is the AlphaCheckpointService fix:\n\n```ts\nexport function runCheck() { return true; }\n```',
+        hasCode: true,
+        virtualized: false,
+      },
+      2: liveTurns[2],
+    };
+
+    const hydrateMock = vi.fn(async (opts?: { targetIndices?: readonly number[]; onProgress?: (loaded: number, total: number) => void }) => {
+      const targets = opts?.targetIndices ?? [];
+      opts?.onProgress?.(targets.length, targets.length);
+      return liveTurns.map((t) =>
+        targets.includes(t.index) ? { ...(hydratedByIdx[t.index] ?? t) } : { ...t }
+      );
+    });
+
+    const { dialog } = await bootWithOverrides({
+      readRenderedTurns: vi.fn(() => liveTurns.map((t) => ({ ...t }))),
+      hydrateAndReadAllTurns: hydrateMock,
+    });
+
+    // Opening Alt+J never auto-scrolls / never hydrates automatically
+    ui.quickActions.get('turn-navigator:open-turn-navigator')!.onClick();
+    expect(hydrateMock).not.toHaveBeenCalled();
+
+    // Compact index bar shows "1 / 3 indexed" + "Index chat"
+    const indexBar = dialog.querySelector<HTMLElement>('.aispp-tn-index-bar')!;
+    const indexBtn = dialog.querySelector<HTMLButtonElement>('[data-aispp-tn-action="index-chat"]')!;
+    expect(indexBar.hidden).toBe(false);
+    expect(indexBar.textContent).toContain('1 / 3 indexed');
+    expect(indexBtn.textContent).toBe('Index chat');
+
+    // No </> badge on plain-text or unhydrated placeholder turns
+    expect(dialog.querySelectorAll('.aispp-tn-code-tag')).toHaveLength(0);
+
+    // Pure #number jump does NOT show search-time nudge
+    const searchInput = dialog.querySelector<HTMLInputElement>('.aispp-tn-search-input')!;
+    searchInput.value = '#1';
+    searchInput.dispatchEvent(new Event('input'));
+    expect(dialog.querySelector('.aispp-tn-search-nudge')).toBeNull();
+
+    // Text search with unindexed turns shows inline nudge at bottom of list
+    searchInput.value = 'AlphaCheckpointService';
+    searchInput.dispatchEvent(new Event('input'));
+    const nudge = dialog.querySelector<HTMLElement>('.aispp-tn-search-nudge')!;
+    expect(nudge).not.toBeNull();
+    expect(nudge.textContent).toContain('2 off-screen turns not searched');
+    const nudgeBtn = nudge.querySelector<HTMLButtonElement>('[data-aispp-tn-action="index-and-search"]')!;
+    expect(nudgeBtn.textContent).toBe('Index & search');
+
+    // Click "Index & search" -> hydrates missing [0, 1], re-filters active query, highlights <mark>
+    nudgeBtn.click();
+    await vi.waitFor(() => expect(indexBar.textContent).toContain('All 3 turns indexed ✓'));
+
+    expect(hydrateMock).toHaveBeenCalledTimes(1);
+    expect(hydrateMock).toHaveBeenCalledWith(expect.objectContaining({ targetIndices: [0, 1] }));
+    expect(dialog.querySelector('.aispp-tn-search-nudge')).toBeNull();
+
+    const matchedCards = dialog.querySelectorAll('.aispp-tn-card');
+    expect(matchedCards).toHaveLength(2);
+    const marks = dialog.querySelectorAll('mark.aispp-tn-mark');
+    expect(marks.length).toBeGreaterThanOrEqual(2);
+    expect(marks[0].textContent).toBe('AlphaCheckpointService');
+
+    // Only turn #2 (which genuinely has code) displays the </> code badge
+    expect(matchedCards[0].querySelector('.aispp-tn-code-tag')).toBeNull();
+    expect(matchedCards[1].querySelector('.aispp-tn-code-tag')).not.toBeNull();
+
+    // Append a new off-screen turn (#4) -> bar transitions to "Update index (+1)"
+    liveTurns = [
+      ...liveTurns,
+      { index: 3, domId: 's3', role: 'model', text: '', hasCode: false, virtualized: true },
+    ];
+    hydratedByIdx = {
+      ...hydratedByIdx,
+      3: {
+        index: 3,
+        domId: 's3',
+        role: 'model',
+        text: 'Follow-up note for AlphaCheckpointService',
+        hasCode: false,
+        virtualized: false,
+      },
+    };
+
+    // Re-open dialog to inspect updated index status
+    ui.quickActions.get('turn-navigator:open-turn-navigator')!.onClick();
+    expect(indexBar.textContent).toContain('3 / 4 indexed');
+    expect(indexBtn.hidden).toBe(false);
+    expect(indexBtn.textContent).toBe('Update index (+1)');
+
+    // Clicking "Update index (+1)" only hydrates index [3]
+    indexBtn.click();
+    await vi.waitFor(() => expect(indexBar.textContent).toContain('All 4 turns indexed ✓'));
+    expect(hydrateMock).toHaveBeenCalledTimes(2);
+    expect(hydrateMock).toHaveBeenLastCalledWith(expect.objectContaining({ targetIndices: [3] }));
+
+    // Verify ZERO chat text was persisted to storage
+    const allStored = JSON.stringify(await storageBackend.get(null));
+    expect(allStored).not.toContain('AlphaCheckpointService');
+    expect(allStored).not.toContain('Sample plain prompt');
+  });
+
+  it('shows live Indexing X / Y… with Cancel button, preserves partial progress on cancel, and warms .md export on completion', async () => {
+    const liveTurns: TranscriptTurn[] = [
+      { index: 0, domId: 'p0', role: 'user', text: '', hasCode: false, virtualized: true },
+      { index: 1, domId: 'p1', role: 'model', text: '', hasCode: false, virtualized: true },
+      { index: 2, domId: 'p2', role: 'user', text: 'Sample visible turn', hasCode: false, virtualized: false },
+    ];
+
+    let releaseFirstPass!: () => void;
+    const firstPassGate = new Promise<void>((resolve) => {
+      releaseFirstPass = resolve;
+    });
+
+    const hydrateMock = vi.fn(
+      async (opts?: {
+        targetIndices?: readonly number[];
+        onProgress?: (loaded: number, total: number) => void;
+        signal?: AbortSignal;
+      }): Promise<TranscriptTurn[]> => {
+        const targets = opts?.targetIndices ?? [];
+        if (targets.includes(0) && targets.includes(1)) {
+          opts?.onProgress?.(1, targets.length);
+          await firstPassGate;
+          // Return partial progress (turn 0 hydrated, turn 1 still virtualized) when aborted
+          return [
+            {
+              index: 0,
+              domId: 'p0',
+              role: 'user',
+              text: 'Hydrated turn zero before cancel',
+              hasCode: false,
+              virtualized: false,
+            },
+            liveTurns[1],
+            liveTurns[2],
+          ];
+        }
+        opts?.onProgress?.(targets.length, targets.length);
+        return [
+          liveTurns[0],
+          {
+            index: 1,
+            domId: 'p1',
+            role: 'model',
+            text: 'Hydrated turn one on second pass',
+            hasCode: false,
+            virtualized: false,
+          },
+          liveTurns[2],
+        ];
+      }
+    );
+
+    const writeText = vi.fn(async (_text: string) => {});
+    const origClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    try {
+      const { dialog } = await bootWithOverrides({
+        readRenderedTurns: vi.fn(() => liveTurns.map((t) => ({ ...t }))),
+        hydrateAndReadAllTurns: hydrateMock,
+      });
+
+      ui.quickActions.get('turn-navigator:open-turn-navigator')!.onClick();
+      const indexBar = dialog.querySelector<HTMLElement>('.aispp-tn-index-bar')!;
+      const indexBtn = dialog.querySelector<HTMLButtonElement>('[data-aispp-tn-action="index-chat"]')!;
+      const cancelBtn = dialog.querySelector<HTMLButtonElement>('[data-aispp-tn-action="cancel-index"]')!;
+
+      // Start indexing -> live progress shows "Indexing 2 / 3…" + visible Cancel button
+      indexBtn.click();
+      await vi.waitFor(() => expect(indexBar.textContent).toContain('Indexing 2 / 3…'));
+      expect(cancelBtn.hidden).toBe(false);
+      expect(indexBtn.disabled).toBe(true);
+
+      // Cancel mid-sweep -> retains turn 0, now shows "2 / 3 indexed"
+      cancelBtn.click();
+      releaseFirstPass();
+      await vi.waitFor(() => expect(indexBar.textContent).toContain('2 / 3 indexed'));
+      expect(dialog.textContent).toContain('Hydrated turn zero before cancel');
+
+      // Second index pass only hydrates remaining index [1]
+      indexBtn.click();
+      await vi.waitFor(() => expect(indexBar.textContent).toContain('All 3 turns indexed ✓'));
+      expect(hydrateMock).toHaveBeenCalledTimes(2);
+      expect(hydrateMock).toHaveBeenLastCalledWith(expect.objectContaining({ targetIndices: [1] }));
+
+      // Export Copy Markdown immediately reuses warmed index cache (still 2 hydrate calls!)
+      const exportToggle = dialog.querySelector<HTMLButtonElement>('.aispp-tn-export-toggle')!;
+      exportToggle.click();
+      const copyMdBtn = dialog.querySelector<HTMLButtonElement>('[data-aispp-tn-action="copy"]')!;
+      copyMdBtn.click();
+      await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+      expect(hydrateMock).toHaveBeenCalledTimes(2);
+      expect(writeText.mock.calls[0][0]).toContain('Hydrated turn zero before cancel');
+      expect(writeText.mock.calls[0][0]).toContain('Hydrated turn one on second pass');
+    } finally {
+      if (origClipboard) {
+        Object.defineProperty(navigator, 'clipboard', origClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
     }
   });
 });

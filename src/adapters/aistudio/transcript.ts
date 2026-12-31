@@ -1,4 +1,6 @@
 import {
+  hasFencedCodeBlock,
+  hasRenderedCodeBlock,
   isTimestampOrChromeOnly,
   serializeCleanTurnMarkdown,
   stripLeadingTrailingChromeLines,
@@ -251,15 +253,15 @@ function readSingleTurn(turnEl: HTMLElement, index: number): TranscriptTurn {
     text = stripUserChromePrefix(text);
   }
 
-  const hasCode =
-    extracted.hasCodeBlocks ||
-    Boolean(turnEl.querySelector('ms-code-block, pre, [class*="code-block"]')) ||
-    text.includes('```');
-
   const hasMountedBody =
     text.length > 0 ||
     Boolean(thought && thought.length > 0) ||
     hasMountedMediaOrAttachment(turnEl);
+  const virtualized = !hasMountedBody;
+
+  const hasCode =
+    !virtualized &&
+    (hasRenderedCodeBlock(turnEl) || hasFencedCodeBlock(text));
 
   return {
     index,
@@ -269,7 +271,7 @@ function readSingleTurn(turnEl: HTMLElement, index: number): TranscriptTurn {
     ...(thought ? { thought } : {}),
     ...(timestamp ? { timestamp } : {}),
     hasCode,
-    virtualized: !hasMountedBody,
+    virtualized,
     element: turnEl,
   };
 }

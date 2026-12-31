@@ -1,6 +1,12 @@
 import type { TranscriptTurn } from '../../adapters/aistudio/types';
 import { clearChildren, h } from '../../core/ui/dom';
 import type { ExportOptions } from './exporter';
+import {
+  isPureTurnNumberJump,
+  searchTurns,
+  splitHighlightSegments,
+  type TurnSearchResult,
+} from './search';
 
 export const TURN_NAVIGATOR_CSS = `
 dialog.aispp-tn-dialog {
@@ -84,6 +90,107 @@ dialog.aispp-tn-dialog[open] {
   width: 100%;
   padding: 7px 10px;
   font-size: 12.5px;
+}
+
+.aispp-tn-index-bar {
+  flex-shrink: 0;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--aispp-border-soft);
+  background: #17181c;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+}
+
+.aispp-tn-index-bar[hidden] {
+  display: none;
+}
+
+.aispp-tn-index-bar.is-indexing {
+  background: rgba(138, 180, 248, 0.08);
+  border-bottom-color: rgba(138, 180, 248, 0.25);
+}
+
+.aispp-tn-index-status {
+  font-size: 11.5px;
+  color: var(--aispp-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aispp-tn-index-bar.is-indexing .aispp-tn-index-status {
+  color: var(--aispp-accent);
+  font-weight: 500;
+}
+
+.aispp-tn-index-bar.is-complete .aispp-tn-index-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: rgba(129, 201, 149, 0.12);
+  color: var(--aispp-green);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.aispp-tn-index-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.aispp-tn-index-btn {
+  padding: 3px 9px;
+  font-size: 11px;
+}
+
+.aispp-tn-mark {
+  background: rgba(253, 214, 99, 0.28);
+  color: #fff3cc;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.aispp-tn-thought-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 5px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(138, 180, 248, 0.14);
+  color: var(--aispp-accent);
+  vertical-align: baseline;
+}
+
+.aispp-tn-search-nudge {
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(138, 180, 248, 0.08);
+  border: 1px dashed rgba(138, 180, 248, 0.34);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--aispp-muted);
+}
+
+.aispp-tn-search-nudge-text {
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.aispp-tn-nudge-btn {
+  flex-shrink: 0;
 }
 
 .aispp-tn-export-panel {
@@ -471,9 +578,33 @@ export interface CacheStatusSummary {
   cachedTurnCount: number;
 }
 
+export interface IndexStatusSummary {
+  totalTurns: number;
+  indexedCount: number;
+  missingCount: number;
+  isUpdate: boolean;
+  actionLabel: string;
+}
+
+export interface IndexProgressInfo {
+  indexed: number;
+  totalTurns: number;
+}
+
+export interface IndexActionResult {
+  status: 'success' | 'canceled' | 'empty' | 'error';
+  indexedCount: number;
+  totalTurns: number;
+}
+
 export interface TurnNavigatorUiOptions {
   readTurns: () => TranscriptTurn[];
   getCacheStatus: () => CacheStatusSummary;
+  getIndexStatus: () => IndexStatusSummary;
+  runIndex: (
+    onProgress: (progress: IndexProgressInfo) => void,
+    signal: AbortSignal
+  ) => Promise<IndexActionResult>;
   jumpToTurn: (index: number) => boolean;
   copyTurnText: (turn: TranscriptTurn) => Promise<void>;
   runExport: (
@@ -498,6 +629,12 @@ function makePreviewSnippet(text: string): string {
   return `${flat.slice(0, 177)}…`;
 }
 
+function buildHighlightedNodes(text: string, query: string): Array<string | HTMLElement> {
+  return splitHighlightSegments(text, query).map((seg) =>
+    seg.match ? h('mark', { className: 'aispp-tn-mark' }, seg.text) : seg.text
+  );
+}
+
 export function formatHydrationProgressText(progress: ExportProgressInfo): string {
   const { hydrated, pendingTotal, cachedCount, isIncremental } = progress;
   if (isIncremental && cachedCount > 0) {
@@ -513,6 +650,10 @@ export class TurnNavigatorDialog {
   private readonly countBadgeEl: HTMLSpanElement;
   private readonly exportToggleBtn: HTMLButtonElement;
   private readonly searchInputEl: HTMLInputElement;
+  private readonly indexBarEl: HTMLDivElement;
+  private readonly indexStatusEl: HTMLSpanElement;
+  private readonly indexActionBtn: HTMLButtonElement;
+  private readonly indexCancelBtn: HTMLButtonElement;
   private readonly exportPanelEl: HTMLDivElement;
   private readonly includeThoughtsEl: HTMLInputElement;
   private readonly includeTimestampsEl: HTMLInputElement;
@@ -527,12 +668,20 @@ export class TurnNavigatorDialog {
   private readonly listEl: HTMLDivElement;
 
   private allTurns: TranscriptTurn[] = [];
-  private searchHaystacks: string[] = [];
-  private filteredTurns: TranscriptTurn[] = [];
+  private filteredResults: TurnSearchResult[] = [];
+  private indexStatus: IndexStatusSummary = {
+    totalTurns: 0,
+    indexedCount: 0,
+    missingCount: 0,
+    isUpdate: false,
+    actionLabel: '',
+  };
   private activeIndex = 0;
   private exportExpanded = false;
   private exporting = false;
   private exportAbort: AbortController | null = null;
+  private indexing = false;
+  private indexAbort: AbortController | null = null;
   private previousFocusEl: HTMLElement | null = null;
   private copyFlashTimer: number | null = null;
   private downloadFlashTimer: number | null = null;
@@ -590,12 +739,48 @@ export class TurnNavigatorDialog {
 
     const searchRow = h('div', { className: 'aispp-tn-search-row' }, this.searchInputEl);
 
+    this.indexStatusEl = h('span', { className: 'aispp-tn-index-status' }, '');
+    this.indexActionBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-btn aispp-btn-sm aispp-tn-index-btn',
+        dataset: { aisppTnAction: 'index-chat' },
+        hidden: true,
+        onClick: () => void this.handleIndex(),
+      },
+      'Index chat'
+    );
+    this.indexCancelBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-btn aispp-btn-sm aispp-btn-danger aispp-tn-index-btn',
+        dataset: { aisppTnAction: 'cancel-index' },
+        hidden: true,
+        onClick: () => this.cancelIndex(),
+      },
+      'Cancel'
+    );
+    this.indexBarEl = h(
+      'div',
+      {
+        className: 'aispp-tn-index-bar',
+        hidden: true,
+        role: 'status',
+        'aria-live': 'polite',
+      },
+      this.indexStatusEl,
+      h('div', { className: 'aispp-tn-index-actions' }, this.indexActionBtn, this.indexCancelBtn)
+    );
+
     const defaults = opts.getExportDefaults();
     this.includeThoughtsEl = h('input', {
       type: 'checkbox',
       checked: defaults.includeThoughts,
       onChange: () => {
         this.opts.onExportOptionChange({ includeThoughts: this.includeThoughtsEl.checked });
+        this.applyFilter();
       },
     });
 
@@ -726,6 +911,7 @@ export class TurnNavigatorDialog {
       },
       head,
       searchRow,
+      this.indexBarEl,
       this.exportPanelEl,
       this.listEl,
       foot
@@ -754,6 +940,7 @@ export class TurnNavigatorDialog {
     } else {
       this.dialogEl.addEventListener('close', () => {
         this.cancelExport();
+        this.cancelIndex();
         const prev = this.previousFocusEl;
         this.previousFocusEl = null;
         if (prev && prev.isConnected) {
@@ -799,6 +986,7 @@ export class TurnNavigatorDialog {
 
   close(opts: { restoreFocus?: boolean } = {}): void {
     this.cancelExport();
+    this.cancelIndex();
     const restoreFocus = opts.restoreFocus ?? true;
     const prev = this.previousFocusEl;
     this.previousFocusEl = null;
@@ -820,17 +1008,10 @@ export class TurnNavigatorDialog {
 
   refreshTurns(): void {
     this.allTurns = this.opts.readTurns();
-    // Precompute lowercase search haystacks once per refresh so search typing stays O(n) without reallocations
-    this.searchHaystacks = this.allTurns.map((turn) => {
-      const roleLabel = turn.role === 'user' ? 'you user' : 'model assistant';
-      const parts = [roleLabel, turn.text.toLowerCase()];
-      if (turn.thought) parts.push(turn.thought.toLowerCase());
-      if (turn.timestamp) parts.push(turn.timestamp.toLowerCase());
-      return parts.join('\n');
-    });
     const n = this.allTurns.length;
     this.countBadgeEl.textContent = `${n} ${n === 1 ? 'turn' : 'turns'}`;
     this.syncCacheStatus();
+    this.syncIndexBar();
     this.applyFilter();
   }
 
@@ -844,6 +1025,62 @@ export class TurnNavigatorDialog {
       this.cacheInfoEl.textContent = '';
       this.cacheRowEl.hidden = true;
     }
+  }
+
+  syncIndexBar(progress?: IndexProgressInfo): void {
+    if (this.indexing && progress) {
+      this.indexBarEl.hidden = false;
+      this.indexBarEl.classList.add('is-indexing');
+      this.indexBarEl.classList.remove('is-complete');
+      this.indexStatusEl.textContent = `Indexing ${progress.indexed} / ${progress.totalTurns}…`;
+      this.indexActionBtn.hidden = true;
+      this.indexActionBtn.disabled = true;
+      this.indexCancelBtn.hidden = false;
+      this.indexCancelBtn.disabled = false;
+      return;
+    }
+
+    const status = this.opts.getIndexStatus();
+    this.indexStatus = status;
+
+    if (this.indexing) {
+      this.indexBarEl.hidden = false;
+      this.indexBarEl.classList.add('is-indexing');
+      this.indexBarEl.classList.remove('is-complete');
+      this.indexStatusEl.textContent = `Indexing ${status.indexedCount} / ${status.totalTurns}…`;
+      this.indexActionBtn.hidden = true;
+      this.indexActionBtn.disabled = true;
+      this.indexCancelBtn.hidden = false;
+      this.indexCancelBtn.disabled = false;
+      return;
+    }
+
+    this.indexBarEl.classList.remove('is-indexing');
+    this.indexCancelBtn.hidden = true;
+
+    if (status.totalTurns === 0) {
+      this.indexBarEl.hidden = true;
+      this.indexBarEl.classList.remove('is-complete');
+      this.indexStatusEl.textContent = '';
+      this.indexActionBtn.hidden = true;
+      return;
+    }
+
+    if (status.missingCount > 0) {
+      this.indexBarEl.hidden = false;
+      this.indexBarEl.classList.remove('is-complete');
+      this.indexStatusEl.textContent = `${status.indexedCount} / ${status.totalTurns} indexed`;
+      this.indexActionBtn.textContent = status.actionLabel || 'Index chat';
+      this.indexActionBtn.hidden = false;
+      this.indexActionBtn.disabled = this.exporting;
+      return;
+    }
+
+    this.indexBarEl.hidden = false;
+    this.indexBarEl.classList.add('is-complete');
+    const word = status.totalTurns === 1 ? 'turn' : 'turns';
+    this.indexStatusEl.textContent = `All ${status.totalTurns} ${word} indexed ✓`;
+    this.indexActionBtn.hidden = true;
   }
 
   clearStatusBanner(): void {
@@ -921,6 +1158,7 @@ export class TurnNavigatorDialog {
   dispose(): void {
     this.clearButtonFlashTimers();
     this.cancelExport();
+    this.cancelIndex();
     this.clearStatusBanner();
     this.close({ restoreFocus: false });
   }
@@ -983,26 +1221,9 @@ export class TurnNavigatorDialog {
   }
 
   private applyFilter(): void {
-    const query = this.searchInputEl.value.trim().toLowerCase();
-    if (!query) {
-      this.filteredTurns = [...this.allTurns];
-    } else {
-      const strippedHash = query.startsWith('#') ? query.slice(1) : '';
-      const matched: TranscriptTurn[] = [];
-      for (let i = 0; i < this.allTurns.length; i++) {
-        const turn = this.allTurns[i];
-        const numStr = String(turn.index + 1);
-        if ((strippedHash && numStr === strippedHash) || numStr === query) {
-          matched.push(turn);
-          continue;
-        }
-        const haystack = this.searchHaystacks[i];
-        if (haystack && haystack.includes(query)) {
-          matched.push(turn);
-        }
-      }
-      this.filteredTurns = matched;
-    }
+    this.filteredResults = searchTurns(this.allTurns, this.searchInputEl.value, {
+      includeThoughts: this.includeThoughtsEl.checked,
+    });
     this.activeIndex = 0;
     this.renderList();
   }
@@ -1021,93 +1242,145 @@ export class TurnNavigatorDialog {
       return;
     }
 
-    if (this.filteredTurns.length === 0) {
+    const rawQuery = this.searchInputEl.value.trim();
+
+    if (this.filteredResults.length === 0) {
       this.listEl.appendChild(
         h('div', { className: 'aispp-tn-empty' }, 'No turns match your search.')
       );
-      return;
-    }
+    } else {
+      const frag = document.createDocumentFragment();
+      this.filteredResults.forEach((result, listIdx) => {
+        const turn = result.turn;
+        const isActive = listIdx === this.activeIndex;
+        const roleText = turn.role === 'user' ? 'You' : 'Model';
+        const roleClass =
+          turn.role === 'user' ? 'aispp-tn-role aispp-tn-role--user' : 'aispp-tn-role aispp-tn-role--model';
 
-    const frag = document.createDocumentFragment();
-    this.filteredTurns.forEach((turn, listIdx) => {
-      const isActive = listIdx === this.activeIndex;
-      const roleText = turn.role === 'user' ? 'You' : 'Model';
-      const roleClass =
-        turn.role === 'user' ? 'aispp-tn-role aispp-tn-role--user' : 'aispp-tn-role aispp-tn-role--model';
-
-      const jumpBtn = h(
-        'button',
-        {
-          type: 'button',
-          className: 'aispp-btn aispp-btn-sm',
-          title: `Jump to Turn #${turn.index + 1}`,
-          onClick: (e: Event) => {
-            e.stopPropagation();
-            this.jumpToListIndex(listIdx);
+        const jumpBtn = h(
+          'button',
+          {
+            type: 'button',
+            className: 'aispp-btn aispp-btn-sm',
+            title: `Jump to Turn #${turn.index + 1}`,
+            onClick: (e: Event) => {
+              e.stopPropagation();
+              this.jumpToListIndex(listIdx);
+            },
           },
-        },
-        'Jump'
-      );
+          'Jump'
+        );
 
-      const copyBtn = h(
-        'button',
-        {
-          type: 'button',
-          className: 'aispp-btn aispp-btn-sm',
-          title: `Copy Turn #${turn.index + 1}`,
-          onClick: (e: Event) => {
-            e.stopPropagation();
-            void this.opts.copyTurnText(turn);
+        const copyBtn = h(
+          'button',
+          {
+            type: 'button',
+            className: 'aispp-btn aispp-btn-sm',
+            title: `Copy Turn #${turn.index + 1}`,
+            onClick: (e: Event) => {
+              e.stopPropagation();
+              void this.opts.copyTurnText(turn);
+            },
           },
-        },
-        'Copy'
-      );
+          'Copy'
+        );
 
-      const previewNode = turn.virtualized
-        ? h('div', { className: 'aispp-tn-virtual-tag' }, 'Off-screen turn — click to jump')
-        : h(
+        let previewNode: HTMLElement;
+        if (turn.virtualized) {
+          previewNode = h(
+            'div',
+            { className: 'aispp-tn-virtual-tag' },
+            'Off-screen turn — click to jump'
+          );
+        } else if (result.snippet && rawQuery) {
+          previewNode = h(
+            'div',
+            { className: 'aispp-tn-preview aispp-tn-preview--match' },
+            result.snippetFromThought
+              ? h('span', { className: 'aispp-tn-thought-badge' }, 'Thought')
+              : null,
+            ...buildHighlightedNodes(result.snippet, rawQuery)
+          );
+        } else {
+          previewNode = h(
             'div',
             { className: 'aispp-tn-preview' },
             turn.text ? makePreviewSnippet(turn.text) : '(Thought / attachment turn)'
           );
+        }
 
-      const card = h(
-        'div',
-        {
-          className: `aispp-tn-card${isActive ? ' is-active' : ''}`,
-          role: 'option',
-          'aria-selected': String(isActive),
-          dataset: { listIdx: String(listIdx) },
-          onPointerenter: () => {
-            if (this.activeIndex !== listIdx) {
-              this.setActiveIndex(listIdx, false);
-            }
-          },
-          onClick: () => this.jumpToListIndex(listIdx),
-        },
-        h(
+        const card = h(
           'div',
-          { className: 'aispp-tn-card-top' },
+          {
+            className: `aispp-tn-card${isActive ? ' is-active' : ''}`,
+            role: 'option',
+            'aria-selected': String(isActive),
+            dataset: { listIdx: String(listIdx) },
+            onPointerenter: () => {
+              if (this.activeIndex !== listIdx) {
+                this.setActiveIndex(listIdx, false);
+              }
+            },
+            onClick: () => this.jumpToListIndex(listIdx),
+          },
           h(
             'div',
-            { className: 'aispp-tn-card-meta' },
-            h('span', { className: 'aispp-tn-idx' }, `#${turn.index + 1}`),
-            h('span', { className: roleClass }, roleText),
-            turn.hasCode ? h('span', { className: 'aispp-tn-code-tag' }, '</>') : null,
-            turn.timestamp ? h('span', { className: 'aispp-tn-time' }, turn.timestamp) : null
+            { className: 'aispp-tn-card-top' },
+            h(
+              'div',
+              { className: 'aispp-tn-card-meta' },
+              h('span', { className: 'aispp-tn-idx' }, `#${turn.index + 1}`),
+              h('span', { className: roleClass }, roleText),
+              !turn.virtualized && turn.hasCode
+                ? h('span', { className: 'aispp-tn-code-tag' }, '</>')
+                : null,
+              turn.timestamp ? h('span', { className: 'aispp-tn-time' }, turn.timestamp) : null
+            ),
+            h('div', { className: 'aispp-tn-card-actions' }, jumpBtn, copyBtn)
           ),
-          h('div', { className: 'aispp-tn-card-actions' }, jumpBtn, copyBtn)
-        ),
-        previewNode
-      );
+          previewNode
+        );
 
-      frag.appendChild(card);
-    });
-    this.listEl.appendChild(frag);
+        frag.appendChild(card);
+      });
+      this.listEl.appendChild(frag);
+    }
+
+    if (
+      rawQuery.length > 0 &&
+      !isPureTurnNumberJump(rawQuery) &&
+      this.indexStatus.missingCount > 0
+    ) {
+      const missing = this.indexStatus.missingCount;
+      const turnWord = missing === 1 ? 'turn' : 'turns';
+      const nudgeBtn = h(
+        'button',
+        {
+          type: 'button',
+          className: 'aispp-btn aispp-btn-sm aispp-btn-primary aispp-tn-nudge-btn',
+          dataset: { aisppTnAction: 'index-and-search' },
+          disabled: this.indexing || this.exporting,
+          onClick: () => void this.handleIndex(),
+        },
+        this.indexing ? 'Indexing…' : 'Index & search'
+      );
+      this.listEl.appendChild(
+        h(
+          'div',
+          { className: 'aispp-tn-search-nudge', role: 'status' },
+          h(
+            'span',
+            { className: 'aispp-tn-search-nudge-text' },
+            `${missing} off-screen ${turnWord} not searched`
+          ),
+          nudgeBtn
+        )
+      );
+    }
   }
 
   private setActiveIndex(nextIdx: number, scrollIntoView: boolean): void {
-    const count = this.filteredTurns.length;
+    const count = this.filteredResults.length;
     if (count === 0) return;
     const wrapped = ((nextIdx % count) + count) % count;
     this.activeIndex = wrapped;
@@ -1125,7 +1398,7 @@ export class TurnNavigatorDialog {
   }
 
   private jumpToListIndex(listIdx: number): void {
-    const turn = this.filteredTurns[listIdx];
+    const turn = this.filteredResults[listIdx]?.turn;
     if (!turn) return;
     this.close({ restoreFocus: false });
     this.opts.jumpToTurn(turn.index);
@@ -1139,7 +1412,7 @@ export class TurnNavigatorDialog {
       e.preventDefault();
       this.setActiveIndex(this.activeIndex - 1, true);
     } else if (e.key === 'Enter') {
-      if (this.filteredTurns.length > 0) {
+      if (this.filteredResults.length > 0) {
         e.preventDefault();
         this.jumpToListIndex(this.activeIndex);
       }
@@ -1150,13 +1423,53 @@ export class TurnNavigatorDialog {
     }
   }
 
+  private setBusyControlsDisabled(disabled: boolean): void {
+    this.downloadBtn.disabled = disabled;
+    this.copyMdBtn.disabled = disabled;
+    this.rescanBtn.disabled = disabled;
+    this.indexActionBtn.disabled = disabled;
+  }
+
+  private async handleIndex(): Promise<void> {
+    if (this.indexing || this.exporting) return;
+    this.indexing = true;
+    this.indexAbort = new AbortController();
+    this.setBusyControlsDisabled(true);
+    this.syncIndexBar();
+    this.renderList();
+
+    try {
+      await this.opts.runIndex(
+        (progress) => {
+          this.syncIndexBar(progress);
+        },
+        this.indexAbort.signal
+      );
+    } finally {
+      this.indexing = false;
+      this.indexAbort = null;
+      this.setBusyControlsDisabled(false);
+      if (this.isOpen()) {
+        this.refreshTurns();
+      } else {
+        this.syncCacheStatus();
+        this.syncIndexBar();
+      }
+    }
+  }
+
+  private cancelIndex(): void {
+    if (this.indexAbort) {
+      this.indexAbort.abort();
+      this.indexAbort = null;
+    }
+  }
+
   private async handleExport(mode: 'download' | 'copy' | 'rescan'): Promise<void> {
-    if (this.exporting) return;
+    if (this.exporting || this.indexing) return;
     this.exporting = true;
     this.exportAbort = new AbortController();
-    this.downloadBtn.disabled = true;
-    this.copyMdBtn.disabled = true;
-    this.rescanBtn.disabled = true;
+    this.setBusyControlsDisabled(true);
     this.clearStatusBanner();
 
     try {
@@ -1191,13 +1504,12 @@ export class TurnNavigatorDialog {
         this.refreshTurns();
       } else {
         this.syncCacheStatus();
+        this.syncIndexBar();
       }
     } finally {
       this.exporting = false;
       this.exportAbort = null;
-      this.downloadBtn.disabled = false;
-      this.copyMdBtn.disabled = false;
-      this.rescanBtn.disabled = false;
+      this.setBusyControlsDisabled(false);
       this.progressRowEl.hidden = true;
     }
   }

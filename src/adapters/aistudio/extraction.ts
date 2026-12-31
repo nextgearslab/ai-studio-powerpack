@@ -862,6 +862,52 @@ export function extractMarkdownFromRpcPayload(rawText: string): string {
 const FENCED_CODE_BLOCK_RE =
   /(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n(?:([\s\S]*?)\n)?[ \t]*\2[ \t]*(?=\n|$)/g;
 
+/**
+ * Returns true only when `text` contains a non-empty fenced code block
+ * (opening and closing triple backtick or tilde fence lines).
+ */
+export function hasFencedCodeBlock(text: string): boolean {
+  if (!text || (!text.includes('```') && !text.includes('~~~'))) return false;
+  const normalized = text.replace(/\r\n/g, '\n');
+  const re = /(?:^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n[ \t]*\1[ \t]*(?=\n|$)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(normalized)) !== null) {
+    if (match[2].trim().length > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true only when `turnEl` contains a genuine rendered code block inside
+ * its cleaned turn content (an `ms-code-block` with non-empty `<pre>`/`<code>`
+ * text, or a `<pre><code>` element with non-empty code text) — ignoring thought
+ * panels, footers, hidden controls, generic UI wrapper classes, and bare `<pre>`
+ * elements without `<code>`.
+ */
+export function hasRenderedCodeBlock(turnEl: Element | null): boolean {
+  if (!turnEl) return false;
+  const rootEl = resolveCanonicalTurnRoot(turnEl);
+  const clone = rootEl.cloneNode(true) as Element;
+  stripResponseJunk(clone);
+  clone
+    .querySelectorAll('textarea, input, select, template, [hidden], [aria-hidden="true"]')
+    .forEach((el) => el.remove());
+
+  for (const block of Array.from(clone.querySelectorAll('ms-code-block'))) {
+    if (block.querySelector('pre, code') && readCodeElementText(block).trim().length > 0) {
+      return true;
+    }
+  }
+
+  for (const pre of Array.from(clone.querySelectorAll('pre'))) {
+    if (pre.querySelector('code') && readCodeElementText(pre).trim().length > 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function resolveCanonicalTurnRoot(turnEl: Element): Element {
   for (const selector of [
     'ms-chat-turn',

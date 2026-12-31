@@ -3,6 +3,7 @@ import type { PluginContext, PowerpackPlugin } from '../../core/types';
 import { buildExportFilename, formatChatAsMarkdown, type ExportOptions } from './exporter';
 import {
   ChatHydrationCache,
+  computeIndexCoverage,
   formatMarkdownByteSize,
   mergeHydratedTurns,
   planIncrementalHydration,
@@ -14,6 +15,9 @@ import {
   type CacheStatusSummary,
   type ExportActionResult,
   type ExportProgressInfo,
+  type IndexActionResult,
+  type IndexProgressInfo,
+  type IndexStatusSummary,
 } from './ui';
 
 export interface TurnNavigatorSettings extends Record<string, unknown> {
@@ -112,6 +116,10 @@ class TurnNavigatorController {
     this.dialog = new TurnNavigatorDialog({
       readTurns: () => this.readTurnsWithCacheOverlay(),
       getCacheStatus: () => this.getCurrentChatCacheStatus(),
+      getIndexStatus: () => this.getCurrentIndexStatus(),
+      runIndex: async (onProgress, signal) => {
+        return await this.executeIndex(onProgress, signal);
+      },
       jumpToTurn: (index) => {
         const ok = ctx.adapter.actions.scrollToTurnIndex(index, document);
         if (!ok) {
@@ -220,7 +228,7 @@ class TurnNavigatorController {
   private getCurrentChatCacheStatus(): CacheStatusSummary {
     const chatKey = this.getCurrentChatCacheKey();
     const entry = this.hydrationCache.peek(chatKey);
-    if (!entry) {
+    if (!entry || !entry.hasExplicitHydration) {
       return { hasCache: false, cachedTurnCount: 0 };
     }
     const completeCount = entry.turns.filter((t) => t.complete).length;
@@ -230,9 +238,48 @@ class TurnNavigatorController {
     };
   }
 
+  private getCurrentIndexStatus(): IndexStatusSummary {
+    const ctx = this.ctx;
+    if (!ctx) {
+      return {
+        totalTurns: 0,
+        indexedCount: 0,
+        missingCount: 0,
+        isUpdate: false,
+        actionLabel: '',
+      };
+    }
+    const liveTurns = ctx.adapter.actions.readRenderedTurns(document);
+    if (liveTurns.length === 0) {
+      return {
+        totalTurns: 0,
+        indexedCount: 0,
+        missingCount: 0,
+        isUpdate: false,
+        actionLabel: '',
+      };
+    }
+    const chatKey = this.getCurrentChatCacheKey();
+    const cacheEntry = this.hydrationCache.peek(chatKey);
+    const coverage = computeIndexCoverage(
+      liveTurns.map(toLiveTurnSnapshot),
+      cacheEntry,
+      Date.now(),
+      this.hydrationCache.getTtlMs()
+    );
+    return {
+      totalTurns: coverage.totalTurns,
+      indexedCount: coverage.indexedCount,
+      missingCount: coverage.missingCount,
+      isUpdate: coverage.isUpdate,
+      actionLabel: coverage.actionLabel,
+    };
+  }
+
   /**
    * Reads live DOM turns and overlays any valid per-chat cached turn data so off-screen turns
    * immediately show real previews and become searchable without scrolling.
+   * Also passively caches any newly rendered on-screen turns without auto-scrolling.
    */
   private readTurnsWithCacheOverlay(): TranscriptTurn[] {
     const ctx = this.ctx;
@@ -241,16 +288,90 @@ class TurnNavigatorController {
     if (liveTurns.length === 0) return [];
 
     const chatKey = this.getCurrentChatCacheKey();
-    const cacheEntry = this.hydrationCache.peek(chatKey);
-    if (!cacheEntry) return liveTurns;
-
+    const nowMs = Date.now();
+    const cacheEntry = this.hydrationCache.peek(chatKey, nowMs);
     const plan = planIncrementalHydration(
       liveTurns.map(toLiveTurnSnapshot),
       cacheEntry,
-      Date.now(),
+      nowMs,
       this.hydrationCache.getTtlMs()
     );
+    this.hydrationCache.observeRenderedTurns(chatKey, plan.mergedTurns, nowMs);
     return plan.mergedTurns;
+  }
+
+  /**
+   * On-demand incremental search indexer sharing the exact same per-chat in-memory LRU cache
+   * as Markdown export. Only scrolls/hydrates missing uncached turns, keeps partial progress
+   * on AbortSignal cancellation, and restores the user's scroll position cleanly.
+   */
+  private async executeIndex(
+    onProgress: (progress: IndexProgressInfo) => void,
+    signal: AbortSignal
+  ): Promise<IndexActionResult> {
+    const ctx = this.ctx;
+    if (!ctx) return { status: 'error', indexedCount: 0, totalTurns: 0 };
+
+    const chatKey = this.getCurrentChatCacheKey();
+    const liveTurns = ctx.adapter.actions.readRenderedTurns(document);
+    if (liveTurns.length === 0) {
+      return { status: 'empty', indexedCount: 0, totalTurns: 0 };
+    }
+
+    const nowMs = Date.now();
+    const existingCache = this.hydrationCache.get(chatKey, nowMs);
+    const coverage = computeIndexCoverage(
+      liveTurns.map(toLiveTurnSnapshot),
+      existingCache,
+      nowMs,
+      this.hydrationCache.getTtlMs()
+    );
+
+    if (coverage.missingCount === 0) {
+      this.hydrationCache.setFromTurns(chatKey, coverage.plan.mergedTurns, Date.now(), {
+        explicit: true,
+      });
+      return {
+        status: 'success',
+        indexedCount: liveTurns.length,
+        totalTurns: liveTurns.length,
+      };
+    }
+
+    const baseIndexed = coverage.indexedCount;
+    onProgress({ indexed: baseIndexed, totalTurns: liveTurns.length });
+
+    const hydratedSnapshot = await ctx.adapter.actions.hydrateAndReadAllTurns({
+      doc: document,
+      signal,
+      targetIndices: coverage.missingIndices,
+      onProgress: (loaded) => {
+        onProgress({
+          indexed: Math.min(liveTurns.length, baseIndexed + loaded),
+          totalTurns: liveTurns.length,
+        });
+      },
+    });
+
+    const finalTurns = mergeHydratedTurns(coverage.plan.mergedTurns, hydratedSnapshot);
+    if (finalTurns.some((t) => !t.virtualized)) {
+      this.hydrationCache.setFromTurns(chatKey, finalTurns, Date.now(), { explicit: true });
+    }
+
+    const indexedCount = finalTurns.filter((t) => !t.virtualized).length;
+    if (signal.aborted) {
+      return {
+        status: 'canceled',
+        indexedCount,
+        totalTurns: finalTurns.length,
+      };
+    }
+
+    return {
+      status: 'success',
+      indexedCount,
+      totalTurns: finalTurns.length,
+    };
   }
 
   private async copySingleTurn(turn: TranscriptTurn): Promise<void> {
