@@ -3,6 +3,7 @@ import {
   LIBRARY_BADGES_ATTR,
   LIBRARY_BUCKET_HEADER_ATTR,
   LIBRARY_COMPACT_ATTR,
+  LIBRARY_NATIVE_UPDATED_ATTR,
   LIBRARY_PIN_BTN_ATTR,
   LIBRARY_PIN_CELL_ATTR,
   LIBRARY_PIN_COL_ATTR,
@@ -958,5 +959,110 @@ describe('AI Studio /library adapter', () => {
     syncLibraryRowPinButton(rows[1], null);
     expect(ths[2].hasAttribute(LIBRARY_PIN_HEADER_ATTR)).toBe(false);
     expect(colActions.hasAttribute(LIBRARY_PIN_COL_ATTR)).toBe(false);
+  });
+
+  it('preserves and refreshes true native Updated text without reading Powerpack overlay, and keeps mobile-continued rows in Today', async () => {
+    history.replaceState({}, '', '/library');
+    mountSampleLibraryDom([
+      { title: 'Mobile Continued Chat', promptId: 'prompt_mobile_01', updated: 'Today' },
+      { title: 'Yesterday Desktop Chat', promptId: 'prompt_yest_01', updated: 'Yesterday' },
+    ]);
+
+    // Remove mat-column-updated class on row 0 to verify generic cell detection never confuses
+    // Powerpack's `.aispp-lib-updated-primary` overlay span with Angular's native text node
+    const trs = Array.from(document.querySelectorAll<HTMLElement>('tbody tr'));
+    const updatedCell0 = trs[0].querySelectorAll<HTMLElement>('td')[1];
+    updatedCell0.className = '';
+
+    const now = Date.now();
+    const yesterdayMs = now - 30 * 3_600_000;
+    const storage = new StorageManager(createMemoryBackend());
+    const chatStats: ChatStatsMap = {
+      prompt_mobile_01: {
+        promptId: 'prompt_mobile_01',
+        firstSeenAt: yesterdayMs - 3_600_000,
+        lastActiveAt: yesterdayMs,
+        activeDurationMs: 15 * 60_000,
+        turns: 6,
+        peakContextTokens: 48_000,
+        totalTokens: 90_000,
+        totalInputTokens: 75_000,
+        totalOutputTokens: 10_000,
+        totalThinkingTokens: 5_000,
+        estimatedCostUsd: 0.2,
+        modelsUsed: ['gemini-2.5-pro'],
+        canceledTurns: 0,
+        safetyTurns: 0,
+      },
+      prompt_yest_01: {
+        promptId: 'prompt_yest_01',
+        firstSeenAt: yesterdayMs - 2 * 3_600_000,
+        lastActiveAt: yesterdayMs,
+        activeDurationMs: 10 * 60_000,
+        turns: 3,
+        peakContextTokens: 20_000,
+        totalTokens: 40_000,
+        totalInputTokens: 32_000,
+        totalOutputTokens: 6_000,
+        totalThinkingTokens: 2_000,
+        estimatedCostUsd: 0.1,
+        modelsUsed: ['gemini-2.5-pro'],
+        canceledTurns: 0,
+        safetyTurns: 0,
+      },
+    };
+    await storage.set(`aispp:data:handoff-workflow:${CHAT_STATS_DATA_KEY}`, chatStats);
+
+    const bus = new EventBus();
+    const ui = new ShadowHostManager(storage);
+    await ui.mount();
+
+    const manager = new PluginManager({
+      bus,
+      bridge: mockBridge,
+      storage,
+      ui,
+      adapter: aistudioAdapter,
+    });
+    manager.register(handoffPlugin);
+    await manager.boot();
+
+    // Row 0 stays in Today bucket and shows Today + Other device (not stale yesterday date)
+    expect(trs[0].getAttribute(LIBRARY_BUCKET_HEADER_ATTR)).toBe('Today');
+    const disp0 = trs[0].querySelector<HTMLElement>(`[${LIBRARY_UPDATED_DISPLAY_ATTR}="1"]`);
+    expect(disp0?.querySelector('.aispp-lib-updated-primary')?.textContent).toBe('Today');
+    expect(disp0?.querySelector('.aispp-lib-updated-sub')?.textContent).toBe('Other device');
+    expect(disp0?.getAttribute('title')).toContain('Updated today (another device/session)');
+    expect(disp0?.getAttribute('title')).toContain('Last tracked on this browser:');
+
+    // Re-scanning rows still reads the true native text ("Today") and caches it cleanly
+    expect(updatedCell0.getAttribute(LIBRARY_NATIVE_UPDATED_ATTR)).toBe('Today');
+    const rescan1 = getLibraryRows(document);
+    expect(rescan1[0].updatedText).toBe('Today');
+    expect(rescan1[0].updatedEl).toBe(updatedCell0);
+
+    // Simulate Angular updating the native text node in-place (e.g. "Today" -> "3 hours ago")
+    const nativeTextNode = Array.from(updatedCell0.childNodes).find(
+      (n) => n.nodeType === Node.TEXT_NODE
+    );
+    expect(nativeTextNode).toBeDefined();
+    if (nativeTextNode) {
+      nativeTextNode.textContent = '3 hours ago';
+    }
+    await new Promise((r) => setTimeout(r, 220));
+
+    // Adapter refreshes cached native text and organizer updates display to Today / 3h ago
+    expect(updatedCell0.getAttribute(LIBRARY_NATIVE_UPDATED_ATTR)).toBe('3 hours ago');
+    expect(getLibraryRows(document)[0].updatedText).toBe('3 hours ago');
+    const disp0Updated = trs[0].querySelector<HTMLElement>(`[${LIBRARY_UPDATED_DISPLAY_ATTR}="1"]`);
+    expect(disp0Updated?.querySelector('.aispp-lib-updated-primary')?.textContent).toBe('Today');
+    expect(disp0Updated?.querySelector('.aispp-lib-updated-sub')?.textContent).toBe('3h ago');
+
+    // Teardown clears cached native attribute too
+    clearLibraryRowEnhancements(document);
+    expect(updatedCell0.hasAttribute(LIBRARY_NATIVE_UPDATED_ATTR)).toBe(false);
+
+    await manager.disposeAll();
+    storage.dispose();
   });
 });

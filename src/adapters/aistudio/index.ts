@@ -64,6 +64,7 @@ export {
   LIBRARY_TOOLBAR_ATTR,
   LIBRARY_UPDATED_DISPLAY_ATTR,
   LIBRARY_UPDATED_ENHANCED_ATTR,
+  LIBRARY_NATIVE_UPDATED_ATTR,
   clearLibraryRowEnhancements,
   ensureLibraryPageStyles,
   getLibraryElements,

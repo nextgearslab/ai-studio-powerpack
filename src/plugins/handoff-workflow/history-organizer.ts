@@ -527,7 +527,7 @@ export class HistoryPageOrganizer {
     this.observedTarget = target;
     this.observer = this.ctx.timers.observeMutations(
       target,
-      { childList: true, subtree: true },
+      { childList: true, subtree: true, characterData: true },
       (mutations) => {
         if (!this.active) return;
         for (const m of mutations) {

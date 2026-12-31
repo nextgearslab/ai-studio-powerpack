@@ -74,6 +74,28 @@ export interface ResolvedHistoryTimestamp {
   granularity: HistoryTimestampGranularity;
   hasTime: boolean;
   approxCount: number | null;
+  /**
+   * When the native AI Studio Updated cell is strictly newer than the local browser's
+   * `chatStats.lastActiveAt` (e.g. continued on mobile/another device), records the stale
+   * local timestamp so tooltips can explain both without downgrading the row date/bucket.
+   */
+  staleLocalLastActiveAt?: number | null;
+  /** True when a fresher native AI Studio date overrode a stale local browser timestamp. */
+  overrodeStaleLocal?: boolean;
+  /** Raw native AI Studio Updated text that resolved this timestamp. */
+  nativeLabel?: string | null;
+}
+
+export interface ParsedNativeUpdatedDate {
+  resolved: ResolvedHistoryTimestamp;
+  nativeBucket: HistoryTimeBucket | null;
+  /**
+   * Earliest plausible real-world timestamp (ms) that could legitimately produce this
+   * native AI Studio Updated text/attribute. Any local `lastActiveAt` strictly older
+   * than this lower bound is stale (the chat was updated more recently elsewhere).
+   */
+  nativeLowerBoundMs: number;
+  rawText: string;
 }
 
 export interface HistoryRowUpdatedDisplay {
@@ -647,26 +669,197 @@ export function parseFuzzyRelativeUpdatedText(
   return null;
 }
 
+function computeNativeLowerBoundMs(
+  resolved: ResolvedHistoryTimestamp,
+  now: number
+): number {
+  if (resolved.timestampMs === null) return -Infinity;
+  const ts = resolved.timestampMs;
+  const tsDayStart = startOfLocalDay(ts);
+  const todayStart = startOfLocalDay(now);
+
+  if (resolved.source === 'dom_attr' || resolved.source === 'dom_date_text') {
+    return tsDayStart;
+  }
+
+  const count = resolved.approxCount ?? 0;
+  switch (resolved.granularity) {
+    case 'minute': {
+      // Allow a small tolerance across midnight rollover while rejecting yesterday/older local stats
+      const marginMs = count > 0 ? (count + 2) * 60_000 : 5 * 60_000;
+      return Math.min(tsDayStart, now - marginMs);
+    }
+    case 'hour': {
+      // Allow 1h rounding tolerance across midnight while preserving same-day local exact times
+      return Math.min(tsDayStart, now - (count + 1) * 3_600_000);
+    }
+    case 'day': {
+      // "Today" strictly starts at local midnight today (never allow yesterday's local stats to override)
+      if (count === 0) {
+        return todayStart;
+      }
+      // "Yesterday" / "N days ago": AI Studio may emit rolling 24h..48h "Yesterday" or calendar Yesterday
+      return Math.min(todayStart - count * DAY_MS, now - (count + 1) * DAY_MS);
+    }
+    case 'week': {
+      return Math.min(todayStart - count * 7 * DAY_MS, now - (count + 1) * 7 * DAY_MS);
+    }
+    case 'month': {
+      const nowDate = new Date(now);
+      const lowerMonth = new Date(
+        nowDate.getFullYear(),
+        nowDate.getMonth() - (count + 1),
+        nowDate.getDate(),
+        0,
+        0,
+        0
+      ).getTime();
+      return Math.min(tsDayStart, lowerMonth);
+    }
+    case 'year': {
+      const nowDate = new Date(now);
+      const lowerYear = new Date(
+        nowDate.getFullYear() - (count + 1),
+        nowDate.getMonth(),
+        nowDate.getDate(),
+        0,
+        0,
+        0
+      ).getTime();
+      return Math.min(tsDayStart, lowerYear);
+    }
+    default:
+      return tsDayStart;
+  }
+}
+
 /**
- * Resolves the best timestamp for a `/library` row using strict precedence:
- * 1. Exact `chatStats.lastActiveAt` (or max `lastActiveAt` across a grouped chain's members)
- * 2. Exact parsed date from any DOM timestamp attribute
- * 3. Approximate timestamp derived from AI Studio's fuzzy relative text (marked with `~`)
+ * Parses AI Studio's native `Updated` DOM attribute / visible cell text into a structured
+ * timestamp, rolling bucket, and lower-bound epoch for "Freshest Truth Wins" comparison.
+ */
+export function parseNativeLibraryUpdatedDate(options: {
+  updatedTimestampRaw?: string | null;
+  updatedText?: string | null;
+  now?: number;
+}): ParsedNativeUpdatedDate | null {
+  const now = options.now ?? Date.now();
+  const rawText = (options.updatedText ?? '').replace(/\s+/g, ' ').trim();
+
+  const domAttr = parseDomTimestampAttribute(options.updatedTimestampRaw, now);
+  if (domAttr) {
+    const resolved: ResolvedHistoryTimestamp = {
+      timestampMs: domAttr.timestampMs,
+      source: 'dom_attr',
+      isEstimated: false,
+      granularity: domAttr.hasTime ? 'exact' : 'exact_date',
+      hasTime: domAttr.hasTime,
+      approxCount: null,
+      nativeLabel: rawText || null,
+    };
+    return {
+      resolved,
+      nativeBucket: resolveHistoryTimeBucket(resolved, now),
+      nativeLowerBoundMs: computeNativeLowerBoundMs(resolved, now),
+      rawText,
+    };
+  }
+
+  const parsedText = parseFuzzyRelativeUpdatedText(rawText, now);
+  if (!parsedText || parsedText.timestampMs === null) {
+    return null;
+  }
+
+  const resolved: ResolvedHistoryTimestamp = {
+    ...parsedText,
+    nativeLabel: rawText || null,
+  };
+  return {
+    resolved,
+    nativeBucket: resolveHistoryTimeBucket(resolved, now),
+    nativeLowerBoundMs: computeNativeLowerBoundMs(resolved, now),
+    rawText,
+  };
+}
+
+function pickFresherNativeDate(
+  a: ParsedNativeUpdatedDate | null,
+  b: ParsedNativeUpdatedDate | null
+): ParsedNativeUpdatedDate | null {
+  if (!a) return b;
+  if (!b) return a;
+
+  if (b.nativeLowerBoundMs !== a.nativeLowerBoundMs) {
+    return b.nativeLowerBoundMs > a.nativeLowerBoundMs ? b : a;
+  }
+  if (a.resolved.hasTime !== b.resolved.hasTime) {
+    return b.resolved.hasTime ? b : a;
+  }
+  if (a.resolved.isEstimated !== b.resolved.isEstimated) {
+    return a.resolved.isEstimated ? b : a;
+  }
+  const tsA = a.resolved.timestampMs ?? -Infinity;
+  const tsB = b.resolved.timestampMs ?? -Infinity;
+  if (tsB !== tsA) {
+    return tsB > tsA ? b : a;
+  }
+  return a;
+}
+
+/**
+ * Resolves the best timestamp for a `/library` row using "Freshest Truth Wins":
+ * 1. Parse AI Studio's native `Updated` cell (DOM timestamp attr > visible native text,
+ *    plus any folded chain member candidates).
+ * 2. If local `chatStats.lastActiveAt` is present AND consistent with or newer than the
+ *    native AI Studio date (`lastActiveAt >= nativeLowerBoundMs`), prefer exact local stats.
+ * 3. If the native AI Studio date is strictly newer than `lastActiveAt` (e.g. continued on
+ *    mobile or another device), NEVER downgrade to stale local stats — trust the fresher
+ *    native date and retain `staleLocalLastActiveAt` for the explanatory tooltip.
  */
 export function resolveHistoryRowTimestamp(options: {
   lastActiveAt?: number | null;
   updatedTimestampRaw?: string | null;
   updatedText?: string | null;
+  extraNativeCandidates?: ReadonlyArray<{
+    updatedTimestampRaw?: string | null;
+    updatedText?: string | null;
+  }>;
   now?: number;
 }): ResolvedHistoryTimestamp {
   const now = options.now ?? Date.now();
+
+  let freshestNative = parseNativeLibraryUpdatedDate({
+    updatedTimestampRaw: options.updatedTimestampRaw,
+    updatedText: options.updatedText,
+    now,
+  });
+
+  if (options.extraNativeCandidates && options.extraNativeCandidates.length > 0) {
+    for (const cand of options.extraNativeCandidates) {
+      const parsed = parseNativeLibraryUpdatedDate({
+        updatedTimestampRaw: cand.updatedTimestampRaw,
+        updatedText: cand.updatedText,
+        now,
+      });
+      freshestNative = pickFresherNativeDate(freshestNative, parsed);
+    }
+  }
 
   if (
     typeof options.lastActiveAt === 'number' &&
     isPlausibleTimestamp(options.lastActiveAt)
   ) {
+    const localTs = options.lastActiveAt;
+    if (freshestNative && localTs < freshestNative.nativeLowerBoundMs) {
+      return {
+        ...freshestNative.resolved,
+        staleLocalLastActiveAt: localTs,
+        overrodeStaleLocal: true,
+        nativeLabel: freshestNative.rawText || freshestNative.resolved.nativeLabel || null,
+      };
+    }
+
     return {
-      timestampMs: options.lastActiveAt,
+      timestampMs: localTs,
       source: 'chat_stats',
       isEstimated: false,
       granularity: 'exact',
@@ -675,21 +868,8 @@ export function resolveHistoryRowTimestamp(options: {
     };
   }
 
-  const domAttr = parseDomTimestampAttribute(options.updatedTimestampRaw, now);
-  if (domAttr) {
-    return {
-      timestampMs: domAttr.timestampMs,
-      source: 'dom_attr',
-      isEstimated: false,
-      granularity: domAttr.hasTime ? 'exact' : 'exact_date',
-      hasTime: domAttr.hasTime,
-      approxCount: null,
-    };
-  }
-
-  const parsedText = parseFuzzyRelativeUpdatedText(options.updatedText, now);
-  if (parsedText) {
-    return parsedText;
+  if (freshestNative) {
+    return freshestNative.resolved;
   }
 
   return {
@@ -730,6 +910,16 @@ function formatClampedEstimatedDisplay(
   };
 }
 
+function formatLocalBrowserTimestamp(ts: number, now: number): string {
+  const d = new Date(ts);
+  const nowDate = new Date(now);
+  const sameYear = d.getFullYear() === nowDate.getFullYear();
+  const datePart = sameYear
+    ? `${SHORT_DAYS[d.getDay()]}, ${SHORT_MONTHS[d.getMonth()]} ${d.getDate()}`
+    : `${SHORT_DAYS[d.getDay()]}, ${SHORT_MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
+  return `${datePart}, ${formatTime12h(ts)}`;
+}
+
 /**
  * Formats a resolved `/library` row timestamp for the concise 2-line `Updated` column,
  * preserving the original DOM text in the tooltip.
@@ -739,7 +929,7 @@ export function formatHistoryUpdatedDisplay(
   rawUpdatedText: string,
   now: number = Date.now()
 ): HistoryRowUpdatedDisplay | null {
-  const rawTrimmed = (rawUpdatedText ?? '').trim();
+  const rawTrimmed = (resolved.nativeLabel ?? rawUpdatedText ?? '').trim();
   if (resolved.timestampMs === null) {
     return null;
   }
@@ -756,11 +946,33 @@ export function formatHistoryUpdatedDisplay(
   const dayNum = d.getDate();
   const year = d.getFullYear();
 
+  const isStaleOverride =
+    Boolean(resolved.overrodeStaleLocal) &&
+    typeof resolved.staleLocalLastActiveAt === 'number' &&
+    isPlausibleTimestamp(resolved.staleLocalLastActiveAt);
+
   let primaryText = '';
   let subText: string | null = null;
 
   if (dayDiff <= 0) {
-    if (resolved.hasTime) {
+    if (isStaleOverride) {
+      if (resolved.source === 'dom_attr' || resolved.source === 'dom_date_text') {
+        primaryText = 'Today';
+        subText = resolved.hasTime ? formatTime12h(ts) : 'Other device';
+      } else if (resolved.granularity === 'minute' && (resolved.approxCount ?? 0) === 0) {
+        primaryText = 'Just now';
+        subText = 'Other device';
+      } else if (resolved.granularity === 'minute' && resolved.approxCount) {
+        primaryText = 'Today';
+        subText = `${resolved.approxCount}m ago`;
+      } else if (resolved.granularity === 'hour' && resolved.approxCount) {
+        primaryText = 'Today';
+        subText = `${resolved.approxCount}h ago`;
+      } else {
+        primaryText = 'Today';
+        subText = 'Other device';
+      }
+    } else if (resolved.hasTime) {
       const timeStr = formatTime12h(ts);
       const timeToken = resolved.isEstimated ? `~${timeStr}` : timeStr;
       if (diffMs < 60_000) {
@@ -778,10 +990,18 @@ export function formatHistoryUpdatedDisplay(
   } else if (dayDiff === 1) {
     if (!resolved.isEstimated) {
       primaryText = `${shortDay}, ${shortMonth} ${dayNum}`;
-      subText = resolved.hasTime ? formatTime12h(ts) : '1d ago';
+      subText = resolved.hasTime
+        ? formatTime12h(ts)
+        : isStaleOverride
+          ? 'Other device'
+          : '1d ago';
     } else {
       primaryText = 'Yesterday';
-      subText = `~${shortMonth} ${dayNum}`;
+      subText = isStaleOverride
+        ? resolved.granularity === 'hour' && resolved.approxCount
+          ? `${resolved.approxCount}h ago`
+          : 'Other device'
+        : `~${shortMonth} ${dayNum}`;
     }
   } else if (dayDiff <= 6) {
     const label = `${shortDay}, ${shortMonth} ${dayNum}`;
@@ -821,7 +1041,24 @@ export function formatHistoryUpdatedDisplay(
   }
 
   let tooltip: string;
-  if (!resolved.isEstimated) {
+  if (isStaleOverride) {
+    const localLabel = formatLocalBrowserTimestamp(resolved.staleLocalLastActiveAt as number, now);
+    let nativeSummary: string;
+    if (dayDiff <= 0) {
+      nativeSummary =
+        !rawTrimmed || rawTrimmed.toLowerCase() === 'today'
+          ? 'Updated today (another device/session)'
+          : `Updated today (${rawTrimmed}, another device/session)`;
+    } else if (dayDiff === 1) {
+      nativeSummary =
+        !rawTrimmed || rawTrimmed.toLowerCase() === 'yesterday'
+          ? 'Updated yesterday (another device/session)'
+          : `Updated yesterday (${rawTrimmed}, another device/session)`;
+    } else {
+      nativeSummary = `Updated ${rawTrimmed || primaryText} (another device/session)`;
+    }
+    tooltip = `${nativeSummary} · Last tracked on this browser: ${localLabel}`;
+  } else if (!resolved.isEstimated) {
     const exactLabel = formatFullExactTooltip(ts, resolved.hasTime);
     tooltip = rawTrimmed && rawTrimmed.toLowerCase() !== exactLabel.toLowerCase()
       ? `${exactLabel} · AI Studio: ${rawTrimmed}`
@@ -1659,7 +1896,8 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
       }
     }
 
-    // Resolve exact or estimated row timestamp (chatStats.lastActiveAt / chain max > DOM attr > fuzzy text)
+    // Resolve exact or estimated row timestamp ("Freshest Truth Wins":
+    // local chatStats.lastActiveAt / chain max vs. native AI Studio Updated date across row & folded chain members)
     const rowMergedStats = resolvedPromptId
       ? mergeChatTelemetryStats(lineage.nodes[resolvedPromptId]?.stats, chatStats[resolvedPromptId])
       : null;
@@ -1668,13 +1906,28 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
         ? Math.max(rowMergedStats?.lastActiveAt ?? 0, chainMaxLastActiveById.get(st.chainId) ?? 0)
         : (rowMergedStats?.lastActiveAt ?? 0);
 
+    const extraNativeCandidates =
+      isGroupedHead && st.chainId !== null
+        ? (chainRowBuckets.get(st.chainId) ?? [])
+            .filter((pos) => pos !== i)
+            .map((pos) => ({
+              updatedTimestampRaw: states[pos].input.updatedTimestampRaw,
+              updatedText: states[pos].input.updatedText,
+            }))
+        : undefined;
+
     const resolvedTs = resolveHistoryRowTimestamp({
       lastActiveAt: rowLastActiveAt > 0 ? rowLastActiveAt : null,
       updatedTimestampRaw: st.input.updatedTimestampRaw,
       updatedText: st.input.updatedText,
+      extraNativeCandidates,
       now,
     });
-    const updatedDisplay = formatHistoryUpdatedDisplay(resolvedTs, st.input.updatedText, now);
+    const updatedDisplay = formatHistoryUpdatedDisplay(
+      resolvedTs,
+      resolvedTs.nativeLabel ?? st.input.updatedText,
+      now
+    );
     const bucket = resolveHistoryTimeBucket(resolvedTs, now);
     bucketLabels[i] = bucket?.label ?? null;
 

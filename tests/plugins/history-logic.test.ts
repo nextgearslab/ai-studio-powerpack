@@ -13,6 +13,7 @@ import {
   organizeHistoryRows,
   parseDomTimestampAttribute,
   parseFuzzyRelativeUpdatedText,
+  parseNativeLibraryUpdatedDate,
   resolveHistoryRowTimestamp,
   resolveHistoryTimeBucket,
   resolveLibraryRowPinTarget,
@@ -1413,6 +1414,260 @@ describe('handoff-workflow history-logic: timestamps, formatting, sequential tim
     expect(headOnlyPinned.viewModels[0]).toMatchObject({
       isChainPinned: true,
       pinTargetId: 'prompt_alpha_01',
+    });
+  });
+
+  describe('Freshest Truth Wins: newer native AI Studio Updated dates override stale local timestamps', () => {
+    // Thursday, Dec 31, 2026 10:41 AM local time
+    const THU_NOW = new Date(2026, 11, 31, 10, 41, 0).getTime();
+    const STALE_YESTERDAY_NOON = new Date(2026, 11, 30, 12, 1, 0).getTime(); // Wed, Dec 30, 12:01 PM
+    const YESTERDAY_NIGHT = new Date(2026, 11, 30, 21, 54, 0).getTime(); // Wed, Dec 30, 9:54 PM
+    const TODAY_MORNING = new Date(2026, 11, 31, 8, 13, 0).getTime(); // Thu, Dec 31, 8:13 AM
+    const FOUR_DAYS_AGO = new Date(2026, 11, 27, 15, 0, 0).getTime(); // Sun, Dec 27, 3:00 PM
+
+    it('keeps native "Today" row in TODAY bucket when local lastActiveAt is stale from yesterday, never rendering yesterday date, with helpful tooltip', () => {
+      const parsed = parseNativeLibraryUpdatedDate({ updatedText: 'Today', now: THU_NOW });
+      expect(parsed?.nativeBucket).toEqual({ key: 'today', label: 'Today' });
+      expect(parsed?.nativeLowerBoundMs).toBe(new Date(2026, 11, 31, 0, 0, 0).getTime());
+
+      const chatStats: ChatStatsMap = {
+        prompt_desktop_today: makeStepStats('prompt_desktop_today', {
+          lastActiveAt: TODAY_MORNING,
+          turns: 5,
+        }),
+        prompt_mobile_continued: makeStepStats('prompt_mobile_continued', {
+          lastActiveAt: STALE_YESTERDAY_NOON,
+          turns: 12,
+        }),
+        prompt_yesterday_desktop: makeStepStats('prompt_yesterday_desktop', {
+          lastActiveAt: YESTERDAY_NIGHT,
+          turns: 4,
+        }),
+      };
+
+      const rows: HistoryRowInput[] = [
+        { index: 0, promptId: 'prompt_desktop_today', title: 'Desktop Morning Chat', updatedText: 'Today' },
+        { index: 1, promptId: 'prompt_mobile_continued', title: 'Mobile Continued Chat', updatedText: 'Today' },
+        { index: 2, promptId: 'prompt_yesterday_desktop', title: 'Yesterday Evening Chat', updatedText: 'Yesterday' },
+      ];
+
+      const res = organizeHistoryRows({
+        rows,
+        lineage: createEmptyLineageStore(),
+        pins: [],
+        filter: 'all',
+        groupChains: true,
+        searchQuery: '',
+        chatStats,
+        now: THU_NOW,
+      });
+
+      // Row 0: fresh local today -> exact local time in TODAY
+      expect(res.viewModels[0].bucketKey).toBe('today');
+      expect(res.viewModels[0].bucketHeader).toBe('Today');
+      expect(res.viewModels[0].updatedDisplay?.primaryText).toBe('Today');
+      expect(res.viewModels[0].updatedDisplay?.subText).toBe('8:13 AM');
+
+      // Row 1: mobile continued today with stale yesterday desktop stats -> stays in TODAY (monotonic!),
+      // renders Today + Other device (never Wed, Dec 30), and tooltip explains both
+      expect(res.viewModels[1].bucketKey).toBe('today');
+      expect(res.viewModels[1].bucketHeader).toBeNull();
+      expect(res.viewModels[1].updatedDisplay?.primaryText).toBe('Today');
+      expect(res.viewModels[1].updatedDisplay?.subText).toBe('Other device');
+      expect(res.viewModels[1].updatedDisplay?.primaryText).not.toContain('Dec 30');
+      expect(res.viewModels[1].updatedDisplay?.subText).not.toContain('12:01');
+      expect(res.viewModels[1].updatedDisplay?.tooltip).toBe(
+        'Updated today (another device/session) · Last tracked on this browser: Wed, Dec 30, 12:01 PM'
+      );
+
+      // Row 2: Yesterday starts cleanly BELOW both Today rows
+      expect(res.viewModels[2].bucketKey).toBe('yesterday');
+      expect(res.viewModels[2].bucketHeader).toBe('Yesterday');
+      expect(res.viewModels[2].updatedDisplay?.primaryText).toBe('Wed, Dec 30');
+      expect(res.viewModels[2].updatedDisplay?.subText).toBe('9:54 PM');
+    });
+
+    it('keeps native "3 hours ago" and "Just now" rows in TODAY bucket when local lastActiveAt is stale from yesterday', () => {
+      const threeHoursResolved = resolveHistoryRowTimestamp({
+        lastActiveAt: STALE_YESTERDAY_NOON,
+        updatedText: '3 hours ago',
+        now: THU_NOW,
+      });
+      expect(threeHoursResolved.overrodeStaleLocal).toBe(true);
+      expect(resolveHistoryTimeBucket(threeHoursResolved, THU_NOW)).toEqual({
+        key: 'today',
+        label: 'Today',
+      });
+      const threeHoursDisp = formatHistoryUpdatedDisplay(threeHoursResolved, '3 hours ago', THU_NOW);
+      expect(threeHoursDisp?.primaryText).toBe('Today');
+      expect(threeHoursDisp?.subText).toBe('3h ago');
+      expect(threeHoursDisp?.tooltip).toBe(
+        'Updated today (3 hours ago, another device/session) · Last tracked on this browser: Wed, Dec 30, 12:01 PM'
+      );
+
+      const justNowResolved = resolveHistoryRowTimestamp({
+        lastActiveAt: STALE_YESTERDAY_NOON,
+        updatedText: 'Just now',
+        now: THU_NOW,
+      });
+      expect(justNowResolved.overrodeStaleLocal).toBe(true);
+      expect(resolveHistoryTimeBucket(justNowResolved, THU_NOW)).toEqual({
+        key: 'today',
+        label: 'Today',
+      });
+      const justNowDisp = formatHistoryUpdatedDisplay(justNowResolved, 'Just now', THU_NOW);
+      expect(justNowDisp?.primaryText).toBe('Just now');
+      expect(justNowDisp?.subText).toBe('Other device');
+      expect(justNowDisp?.tooltip).toBe(
+        'Updated today (Just now, another device/session) · Last tracked on this browser: Wed, Dec 30, 12:01 PM'
+      );
+    });
+
+    it('keeps native "Yesterday" row in YESTERDAY bucket when local lastActiveAt is stale from 4 days ago', () => {
+      const resolved = resolveHistoryRowTimestamp({
+        lastActiveAt: FOUR_DAYS_AGO,
+        updatedText: 'Yesterday',
+        now: THU_NOW,
+      });
+      expect(resolved.overrodeStaleLocal).toBe(true);
+      expect(resolveHistoryTimeBucket(resolved, THU_NOW)).toEqual({
+        key: 'yesterday',
+        label: 'Yesterday',
+      });
+
+      const disp = formatHistoryUpdatedDisplay(resolved, 'Yesterday', THU_NOW);
+      expect(disp?.primaryText).toBe('Yesterday');
+      expect(disp?.subText).toBe('Other device');
+      expect(disp?.primaryText).not.toContain('Dec 27');
+      expect(disp?.tooltip).toBe(
+        'Updated yesterday (another device/session) · Last tracked on this browser: Sun, Dec 27, 3:00 PM'
+      );
+    });
+
+    it('preserves exact local time for same-day native "Today" and explicit native "Dec 30" dates', () => {
+      // Native "Today" + fresh local lastActiveAt from earlier today -> Today + 8:13 AM
+      const todayResolved = resolveHistoryRowTimestamp({
+        lastActiveAt: TODAY_MORNING,
+        updatedText: 'Today',
+        now: THU_NOW,
+      });
+      expect(todayResolved.overrodeStaleLocal).toBeUndefined();
+      expect(todayResolved.source).toBe('chat_stats');
+      const todayDisp = formatHistoryUpdatedDisplay(todayResolved, 'Today', THU_NOW);
+      expect(todayDisp?.primaryText).toBe('Today');
+      expect(todayDisp?.subText).toBe('8:13 AM');
+      expect(resolveHistoryTimeBucket(todayResolved, THU_NOW)?.label).toBe('Today');
+
+      // Native "Dec 30" + local lastActiveAt on Dec 30 -> Wed, Dec 30 + 9:54 PM
+      const dec30Resolved = resolveHistoryRowTimestamp({
+        lastActiveAt: YESTERDAY_NIGHT,
+        updatedText: 'Dec 30',
+        now: THU_NOW,
+      });
+      expect(dec30Resolved.overrodeStaleLocal).toBeUndefined();
+      expect(dec30Resolved.source).toBe('chat_stats');
+      const dec30Disp = formatHistoryUpdatedDisplay(dec30Resolved, 'Dec 30', THU_NOW);
+      expect(dec30Disp?.primaryText).toBe('Wed, Dec 30');
+      expect(dec30Disp?.subText).toBe('9:54 PM');
+      expect(resolveHistoryTimeBucket(dec30Resolved, THU_NOW)?.label).toBe('Yesterday');
+
+      // Native "Dec 30" + stale local lastActiveAt from 4 days ago -> trusts newer Dec 30 in YESTERDAY
+      const staleDec30Resolved = resolveHistoryRowTimestamp({
+        lastActiveAt: FOUR_DAYS_AGO,
+        updatedText: 'Dec 30',
+        now: THU_NOW,
+      });
+      expect(staleDec30Resolved.overrodeStaleLocal).toBe(true);
+      expect(resolveHistoryTimeBucket(staleDec30Resolved, THU_NOW)?.label).toBe('Yesterday');
+      const staleDec30Disp = formatHistoryUpdatedDisplay(staleDec30Resolved, 'Dec 30', THU_NOW);
+      expect(staleDec30Disp?.primaryText).toBe('Wed, Dec 30');
+      expect(staleDec30Disp?.subText).toBe('Other device');
+      expect(staleDec30Disp?.tooltip).toContain('Last tracked on this browser: Sun, Dec 27, 3:00 PM');
+    });
+
+    it('keeps folded chain in TODAY when chain head (or any folded member) was updated on mobile today while local chain stats are from yesterday', () => {
+      let lineage = createEmptyLineageStore();
+      lineage = addLineageLink(lineage, {
+        fromId: 'prompt_chain_head_old',
+        toId: 'prompt_chain_head_new',
+        fromTitle: 'Project Mobile Head',
+        toTitle: 'Project Mobile Head Part 2',
+        createdAt: STALE_YESTERDAY_NOON - 3_600_000,
+      }).store;
+      lineage = addLineageLink(lineage, {
+        fromId: 'prompt_chain_member_old',
+        toId: 'prompt_chain_member_new',
+        fromTitle: 'Project Mobile Member',
+        toTitle: 'Project Mobile Member Part 2',
+        createdAt: STALE_YESTERDAY_NOON - 7_200_000,
+      }).store;
+
+      const chatStats: ChatStatsMap = {
+        prompt_chain_head_old: makeStepStats('prompt_chain_head_old', {
+          lastActiveAt: STALE_YESTERDAY_NOON - 3_600_000,
+          turns: 6,
+        }),
+        prompt_chain_head_new: makeStepStats('prompt_chain_head_new', {
+          lastActiveAt: STALE_YESTERDAY_NOON,
+          turns: 8,
+        }),
+        prompt_chain_member_old: makeStepStats('prompt_chain_member_old', {
+          lastActiveAt: FOUR_DAYS_AGO,
+          turns: 5,
+        }),
+        prompt_chain_member_new: makeStepStats('prompt_chain_member_new', {
+          lastActiveAt: STALE_YESTERDAY_NOON,
+          turns: 4,
+        }),
+      };
+
+      const rows: HistoryRowInput[] = [
+        // Chain 1: head updated on mobile today ("3 hours ago"), folded ancestor is from yesterday
+        { index: 0, promptId: 'prompt_chain_head_new', title: 'Project Mobile Head Part 2', updatedText: '3 hours ago' },
+        { index: 1, promptId: 'prompt_chain_head_old', title: '[TRANSFERRED] Project Mobile Head', updatedText: 'Yesterday' },
+        // Chain 2: folded member updated on mobile today ("Today"), head still shows yesterday
+        { index: 2, promptId: 'prompt_chain_member_new', title: 'Project Mobile Member Part 2', updatedText: 'Yesterday' },
+        { index: 3, promptId: 'prompt_chain_member_old', title: '[TRANSFERRED] Project Mobile Member', updatedText: 'Today' },
+        // Row 4: genuinely yesterday
+        { index: 4, promptId: 'prompt_solo_yest', title: 'Yesterday Solo Chat', updatedText: 'Yesterday' },
+      ];
+
+      const res = organizeHistoryRows({
+        rows,
+        lineage,
+        pins: [],
+        filter: 'all',
+        groupChains: true,
+        searchQuery: '',
+        chatStats,
+        now: THU_NOW,
+      });
+
+      // Chain 1 head stays in TODAY with clean native relative label & stale local tooltip
+      expect(res.viewModels[0].visible).toBe(true);
+      expect(res.viewModels[0].bucketKey).toBe('today');
+      expect(res.viewModels[0].bucketHeader).toBe('Today');
+      expect(res.viewModels[0].updatedDisplay?.primaryText).toBe('Today');
+      expect(res.viewModels[0].updatedDisplay?.subText).toBe('3h ago');
+      expect(res.viewModels[0].updatedDisplay?.tooltip).toBe(
+        'Updated today (3 hours ago, another device/session) · Last tracked on this browser: Wed, Dec 30, 12:01 PM'
+      );
+      expect(res.viewModels[1].visible).toBe(false);
+
+      // Chain 2 head also stays in TODAY because folded member's native cell is "Today"
+      expect(res.viewModels[2].visible).toBe(true);
+      expect(res.viewModels[2].bucketKey).toBe('today');
+      expect(res.viewModels[2].bucketHeader).toBeNull();
+      expect(res.viewModels[2].updatedDisplay?.primaryText).toBe('Today');
+      expect(res.viewModels[2].updatedDisplay?.subText).toBe('Other device');
+      expect(res.viewModels[2].updatedDisplay?.tooltip).toBe(
+        'Updated today (another device/session) · Last tracked on this browser: Wed, Dec 30, 12:01 PM'
+      );
+      expect(res.viewModels[3].visible).toBe(false);
+
+      // Row 4 cleanly starts Yesterday bucket below both folded chains
+      expect(res.viewModels[4].bucketKey).toBe('yesterday');
+      expect(res.viewModels[4].bucketHeader).toBe('Yesterday');
     });
   });
 });

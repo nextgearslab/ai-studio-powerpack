@@ -18,6 +18,7 @@ export const LIBRARY_BUCKET_HEADER_ATTR = 'data-aispp-bucket-header';
 export const LIBRARY_COMPACT_ATTR = 'data-aispp-library-compact';
 export const LIBRARY_UPDATED_ENHANCED_ATTR = 'data-aispp-updated-enhanced';
 export const LIBRARY_UPDATED_DISPLAY_ATTR = 'data-aispp-updated-display';
+export const LIBRARY_NATIVE_UPDATED_ATTR = 'data-aispp-native-updated';
 export const LIBRARY_ROW_META_ATTR = 'data-aispp-row-meta';
 export const LIBRARY_PIN_BTN_ATTR = 'data-aispp-pin-btn';
 export const LIBRARY_PIN_CELL_ATTR = 'data-aispp-pin-cell';
@@ -43,7 +44,7 @@ const RESERVED_PROMPT_SLUGS = new Set([
 ]);
 
 const DATE_OR_TIME_RE =
-  /\b(?:just now|today|yesterday|\d+\s*(?:sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years)\s+ago|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)\b|\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\s*(?:am|pm)?\b/i;
+  /\b(?:just now|moments?\s+ago|today|yesterday|(?:an?|one|\d+)\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mos|month|months|y|yr|yrs|year|years)\s+ago|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)\b|\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\s*(?:am|pm)?\b/i;
 
 const LIBRARY_PAGE_CSS = `
 [${LIBRARY_TOOLBAR_ATTR}="1"] {
@@ -658,6 +659,16 @@ function extractPromptIdFromString(raw: string | null | undefined): string | nul
 }
 
 function readCleanTextExcludingBadges(root: Element): string {
+  if (
+    isOwnUiElement(root) ||
+    root.hasAttribute(LIBRARY_BADGES_ATTR) ||
+    root.hasAttribute(LIBRARY_UPDATED_DISPLAY_ATTR) ||
+    root.hasAttribute(LIBRARY_ROW_META_ATTR) ||
+    root.hasAttribute(LIBRARY_PIN_BTN_ATTR)
+  ) {
+    return '';
+  }
+
   const parts: string[] = [];
 
   const walk = (node: Node): void => {
@@ -839,6 +850,16 @@ function extractTimestampAttrFromScope(
   return fallbackAttr;
 }
 
+function cacheNativeUpdatedText(el: HTMLElement, liveNativeText: string): string {
+  if (liveNativeText) {
+    if (el.getAttribute(LIBRARY_NATIVE_UPDATED_ATTR) !== liveNativeText) {
+      el.setAttribute(LIBRARY_NATIVE_UPDATED_ATTR, liveNativeText);
+    }
+    return liveNativeText;
+  }
+  return el.getAttribute(LIBRARY_NATIVE_UPDATED_ATTR)?.trim() ?? '';
+}
+
 function findRowUpdatedInfo(
   row: HTMLElement,
   titleEl: HTMLElement | null
@@ -855,35 +876,56 @@ function findRowUpdatedInfo(
   ];
 
   for (const sel of directSelectors) {
-    const el = row.querySelector<HTMLElement>(sel);
-    if (!el || el === titleEl || el.closest('ms-prompt-options-menu')) continue;
-    const txt = readCleanTextExcludingBadges(el);
-    if (txt) {
-      return {
-        updatedEl: el,
-        updatedText: txt,
-        updatedTimestampRaw: extractTimestampAttrFromScope(el, row, txt),
-      };
+    const matches = Array.from(row.querySelectorAll<HTMLElement>(sel));
+    for (const el of matches) {
+      if (
+        el === titleEl ||
+        isOwnUiElement(el) ||
+        el.hasAttribute(LIBRARY_UPDATED_DISPLAY_ATTR) ||
+        el.closest('ms-prompt-options-menu')
+      ) {
+        continue;
+      }
+      const liveText = readCleanTextExcludingBadges(el);
+      const txt = cacheNativeUpdatedText(el, liveText);
+      if (txt) {
+        return {
+          updatedEl: el,
+          updatedText: txt,
+          updatedTimestampRaw: extractTimestampAttrFromScope(el, row, txt),
+        };
+      }
     }
   }
 
   const cells = Array.from(row.querySelectorAll<HTMLElement>('td, [role="cell"]'));
   let fallbackEl: HTMLElement | null = null;
   let fallbackText = '';
+  let fallbackLiveText = '';
   for (const cell of cells) {
-    if (cell === titleEl || (titleEl && cell.contains(titleEl))) continue;
+    if (cell === titleEl || (titleEl && cell.contains(titleEl)) || isOwnUiElement(cell)) continue;
     if (cell.querySelector('ms-prompt-options-menu')) continue;
-    const txt = readCleanTextExcludingBadges(cell);
+    const liveText = readCleanTextExcludingBadges(cell);
+    const txt =
+      liveText ||
+      (cell.hasAttribute(LIBRARY_UPDATED_ENHANCED_ATTR)
+        ? (cell.getAttribute(LIBRARY_NATIVE_UPDATED_ATTR)?.trim() ?? '')
+        : '');
     if (!txt) continue;
     if (DATE_OR_TIME_RE.test(txt)) {
+      const resolvedText = cacheNativeUpdatedText(cell, liveText) || txt;
       return {
         updatedEl: cell,
-        updatedText: txt,
-        updatedTimestampRaw: extractTimestampAttrFromScope(cell, row, txt),
+        updatedText: resolvedText,
+        updatedTimestampRaw: extractTimestampAttrFromScope(cell, row, resolvedText),
       };
     }
     fallbackEl = cell;
     fallbackText = txt;
+    fallbackLiveText = liveText;
+  }
+  if (fallbackEl && fallbackLiveText) {
+    fallbackText = cacheNativeUpdatedText(fallbackEl, fallbackLiveText);
   }
   return {
     updatedEl: fallbackEl,
@@ -1668,6 +1710,9 @@ export function clearLibraryRowEnhancements(doc: Document = document): void {
   });
   doc.querySelectorAll(`[${LIBRARY_UPDATED_ENHANCED_ATTR}]`).forEach((el) => {
     el.removeAttribute(LIBRARY_UPDATED_ENHANCED_ATTR);
+  });
+  doc.querySelectorAll(`[${LIBRARY_NATIVE_UPDATED_ATTR}]`).forEach((el) => {
+    el.removeAttribute(LIBRARY_NATIVE_UPDATED_ATTR);
   });
   doc.querySelectorAll(`[${LIBRARY_ROW_META_ATTR}="1"]`).forEach((el) => {
     el.remove();
