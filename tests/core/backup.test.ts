@@ -519,4 +519,43 @@ describe('applyBackupImport', () => {
     expect(removeSpy).not.toHaveBeenCalled();
     storage.dispose();
   });
+
+  it('round-trips handoff-workflow chat tags under data:handoff-workflow without breaking settings-only exports', async () => {
+    const tagsKey = STORAGE_KEYS.dataKey('handoff-workflow', 'tags');
+    const tagsPayload = {
+      version: 1,
+      tags: [{ id: 't_work', name: 'Work', color: 'blue' }],
+      assignments: { prompt_alpha_01: ['t_work'] },
+    };
+    const snapshot = {
+      ...createSampleSnapshot(),
+      [tagsKey]: tagsPayload,
+    };
+
+    const categories = categorizeStorageSnapshot(snapshot, SAMPLE_PLUGIN_META);
+    const handoffCat = categories.find((c) => c.id === 'data:handoff-workflow');
+    expect(handoffCat?.keys).toContain(tagsKey);
+    expect(handoffCat?.detailSummary).toContain('1 tag');
+
+    // Settings-only export excludes account-scoped tags
+    const settingsOnly = createBackupBundle(snapshot, [SETTINGS_CATEGORY_ID], {
+      pluginMeta: SAMPLE_PLUGIN_META,
+    });
+    expect(settingsOnly.bundle.data[tagsKey]).toBeUndefined();
+
+    // Full / handoff-workflow backup round-trips tags cleanly
+    const full = createBackupBundle(snapshot, ['data:handoff-workflow'], {
+      pluginMeta: SAMPLE_PLUGIN_META,
+    });
+    const parsed = parseBackupBundle(full.json, SAMPLE_PLUGIN_META);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const { storage, map } = createMemoryStorage({});
+    await applyBackupImport(storage, parsed.bundle, ['data:handoff-workflow'], {
+      pluginMeta: SAMPLE_PLUGIN_META,
+    });
+    expect(map.get(tagsKey)).toEqual(tagsPayload);
+    storage.dispose();
+  });
 });

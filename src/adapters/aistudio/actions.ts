@@ -21,6 +21,7 @@ import {
   syncLibraryRowBadges,
   syncLibraryRowBucket,
   syncLibraryRowPinButton,
+  syncLibraryRowTagButton,
   syncLibraryRowUpdatedCell,
   unmountLibraryToolbar,
 } from './library';
@@ -3072,5 +3073,6 @@ export const aistudioActions: AiStudioActions = {
   syncLibraryRowBucket,
   syncLibraryRowBadges,
   syncLibraryRowPinButton,
+  syncLibraryRowTagButton,
   clearLibraryRowEnhancements,
 };

@@ -1868,4 +1868,463 @@ dialog.aispp-lineage-dialog[open] {
   border-top: 1px solid var(--aispp-border-soft);
   background: #1b1c20;
 }
+
+/* ==================== Chat Tags Popovers & Dialog ==================== */
+.aispp-tag-popover {
+  position: fixed;
+  z-index: 2147483645;
+  width: 276px;
+  max-width: calc(100vw - 20px);
+  max-height: min(400px, calc(100vh - 20px));
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  background: #1f2025;
+  border: 1px solid var(--aispp-border);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+  color: var(--aispp-text);
+  font-family: var(--aispp-font);
+  overflow: hidden;
+  pointer-events: auto;
+}
+
+.aispp-tag-popover.is-assign {
+  width: 258px;
+}
+
+.aispp-tag-pop-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 11px 6px;
+  border-bottom: 1px solid var(--aispp-border-soft);
+  background: #1b1c21;
+}
+
+.aispp-tag-pop-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--aispp-text);
+  line-height: 1.25;
+}
+
+.aispp-tag-pop-caption {
+  font-size: 10.5px;
+  color: var(--aispp-accent);
+  line-height: 1.25;
+}
+
+.aispp-tag-pop-section {
+  display: flex;
+  flex-direction: column;
+  padding: 5px;
+  gap: 2px;
+}
+
+.aispp-tag-pop-divider {
+  height: 1px;
+  background: var(--aispp-border-soft);
+  flex-shrink: 0;
+}
+
+.aispp-tag-pop-search-wrap {
+  padding: 7px 8px 4px;
+}
+
+.aispp-tag-pop-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px;
+  overflow-y: auto;
+  max-height: 220px;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+
+.aispp-tag-pop-list.is-dialog-list {
+  max-height: 260px;
+  padding: 2px 0;
+}
+
+.aispp-tag-pop-empty {
+  padding: 10px 8px;
+  font-size: 11.5px;
+  color: var(--aispp-muted);
+  text-align: center;
+}
+
+.aispp-tag-pop-option {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--aispp-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.aispp-tag-pop-option:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.aispp-tag-pop-option.is-selected {
+  background: rgba(138, 180, 248, 0.12);
+  color: #e8eaed;
+}
+
+.aispp-tag-pop-option:focus-visible,
+.aispp-tag-pop-select:focus-visible,
+.aispp-tag-pop-dot-btn:focus-visible,
+.aispp-tag-pop-icon-btn:focus-visible,
+.aispp-tag-pop-add-btn:focus-visible,
+.aispp-tag-pop-create-opt:focus-visible {
+  outline: 2px solid var(--aispp-accent);
+  outline-offset: -1px;
+}
+
+.aispp-tag-pop-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 4px;
+  border-radius: 8px;
+  transition: background 0.12s ease;
+}
+
+.aispp-tag-pop-row:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.aispp-tag-pop-row.is-selected {
+  background: rgba(138, 180, 248, 0.12);
+}
+
+.aispp-tag-pop-row.is-editing {
+  background: rgba(255, 255, 255, 0.06);
+  padding: 4px;
+  gap: 4px;
+}
+
+.aispp-tag-pop-dot-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.aispp-tag-pop-dot-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.aispp-tag-pop-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.aispp-tag-pop-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--aispp-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.aispp-tag-pop-check {
+  width: 13px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--aispp-accent);
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.aispp-tag-pop-box {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.04);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #0b1b34;
+  flex-shrink: 0;
+}
+
+.aispp-tag-pop-box.is-checked,
+.aispp-tag-pop-box.is-mixed {
+  background: var(--aispp-accent);
+  border-color: var(--aispp-accent);
+}
+
+.aispp-tag-pop-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aispp-tag-pop-count {
+  font-size: 11px;
+  color: var(--aispp-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.aispp-tag-pop-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.aispp-tag-pop-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--aispp-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.aispp-tag-pop-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--aispp-text);
+}
+
+.aispp-tag-pop-icon-btn.is-accent {
+  color: var(--aispp-accent);
+}
+
+.aispp-tag-pop-icon-btn.is-danger:hover {
+  color: #f28b82;
+  background: rgba(242, 139, 130, 0.14);
+}
+
+.aispp-tag-pop-icon-btn.is-danger-confirm {
+  color: #f28b82;
+  background: rgba(242, 139, 130, 0.18);
+  border-color: rgba(242, 139, 130, 0.5);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 0 6px;
+}
+
+.aispp-tag-pop-rename-input,
+.aispp-tag-pop-input {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--aispp-border);
+  background: #141519;
+  color: var(--aispp-text);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+  box-sizing: border-box;
+  transition: border-color 0.12s ease;
+}
+
+.aispp-tag-pop-rename-input {
+  flex: 1 1 auto;
+  height: 24px;
+  padding: 0 6px;
+}
+
+.aispp-tag-pop-rename-input:focus,
+.aispp-tag-pop-input:focus {
+  border-color: var(--aispp-accent);
+}
+
+.aispp-tag-pop-create {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border-top: 1px solid var(--aispp-border-soft);
+  background: #1b1c21;
+}
+
+.aispp-tag-pop-add-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid rgba(138, 180, 248, 0.45);
+  background: rgba(138, 180, 248, 0.16);
+  color: var(--aispp-accent);
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease;
+}
+
+.aispp-tag-pop-add-btn:hover {
+  background: rgba(138, 180, 248, 0.28);
+}
+
+.aispp-tag-pop-create-opt {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px dashed rgba(138, 180, 248, 0.45);
+  border-radius: 8px;
+  background: rgba(138, 180, 248, 0.1);
+  color: var(--aispp-accent);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  margin-bottom: 3px;
+  transition: background 0.12s ease;
+}
+
+.aispp-tag-pop-create-opt:hover {
+  background: rgba(138, 180, 248, 0.2);
+}
+
+.aispp-tag-pop-error {
+  padding: 4px 10px;
+  font-size: 11px;
+  color: #f28b82;
+  background: rgba(242, 139, 130, 0.1);
+  border-top: 1px solid rgba(242, 139, 130, 0.25);
+}
+
+.aispp-tag-pop-error[hidden] {
+  display: none;
+}
+
+/* Centered lightweight <dialog> for Tag this chat… */
+dialog.aispp-tag-dialog {
+  width: min(360px, 92vw);
+  max-height: min(80dvh, 460px);
+  background: var(--aispp-bg);
+  border: 1px solid var(--aispp-border);
+  border-radius: 14px;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.68);
+  display: none;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+
+dialog.aispp-tag-dialog[open] {
+  display: flex;
+}
+
+.aispp-tag-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--aispp-border-soft);
+  background: #1e1f23;
+}
+
+.aispp-tag-dialog-head-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.aispp-tag-dialog-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--aispp-text);
+}
+
+.aispp-tag-dialog-sub {
+  font-size: 11.5px;
+  color: var(--aispp-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aispp-tag-dialog-sub[hidden] {
+  display: none;
+}
+
+.aispp-tag-dialog-body {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.aispp-tag-dialog-notice {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--aispp-muted);
+  padding: 8px 4px;
+}
+
+.aispp-tag-dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 10px 14px;
+  border-top: 1px solid var(--aispp-border-soft);
+  background: #1b1c20;
+}
 `;

@@ -89,6 +89,21 @@ import {
 } from './state';
 import { HANDOFF_WORKFLOW_CSS } from './styles';
 import {
+  TAGS_DATA_KEY,
+  assignTagToChats,
+  createEmptyTagsStore,
+  createTag,
+  deleteTag,
+  inheritTags,
+  normalizeTagsStore,
+  renameTag,
+  setTagColor,
+  toggleTagOnChats,
+  type ChatTagsStore,
+  type TagColorId,
+} from './tags';
+import { CurrentChatTagDialog } from './tag-ui';
+import {
   buildHandoffPrompt,
   getBaseTemplate,
   getFactoryTemplate,
@@ -157,6 +172,7 @@ const PROGRESS_PANEL_ID = 'progress';
 const STYLE_ID = 'styles';
 const QUICK_ACTION_ID = 'continue-new-chat';
 const LINEAGE_QUICK_ACTION_ID = 'chat-lineage-map';
+const TAG_CHAT_QUICK_ACTION_ID = 'tag-current-chat';
 const LINEAGE_BADGE_ID = 'lineage';
 const GLOBAL_SEARCH_PROVIDER_ID = 'local-chat-search';
 
@@ -260,6 +276,7 @@ class HandoffWorkflowController {
   private selectedTemplate: HandoffTemplateId = 'universal';
 
   private lineageStore: LineageStore = createEmptyLineageStore();
+  private tagsStore: ChatTagsStore = createEmptyTagsStore();
   private chatStats: ChatStatsMap = {};
   private chatStatsSaveTimerId = -1;
   private chatStatsDirty = false;
@@ -273,6 +290,7 @@ class HandoffWorkflowController {
   private lineagePopover: LineageQuickJumpPopover | null = null;
   private chainPopover: UnifiedChainPopover | null = null;
   private lineageMapModal: LineageMapModal | null = null;
+  private currentChatTagDialog: CurrentChatTagDialog | null = null;
   private historyOrganizer: HistoryPageOrganizer | null = null;
   private sawNewChatForPendingLink = false;
   private titleSyncTimerId = -1;
@@ -377,6 +395,9 @@ class HandoffWorkflowController {
     this.lineageStore = normalizeLineageStore(
       await ctx.storage.getData<LineageStore>(LINEAGE_DATA_KEY, createEmptyLineageStore())
     );
+    this.tagsStore = normalizeTagsStore(
+      await ctx.storage.getData<ChatTagsStore>(TAGS_DATA_KEY, createEmptyTagsStore())
+    );
     this.chatStats = normalizeChatStatsMap(
       await ctx.storage.getData<ChatStatsMap>(CHAT_STATS_DATA_KEY, {})
     );
@@ -453,6 +474,21 @@ class HandoffWorkflowController {
       timers: ctx.timers,
     });
 
+    this.currentChatTagDialog = new CurrentChatTagDialog({
+      getTagsStore: () => this.tagsStore,
+      getCurrentChatInfo: () => ({
+        promptId: this.getCurrentPromptId(),
+        title: ctx.adapter.selectors.getCurrentChatTitle(),
+      }),
+      onToggleTag: async (promptId, tagId) => {
+        await this.handleToggleTagOnChats([promptId], tagId);
+      },
+      onCreateAndAssign: async (promptId, name) =>
+        this.handleCreateAndAssignTag([promptId], name),
+      mountDialog: (id, dlg) => ctx.ui.mountDialog(id, dlg),
+      unmountDialog: (id) => ctx.ui.unmountDialog(id),
+    });
+
     ctx.ui.addStyleSheet(STYLE_ID, HANDOFF_WORKFLOW_CSS);
     ctx.ui.registerQuickAction({
       id: QUICK_ACTION_ID,
@@ -468,6 +504,7 @@ class HandoffWorkflowController {
       group: 'navigation',
       onClick: () => this.openLineageMap(),
     });
+    this.syncTagQuickActionForRoute(typeof location !== 'undefined' ? location.pathname : '');
     ctx.ui.registerSearchProvider?.({
       id: GLOBAL_SEARCH_PROVIDER_ID,
       sectionLabel: 'Chats & Briefs',
@@ -579,6 +616,7 @@ class HandoffWorkflowController {
       this.checkpointActiveChatHeartbeat();
       this.lineagePopover?.close();
       this.chainPopover?.close();
+      this.syncTagQuickActionForRoute(ev.pathname);
       this.historyOrganizer?.handleRouteChange(ev.pathname);
       if (ctx.adapter.selectors.isNewChatPath(ev.pathname)) {
         this.activeVisitPromptId = null;
@@ -628,6 +666,16 @@ class HandoffWorkflowController {
       this.syncLineageEntryButton();
       this.historyOrganizer?.handleLineageUpdated();
       this.refreshLineageViewsIfOpen();
+    });
+
+    // Keep chat tags synced across tabs
+    ctx.storage.onDataChange<ChatTagsStore>(TAGS_DATA_KEY, (next) => {
+      this.tagsStore = normalizeTagsStore(next);
+      this.invalidateSearchIndex();
+      this.historyOrganizer?.handleTagsUpdated();
+      if (this.currentChatTagDialog?.isOpen()) {
+        this.currentChatTagDialog.refresh();
+      }
     });
 
     // Keep chat telemetry stats synced across tabs
@@ -684,6 +732,13 @@ class HandoffWorkflowController {
           ? Promise.resolve(false)
           : this.maybeBackfillStatsFromUsageMeter(),
       chainPopover: this.chainPopover ?? undefined,
+      getTagsStore: () => this.tagsStore,
+      onCreateTag: (name) => this.handleCreateTag(name),
+      onRenameTag: (id, name) => this.handleRenameTag(id, name),
+      onCycleTagColor: (id, nextColor) => this.handleSetTagColor(id, nextColor),
+      onDeleteTag: (id) => this.handleDeleteTag(id),
+      onToggleTagOnChats: (memberIds, tagId) => this.handleToggleTagOnChats(memberIds, tagId),
+      onCreateAndAssignTag: (memberIds, name) => this.handleCreateAndAssignTag(memberIds, name),
     });
     await this.historyOrganizer.init();
 
@@ -788,6 +843,9 @@ class HandoffWorkflowController {
     this.lineagePopover = null;
     this.lineageMapModal?.dispose();
     this.lineageMapModal = null;
+    this.currentChatTagDialog?.dispose();
+    this.currentChatTagDialog = null;
+    this.tagsStore = createEmptyTagsStore();
     this.historyCache = [];
     this.pinsCache = [];
     this.searchIndexCache = null;
@@ -799,6 +857,7 @@ class HandoffWorkflowController {
       this.ctx.ui.unmountDialog(DIALOG_ID);
       this.ctx.ui.unregisterQuickAction(QUICK_ACTION_ID);
       this.ctx.ui.unregisterQuickAction(LINEAGE_QUICK_ACTION_ID);
+      this.ctx.ui.unregisterQuickAction(TAG_CHAT_QUICK_ACTION_ID);
       this.ctx.ui.removeStyleSheet(STYLE_ID);
     }
 
@@ -3686,6 +3745,7 @@ class HandoffWorkflowController {
       this.syncLineageEntryButton();
 
       if (committed) {
+        await this.inheritParentTags(pendingLink.fromId, targetId);
         const cleanFrom =
           stripTransferPrefix(pendingLink.fromTitle, this.settings.renamePrefix) ||
           pendingLink.fromId;
@@ -3873,6 +3933,158 @@ class HandoffWorkflowController {
     ctx.ui.toast('Removed chat from Lineage Map', { level: 'info', durationMs: 2200 });
   }
 
+  private syncTagQuickActionForRoute(pathname: string): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const isChatRoute =
+      typeof ctx.adapter.selectors.isPromptPagePath === 'function'
+        ? ctx.adapter.selectors.isPromptPagePath(pathname) ||
+          Boolean(ctx.adapter.selectors.isNewChatPath?.(pathname))
+        : !Boolean(ctx.adapter.selectors.isLibraryRoute?.(pathname));
+    ctx.ui.registerQuickAction({
+      id: TAG_CHAT_QUICK_ACTION_ID,
+      label: 'Tag this chat…',
+      icon: '🏷',
+      group: 'navigation',
+      paletteOnly: !isChatRoute,
+      onClick: () => {
+        this.currentChatTagDialog?.open();
+      },
+    });
+  }
+
+  private applyUpdatedTagsStore(next: ChatTagsStore): void {
+    this.tagsStore = normalizeTagsStore(next);
+    this.invalidateSearchIndex();
+    this.historyOrganizer?.handleTagsUpdated();
+    if (this.currentChatTagDialog?.isOpen()) {
+      this.currentChatTagDialog.refresh();
+    }
+  }
+
+  private async handleCreateTag(name: string): Promise<{ ok: boolean; error?: string }> {
+    const ctx = this.ctx;
+    if (!ctx) return { ok: false, error: 'Plugin is not active.' };
+    let error: string | undefined;
+    const updated = await ctx.storage.mutateData<ChatTagsStore>(
+      TAGS_DATA_KEY,
+      createEmptyTagsStore(),
+      (raw) => {
+        const res = createTag(normalizeTagsStore(raw), name);
+        if (res.error === 'empty') error = 'Tag name cannot be empty.';
+        else if (res.error === 'duplicate') error = 'A tag with that name already exists.';
+        return res.store;
+      }
+    );
+    this.applyUpdatedTagsStore(updated);
+    return error ? { ok: false, error } : { ok: true };
+  }
+
+  private async handleRenameTag(
+    id: string,
+    name: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const ctx = this.ctx;
+    if (!ctx) return { ok: false, error: 'Plugin is not active.' };
+    let error: string | undefined;
+    const updated = await ctx.storage.mutateData<ChatTagsStore>(
+      TAGS_DATA_KEY,
+      createEmptyTagsStore(),
+      (raw) => {
+        const res = renameTag(normalizeTagsStore(raw), id, name);
+        if (res.error === 'empty') error = 'Tag name cannot be empty.';
+        else if (res.error === 'duplicate') error = 'A tag with that name already exists.';
+        else if (res.error === 'not-found') error = 'Tag not found.';
+        return res.store;
+      }
+    );
+    this.applyUpdatedTagsStore(updated);
+    return error ? { ok: false, error } : { ok: true };
+  }
+
+  private async handleSetTagColor(id: string, color: TagColorId): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const updated = await ctx.storage.mutateData<ChatTagsStore>(
+      TAGS_DATA_KEY,
+      createEmptyTagsStore(),
+      (raw) => setTagColor(normalizeTagsStore(raw), id, color)
+    );
+    this.applyUpdatedTagsStore(updated);
+  }
+
+  private async handleDeleteTag(id: string): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const updated = await ctx.storage.mutateData<ChatTagsStore>(
+      TAGS_DATA_KEY,
+      createEmptyTagsStore(),
+      (raw) => deleteTag(normalizeTagsStore(raw), id)
+    );
+    this.applyUpdatedTagsStore(updated);
+  }
+
+  private async handleToggleTagOnChats(
+    memberIds: readonly string[],
+    tagId: string
+  ): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const updated = await ctx.storage.mutateData<ChatTagsStore>(
+      TAGS_DATA_KEY,
+      createEmptyTagsStore(),
+      (raw) => toggleTagOnChats(normalizeTagsStore(raw), memberIds, tagId)
+    );
+    this.applyUpdatedTagsStore(updated);
+  }
+
+  private async handleCreateAndAssignTag(
+    memberIds: readonly string[],
+    name: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const ctx = this.ctx;
+    if (!ctx) return { ok: false, error: 'Plugin is not active.' };
+    let error: string | undefined;
+    const updated = await ctx.storage.mutateData<ChatTagsStore>(
+      TAGS_DATA_KEY,
+      createEmptyTagsStore(),
+      (raw) => {
+        const base = normalizeTagsStore(raw);
+        const res = createTag(base, name);
+        if (res.error === 'empty') {
+          error = 'Tag name cannot be empty.';
+          return base;
+        }
+        if (!res.tag) {
+          error = 'Could not create tag.';
+          return base;
+        }
+        return assignTagToChats(res.store, memberIds, res.tag.id);
+      }
+    );
+    this.applyUpdatedTagsStore(updated);
+    return error ? { ok: false, error } : { ok: true };
+  }
+
+  private async inheritParentTags(sourcePromptId: string, targetPromptId: string): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    let changed = false;
+    const updated = await ctx.storage.mutateData<ChatTagsStore>(
+      TAGS_DATA_KEY,
+      createEmptyTagsStore(),
+      (raw) => {
+        const base = normalizeTagsStore(raw);
+        const next = inheritTags(base, sourcePromptId, targetPromptId);
+        if (next !== base) changed = true;
+        return next;
+      }
+    );
+    if (changed) {
+      this.applyUpdatedTagsStore(updated);
+    }
+  }
+
   private invalidateSearchIndex(): void {
     this.searchIndexCache = null;
   }
@@ -3884,6 +4096,7 @@ class HandoffWorkflowController {
         history: this.historyCache,
         chatStats: this.chatStats,
         pins: this.pinsCache,
+        tags: this.tagsStore,
         renamePrefix: this.settings.renamePrefix,
       });
     }
@@ -3899,16 +4112,22 @@ class HandoffWorkflowController {
           ? entry.matchedPinIds.map((pinId) => `qa:real-links:pin-jump:${pinId}`)
           : undefined;
 
+      let subtitle: string | undefined;
+      if (hit.snippetParts.length === 0) {
+        if (entry.kind === 'brief') {
+          subtitle = 'Copy standalone handoff brief';
+        } else if (hit.matchedFields.tag && entry.tags.length > 0) {
+          subtitle = `Tags: ${entry.tags.map((t) => `#${t.name}`).join(' · ')}`;
+        }
+      }
+
       return {
         id: entry.entryId,
         label: entry.title,
         icon: entry.kind === 'brief' ? '📋' : entry.isPinned ? '📌' : '💬',
         badges: hit.badges,
         snippetParts: hit.snippetParts.length > 0 ? hit.snippetParts : undefined,
-        subtitle:
-          hit.snippetParts.length === 0 && entry.kind === 'brief'
-            ? 'Copy standalone handoff brief'
-            : undefined,
+        subtitle,
         rankScore: hit.score,
         source: 'handoff-workflow:global-search',
         replacesCommandIds,

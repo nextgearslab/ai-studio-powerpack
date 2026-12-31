@@ -20,6 +20,14 @@ import {
   type LineageStore,
 } from './lineage';
 import type { HandoffHistoryEntry } from './state';
+import {
+  createEmptyTagsStore,
+  getEffectiveTags,
+  normalizeTagQuery,
+  normalizeTagsStore,
+  type ChatTag,
+  type ChatTagsStore,
+} from './tags';
 
 export type SnippetPart = CommandPaletteSnippetPart;
 
@@ -38,6 +46,7 @@ export interface LocalChatSearchSourceData {
   history?: readonly LocalChatSearchHistoryEntry[] | null;
   chatStats?: Record<string, LocalChatStatsRecord> | ChatStatsMap | null;
   pins?: readonly PinnedChat[] | null;
+  tags?: ChatTagsStore | null;
   renamePrefix?: string;
 }
 
@@ -59,6 +68,7 @@ export interface LocalSearchEntry {
   isLineageLatest?: boolean;
   isPinned: boolean;
   matchedPinIds: string[];
+  tags: ChatTag[];
   timestamp: number;
   /** Precomputed lowercase search fields for fast in-memory querying. */
   _titleLower: string;
@@ -66,6 +76,7 @@ export interface LocalSearchEntry {
   _altTitlesLower: string[];
   _noteLower: string;
   _briefLower: string;
+  _tagNamesLower: string[];
 }
 
 export interface LocalChatSearchOptions {
@@ -81,7 +92,9 @@ export interface LocalChatSearchHit {
     title: boolean;
     note: boolean;
     brief: boolean;
+    tag?: boolean;
   };
+  matchedTags: ChatTag[];
   snippetParts: SnippetPart[];
   snippetSource: 'note' | 'brief' | null;
   badges: string[];
@@ -205,6 +218,7 @@ function finalizeEntry(params: {
   isLineageLatest?: boolean;
   isPinned: boolean;
   matchedPinIds: string[];
+  tags: ChatTag[];
   timestamp: number;
 }): LocalSearchEntry {
   return {
@@ -214,6 +228,7 @@ function finalizeEntry(params: {
     _altTitlesLower: params.altTitles.map((t) => t.toLowerCase()),
     _noteLower: params.note.toLowerCase(),
     _briefLower: params.briefText.toLowerCase(),
+    _tagNamesLower: params.tags.map((t) => t.name.toLowerCase()),
   };
 }
 
@@ -227,6 +242,7 @@ export function buildLocalChatSearchIndex(data: LocalChatSearchSourceData): Loca
   const history = Array.isArray(data.history) ? data.history : [];
   const normalizedStats = normalizeChatStatsMap(data.chatStats);
   const pins = normalizePinnedChats(data.pins);
+  const tagsStore = data.tags ? normalizeTagsStore(data.tags) : createEmptyTagsStore();
 
   // Extract optional raw `title` from chatStats before normalization strips unknown fields
   const rawStatsTitleById = new Map<string, string>();
@@ -261,10 +277,12 @@ export function buildLocalChatSearchIndex(data: LocalChatSearchSourceData): Loca
       isLatest: boolean;
     }
   >();
+  const chainMemberIdsByRoot = new Map<string, string[]>();
   for (const chain of getLineageChains(lineage)) {
     const steps = flattenChainSteps(chain);
     const total = steps.length;
     const rootId = chain.rootNode.id;
+    chainMemberIdsByRoot.set(rootId, chain.nodeIds);
     const chainName = lineage.chainNames?.[rootId]?.trim() || undefined;
     for (const step of steps) {
       chainInfoByPromptId.set(step.node.id, {
@@ -381,6 +399,7 @@ export function buildLocalChatSearchIndex(data: LocalChatSearchSourceData): Loca
           templateId: item.templateId,
           isPinned: false,
           matchedPinIds: [],
+          tags: [],
           timestamp: sanitizePositiveTs(item.createdAt),
         })
       );
@@ -451,12 +470,37 @@ export function buildLocalChatSearchIndex(data: LocalChatSearchSourceData): Loca
     }
   }
 
+  // 5. Tagged chats (ensure any tagged promptId is searchable by #tag even if not in lineage/pins)
+  for (const [promptId, tagIds] of Object.entries(tagsStore.assignments)) {
+    if (!tagIds || tagIds.length === 0 || FORBIDDEN_KEYS.has(promptId)) continue;
+    if (!byPromptId.has(promptId)) {
+      const rawTitle = rawStatsTitleById.get(promptId);
+      const stat = normalizedStats[promptId];
+      const acc = getOrCreateChatAcc(byPromptId, promptId, rawTitle, renamePrefix);
+      if (stat) {
+        acc.timestamp = Math.max(
+          acc.timestamp,
+          sanitizePositiveTs(stat.lastActiveAt),
+          sanitizePositiveTs(stat.firstSeenAt)
+        );
+      }
+    }
+  }
+
   const entries: LocalSearchEntry[] = [];
   for (const acc of byPromptId.values()) {
     const hasFullBrief = acc.briefFullParts.length > 0;
     const briefText = hasFullBrief
       ? acc.briefFullParts.join('\n\n')
       : acc.briefPreviewParts.join('\n\n');
+
+    const chainMembers = acc.lineageRootId
+      ? (chainMemberIdsByRoot.get(acc.lineageRootId) ?? [acc.promptId])
+      : [acc.promptId];
+    const memberIds = chainMembers.includes(acc.promptId)
+      ? chainMembers
+      : [acc.promptId, ...chainMembers];
+    const entryTags = getEffectiveTags(tagsStore, memberIds);
 
     entries.push(
       finalizeEntry({
@@ -477,6 +521,7 @@ export function buildLocalChatSearchIndex(data: LocalChatSearchSourceData): Loca
         isLineageLatest: acc.isLineageLatest,
         isPinned: acc.isPinned,
         matchedPinIds: Array.from(acc.matchedPinIds),
+        tags: entryTags,
         timestamp: acc.timestamp,
       })
     );
@@ -796,8 +841,61 @@ export function extractSnippetParts(
   return parts.filter((p) => p.text.length > 0);
 }
 
+function matchTagsForToken(
+  tags: readonly ChatTag[],
+  tagNamesLower: readonly string[],
+  needleLower: string,
+  weights: { exact: number; prefix: number; wordStart: number; substring: number }
+): { score: number; matched: ChatTag[] } {
+  if (!needleLower || tags.length === 0) return { score: 0, matched: [] };
+  let best = 0;
+  const matched: ChatTag[] = [];
+
+  for (let i = 0; i < tags.length; i++) {
+    const nameLower = tagNamesLower[i];
+    if (!nameLower) continue;
+    let s = 0;
+    if (nameLower === needleLower) {
+      s = weights.exact;
+    } else if (nameLower.startsWith(needleLower)) {
+      s = weights.prefix;
+    } else if (hasWordStartMatch(nameLower, needleLower)) {
+      s = weights.wordStart;
+    } else if (nameLower.includes(needleLower)) {
+      s = weights.substring;
+    }
+    if (s > 0) {
+      matched.push(tags[i]);
+      if (s > best) best = s;
+    }
+  }
+  return { score: best, matched };
+}
+
+function appendTagBadges(
+  badges: string[],
+  tagsToShow: readonly ChatTag[],
+  maxChips = 3
+): void {
+  const unique: ChatTag[] = [];
+  const seen = new Set<string>();
+  for (const t of tagsToShow) {
+    if (!seen.has(t.id)) {
+      seen.add(t.id);
+      unique.push(t);
+    }
+  }
+  const visible = unique.slice(0, maxChips);
+  for (const tag of visible) {
+    badges.push(`#${tag.name}`);
+  }
+  if (unique.length > maxChips) {
+    badges.push(`+${unique.length - maxChips}`);
+  }
+}
+
 /**
- * Runs multi-term AND search across local chat titles, user notes, and handoff briefs,
+ * Runs multi-term AND search across local chat titles, user notes, handoff briefs, and `#tag` filters,
  * ranking by field relevance with smooth recency & pinned tie-breakers.
  */
 export function searchLocalChats(
@@ -806,8 +904,145 @@ export function searchLocalChats(
   options: LocalChatSearchOptions = {}
 ): LocalChatSearchHit[] {
   const trimmed = (query ?? '').trim();
-  if (trimmed.length < 2) {
+  const isHashTagQuery = trimmed.startsWith('#');
+  if (!isHashTagQuery && trimmed.length < 2) {
     return [];
+  }
+
+  const limit =
+    typeof options.limit === 'number' && options.limit > 0
+      ? Math.floor(options.limit)
+      : DEFAULT_MAX_RESULTS;
+  const now = typeof options.now === 'number' && Number.isFinite(options.now) ? options.now : Date.now();
+  const snippetMaxLen = options.snippetMaxLen ?? DEFAULT_SNIPPET_MAX_LEN;
+
+  const hits: LocalChatSearchHit[] = [];
+
+  if (isHashTagQuery) {
+    const tagQuery = normalizeTagQuery(trimmed);
+
+    for (const entry of entries) {
+      if (entry.tags.length === 0) continue;
+
+      let score = 0;
+      let matchedTags: ChatTag[] = [];
+      let matchedTitle = false;
+      let matchedNote = false;
+      let matchedBrief = false;
+      let snippetSource: 'note' | 'brief' | null = null;
+      let snippetParts: SnippetPart[] = [];
+
+      if (tagQuery === '') {
+        score = 220 + Math.min(12, entry.tags.length * 2);
+        matchedTags = entry.tags;
+      } else {
+        const fullMatch = matchTagsForToken(entry.tags, entry._tagNamesLower, tagQuery, {
+          exact: 460,
+          prefix: 380,
+          wordStart: 320,
+          substring: 260,
+        });
+
+        if (fullMatch.score > 0) {
+          score = fullMatch.score;
+          matchedTags = fullMatch.matched;
+        } else if (tagQuery.includes(' ')) {
+          const parts = tagQuery.split(/\s+/).filter(Boolean);
+          const firstTagTok = parts[0];
+          const restTokens = parts.slice(1);
+          const tagHit = matchTagsForToken(entry.tags, entry._tagNamesLower, firstTagTok, {
+            exact: 380,
+            prefix: 320,
+            wordStart: 270,
+            substring: 220,
+          });
+          if (tagHit.score <= 0) continue;
+
+          const titleTargets = [entry._titleLower, entry._rawTitleLower, ...entry._altTitlesLower].filter(
+            Boolean
+          );
+          let allRestMatched = true;
+          let extraScore = 0;
+
+          for (const tok of restTokens) {
+            const tScore = scoreTitleToken(titleTargets, tok);
+            const nScore = entry._noteLower && entry._noteLower.includes(tok) ? 130 : 0;
+            const bScore = entry._briefLower && entry._briefLower.includes(tok) ? 70 : 0;
+            const tgHit = matchTagsForToken(entry.tags, entry._tagNamesLower, tok, {
+              exact: 200,
+              prefix: 160,
+              wordStart: 130,
+              substring: 110,
+            });
+            const best = Math.max(tScore, nScore, bScore, tgHit.score);
+            if (best <= 0) {
+              allRestMatched = false;
+              break;
+            }
+            if (tScore > 0) matchedTitle = true;
+            if (nScore > 0) matchedNote = true;
+            if (bScore > 0) matchedBrief = true;
+            if (tgHit.matched.length > 0) {
+              matchedTags = [...matchedTags, ...tgHit.matched];
+            }
+            extraScore += best;
+          }
+
+          if (!allRestMatched) continue;
+          matchedTags = [...tagHit.matched, ...matchedTags];
+          score = tagHit.score + extraScore / Math.max(1, restTokens.length);
+          if (matchedNote) {
+            snippetSource = 'note';
+            snippetParts = extractSnippetParts(entry.note, restTokens, snippetMaxLen);
+          } else if (matchedBrief) {
+            snippetSource = 'brief';
+            snippetParts = extractSnippetParts(entry.briefText, restTokens, snippetMaxLen);
+          }
+        } else {
+          continue;
+        }
+      }
+
+      if (entry.timestamp > 0) {
+        const ageDays = Math.max(0, (now - entry.timestamp) / DAY_MS);
+        score += 12 / (1 + ageDays / 7);
+      }
+      if (entry.isPinned) {
+        score += 5;
+      }
+
+      const badges: string[] = [];
+      appendTagBadges(badges, matchedTags.length > 0 ? matchedTags : entry.tags, 3);
+      if (entry.isPinned) {
+        badges.push('Pinned');
+      }
+      if (entry.lineageStep && entry.lineageTotal && entry.lineageTotal > 1) {
+        badges.push(`Lineage #${entry.lineageStep}/${entry.lineageTotal}`);
+      }
+
+      hits.push({
+        entry,
+        score: Math.round(score * 100) / 100,
+        matchedFields: {
+          title: matchedTitle,
+          note: matchedNote,
+          brief: matchedBrief,
+          tag: true,
+        },
+        matchedTags,
+        snippetParts,
+        snippetSource,
+        badges,
+      });
+    }
+
+    hits.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (b.entry.timestamp !== a.entry.timestamp) return b.entry.timestamp - a.entry.timestamp;
+      return a.entry.title.localeCompare(b.entry.title);
+    });
+
+    return hits.slice(0, limit);
   }
 
   const rawTokens = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
@@ -817,14 +1052,6 @@ export function searchLocalChats(
 
   const tokens = Array.from(new Set(rawTokens));
   const normalizedPhrase = rawTokens.join(' ');
-  const limit =
-    typeof options.limit === 'number' && options.limit > 0
-      ? Math.floor(options.limit)
-      : DEFAULT_MAX_RESULTS;
-  const now = typeof options.now === 'number' && Number.isFinite(options.now) ? options.now : Date.now();
-  const snippetMaxLen = options.snippetMaxLen ?? DEFAULT_SNIPPET_MAX_LEN;
-
-  const hits: LocalChatSearchHit[] = [];
 
   for (const entry of entries) {
     const titleTargets = [entry._titleLower, entry._rawTitleLower, ...entry._altTitlesLower].filter(
@@ -836,6 +1063,8 @@ export function searchLocalChats(
     let titleMatchCount = 0;
     let noteMatchCount = 0;
     let briefMatchCount = 0;
+    let tagMatchCount = 0;
+    const matchedTagMap = new Map<string, ChatTag>();
 
     for (const tok of tokens) {
       const titleScore = scoreTitleToken(titleTargets, tok);
@@ -858,7 +1087,15 @@ export function searchLocalChats(
         briefScore = baseBrief + multiBonus;
       }
 
-      const bestTokScore = Math.max(titleScore, noteScore, briefScore);
+      const tagMatch = matchTagsForToken(entry.tags, entry._tagNamesLower, tok, {
+        exact: 175,
+        prefix: 145,
+        wordStart: 125,
+        substring: 105,
+      });
+      const tagScore = tagMatch.score;
+
+      const bestTokScore = Math.max(titleScore, noteScore, briefScore, tagScore);
       if (bestTokScore <= 0) {
         allTokensMatched = false;
         break;
@@ -867,10 +1104,19 @@ export function searchLocalChats(
       if (titleScore > 0) titleMatchCount++;
       if (noteScore > 0) noteMatchCount++;
       if (briefScore > 0) briefMatchCount++;
+      if (tagScore > 0) {
+        tagMatchCount++;
+        for (const t of tagMatch.matched) {
+          matchedTagMap.set(t.id, t);
+        }
+      }
 
       // Mild synergy if the same token hits multiple fields
       const fieldsHit =
-        (titleScore > 0 ? 1 : 0) + (noteScore > 0 ? 1 : 0) + (briefScore > 0 ? 1 : 0);
+        (titleScore > 0 ? 1 : 0) +
+        (noteScore > 0 ? 1 : 0) +
+        (briefScore > 0 ? 1 : 0) +
+        (tagScore > 0 ? 1 : 0);
       tokenScoreSum += bestTokScore + (fieldsHit > 1 ? 8 : 0);
     }
 
@@ -900,6 +1146,8 @@ export function searchLocalChats(
     const matchedTitle = titleMatchCount > 0;
     const matchedNote = noteMatchCount > 0;
     const matchedBrief = briefMatchCount > 0;
+    const matchedTag = tagMatchCount > 0;
+    const matchedTags = Array.from(matchedTagMap.values());
 
     let snippetSource: 'note' | 'brief' | null = null;
     let snippetParts: SnippetPart[] = [];
@@ -922,6 +1170,9 @@ export function searchLocalChats(
     if (entry.lineageStep && entry.lineageTotal && entry.lineageTotal > 1) {
       badges.push(`Lineage #${entry.lineageStep}/${entry.lineageTotal}`);
     }
+    if (matchedTags.length > 0) {
+      appendTagBadges(badges, matchedTags, 2);
+    }
     if (matchedNote) {
       badges.push('Note');
     }
@@ -936,7 +1187,9 @@ export function searchLocalChats(
         title: matchedTitle,
         note: matchedNote,
         brief: matchedBrief,
+        ...(matchedTag ? { tag: true } : {}),
       },
+      matchedTags,
       snippetParts,
       snippetSource,
       badges,

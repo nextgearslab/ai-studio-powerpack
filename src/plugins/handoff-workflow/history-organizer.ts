@@ -12,6 +12,16 @@ import {
 } from './history-logic';
 import type { LineageStore } from './lineage';
 import type { HandoffHistoryEntry, HandoffWorkflowSettings } from './state';
+import {
+  createEmptyTagsStore,
+  formatTagChipSummary,
+  getTagColorSpec,
+  type ChatTagsStore,
+  type TagColorId,
+  type TagEntityCounts,
+  type TagFilter,
+} from './tags';
+import { RowTagAssignPopover, TagFilterPopover } from './tag-ui';
 
 const REAL_LINKS_PLUGIN_ID = 'real-links';
 const REAL_LINKS_PINS_KEY = 'pins';
@@ -211,6 +221,71 @@ const HISTORY_TOOLBAR_SHADOW_CSS = `
   color: var(--ho-text);
 }
 
+.aispp-ho-tag-split {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.aispp-ho-tag-split.has-clear .aispp-ho-tag-trigger {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  border-right: none;
+  padding-right: 6px;
+}
+
+.aispp-ho-tag-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.aispp-ho-tag-dot[hidden] {
+  display: none;
+}
+
+.aispp-ho-tag-label {
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aispp-ho-tag-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 7px 0 4px;
+  border-radius: 0 999px 999px 0;
+  border: 1px solid var(--ho-accent-border);
+  border-left: 1px solid rgba(138, 180, 248, 0.28);
+  background: var(--ho-accent-bg);
+  color: var(--ho-accent);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.13s ease, color 0.13s ease;
+}
+
+.aispp-ho-tag-clear:hover {
+  background: rgba(138, 180, 248, 0.28);
+  color: var(--ho-text);
+}
+
+.aispp-ho-tag-clear:focus-visible {
+  outline: 2px solid var(--ho-accent);
+  outline-offset: 2px;
+}
+
+.aispp-ho-tag-clear[hidden] {
+  display: none;
+}
+
 .aispp-ho-new-chat {
   display: inline-flex;
   align-items: center;
@@ -272,6 +347,17 @@ export interface HistoryOrganizerCallbacks {
   onEnsureStatsBackfilled?: () => Promise<boolean>;
   /** Shared unified chain popover instance (created internally if omitted). */
   chainPopover?: UnifiedChainPopover;
+  /** Chat tags store & mutations (optional for standalone tests). */
+  getTagsStore?: () => ChatTagsStore;
+  onCreateTag?: (name: string) => Promise<{ ok: boolean; error?: string }>;
+  onRenameTag?: (id: string, name: string) => Promise<{ ok: boolean; error?: string }>;
+  onCycleTagColor?: (id: string, nextColor: TagColorId) => Promise<void>;
+  onDeleteTag?: (id: string) => Promise<void>;
+  onToggleTagOnChats?: (memberIds: readonly string[], tagId: string) => Promise<void>;
+  onCreateAndAssignTag?: (
+    memberIds: readonly string[],
+    name: string
+  ) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export class HistoryPageOrganizer {
@@ -279,9 +365,14 @@ export class HistoryPageOrganizer {
   private readonly cb: HistoryOrganizerCallbacks;
   private readonly chainPopover: UnifiedChainPopover;
   private readonly ownsChainPopover: boolean;
+  private readonly tagFilterPopover: TagFilterPopover;
+  private readonly rowTagPopover: RowTagAssignPopover;
 
   private active = false;
   private filter: HistoryFilter = 'all';
+  private tagFilter: TagFilter = null;
+  private lastTagCounts: TagEntityCounts = { total: 0, untagged: 0, byTagId: {} };
+  private openRowTagKey: string | null = null;
   private pins: PinnedChat[] = [];
   private pinsHandlerAvailable = false;
   private unsubPins: (() => void) | null = null;
@@ -293,6 +384,11 @@ export class HistoryPageOrganizer {
   private filterButtons = new Map<HistoryFilter, { btn: HTMLButtonElement; countEl: HTMLSpanElement }>();
   private searchPillEl: HTMLSpanElement | null = null;
   private jumpSelectEl: HTMLSelectElement | null = null;
+  private tagSplitEl: HTMLSpanElement | null = null;
+  private tagTriggerBtn: HTMLButtonElement | null = null;
+  private tagDotEl: HTMLSpanElement | null = null;
+  private tagLabelEl: HTMLSpanElement | null = null;
+  private tagClearBtn: HTMLButtonElement | null = null;
   private compactToggleBtn: HTMLButtonElement | null = null;
   private groupToggleBtn: HTMLButtonElement | null = null;
   private groupFoldBadgeEl: HTMLSpanElement | null = null;
@@ -341,6 +437,54 @@ export class HistoryPageOrganizer {
         timers: ctx.timers,
       });
     }
+
+    this.tagFilterPopover = new TagFilterPopover({
+      getTagsStore: () => this.cb.getTagsStore?.() ?? createEmptyTagsStore(),
+      getTagFilter: () => this.tagFilter,
+      getTagCounts: () => this.lastTagCounts,
+      onSelectFilter: (nextFilter) => {
+        this.tagFilter = nextFilter;
+        this.organizeNow();
+      },
+      onCreateTag: async (name) =>
+        this.cb.onCreateTag ? this.cb.onCreateTag(name) : { ok: false, error: 'Tags unavailable' },
+      onRenameTag: async (id, name) =>
+        this.cb.onRenameTag
+          ? this.cb.onRenameTag(id, name)
+          : { ok: false, error: 'Tags unavailable' },
+      onCycleTagColor: async (id, nextColor) => {
+        if (this.cb.onCycleTagColor) {
+          await this.cb.onCycleTagColor(id, nextColor);
+        }
+      },
+      onDeleteTag: async (id) => {
+        if (this.tagFilter?.mode === 'tag' && this.tagFilter.tagId === id) {
+          this.tagFilter = null;
+        }
+        if (this.cb.onDeleteTag) {
+          await this.cb.onDeleteTag(id);
+        }
+      },
+      mountFloatingPanel: (id, el) => ctx.ui.mountFloatingPanel(id, el),
+      unmountFloatingPanel: (id) => ctx.ui.unmountFloatingPanel(id),
+      timers: ctx.timers,
+    });
+
+    this.rowTagPopover = new RowTagAssignPopover({
+      getTagsStore: () => this.cb.getTagsStore?.() ?? createEmptyTagsStore(),
+      onToggleTag: async (memberIds, tagId) => {
+        if (this.cb.onToggleTagOnChats) {
+          await this.cb.onToggleTagOnChats(memberIds, tagId);
+        }
+      },
+      onCreateAndAssign: async (memberIds, name) =>
+        this.cb.onCreateAndAssignTag
+          ? this.cb.onCreateAndAssignTag(memberIds, name)
+          : { ok: false, error: 'Tags unavailable' },
+      mountFloatingPanel: (id, el) => ctx.ui.mountFloatingPanel(id, el),
+      unmountFloatingPanel: (id) => ctx.ui.unmountFloatingPanel(id),
+      timers: ctx.timers,
+    });
   }
 
   getLastRowInputs(): readonly HistoryRowInput[] {
@@ -419,6 +563,23 @@ export class HistoryPageOrganizer {
   handleHistoryUpdated(): void {
     if (this.active && this.chainPopover.isOpen()) {
       this.chainPopover.refresh();
+    }
+  }
+
+  handleTagsUpdated(): void {
+    const store = this.cb.getTagsStore?.() ?? createEmptyTagsStore();
+    const activeTagId = this.tagFilter?.mode === 'tag' ? this.tagFilter.tagId : null;
+    if (activeTagId && !store.tags.some((t) => t.id === activeTagId)) {
+      this.tagFilter = null;
+    }
+    if (this.active) {
+      this.organizeNow();
+      if (this.tagFilterPopover.isOpen()) {
+        this.tagFilterPopover.refresh();
+      }
+      if (this.rowTagPopover.isOpen()) {
+        this.rowTagPopover.refresh();
+      }
     }
   }
 
@@ -659,6 +820,53 @@ export class HistoryPageOrganizer {
         h('option', { value: '' }, 'Jump to…')
       );
 
+      this.tagDotEl = h('span', { className: 'aispp-ho-tag-dot', hidden: true, 'aria-hidden': 'true' });
+      this.tagLabelEl = h('span', { className: 'aispp-ho-tag-label' }, 'Tags ▾');
+      this.tagTriggerBtn = h(
+        'button',
+        {
+          type: 'button',
+          className: 'aispp-ho-chip aispp-ho-tag-trigger',
+          'aria-haspopup': 'dialog',
+          'aria-expanded': 'false',
+          title: 'Filter chats by tag or manage tags',
+          onClick: () => {
+            if (!this.tagTriggerBtn) return;
+            this.chainPopover.close();
+            this.rowTagPopover.close();
+            this.tagFilterPopover.toggle(this.tagTriggerBtn, (open) => {
+              this.tagTriggerBtn?.setAttribute('aria-expanded', String(open));
+            });
+          },
+        },
+        this.tagDotEl,
+        this.tagLabelEl
+      );
+      this.tagClearBtn = h(
+        'button',
+        {
+          type: 'button',
+          className: 'aispp-ho-tag-clear',
+          title: 'Clear tag filter',
+          'aria-label': 'Clear tag filter',
+          hidden: true,
+          onClick: (e: MouseEvent) => {
+            e.preventDefault();
+            e.stopPropagation();
+            this.tagFilter = null;
+            this.tagFilterPopover.close();
+            this.organizeNow();
+          },
+        },
+        '×'
+      );
+      this.tagSplitEl = h(
+        'span',
+        { className: 'aispp-ho-tag-split' },
+        this.tagTriggerBtn,
+        this.tagClearBtn
+      );
+
       this.groupFoldBadgeEl = h('span', { className: 'aispp-ho-fold-badge', hidden: true });
       const groupActive = this.cb.isGroupChainsEnabled();
       this.groupToggleBtn = h(
@@ -730,6 +938,7 @@ export class HistoryPageOrganizer {
           'div',
           { className: 'aispp-ho-right' },
           this.jumpSelectEl,
+          this.tagSplitEl,
           this.compactToggleBtn,
           this.groupToggleBtn,
           mapBtn,
@@ -760,6 +969,11 @@ export class HistoryPageOrganizer {
     this.filterButtons.clear();
     this.searchPillEl = null;
     this.jumpSelectEl = null;
+    this.tagSplitEl = null;
+    this.tagTriggerBtn = null;
+    this.tagDotEl = null;
+    this.tagLabelEl = null;
+    this.tagClearBtn = null;
     this.compactToggleBtn = null;
     this.groupToggleBtn = null;
     this.groupFoldBadgeEl = null;
@@ -776,6 +990,12 @@ export class HistoryPageOrganizer {
     const compactView = Boolean(this.cb.isCompactViewEnabled?.());
     const renamePrefix = this.cb.getRenamePrefix();
     const chatStats = this.cb.getChatStats?.() ?? {};
+    const tagsStore = this.cb.getTagsStore?.() ?? createEmptyTagsStore();
+
+    const activeTagId = this.tagFilter?.mode === 'tag' ? this.tagFilter.tagId : null;
+    if (activeTagId && !tagsStore.tags.some((t) => t.id === activeTagId)) {
+      this.tagFilter = null;
+    }
 
     if (typeof this.ctx.adapter.actions.setLibraryCompactMode === 'function') {
       this.ctx.adapter.actions.setLibraryCompactMode(document, compactView);
@@ -798,7 +1018,11 @@ export class HistoryPageOrganizer {
       searchQuery,
       renamePrefix,
       chatStats,
+      tagsStore,
+      tagFilter: this.tagFilter,
     });
+
+    this.lastTagCounts = result.tagCounts;
 
     this.lastRowInputs = rowInputs.map((input, idx) => ({
       ...input,
@@ -810,7 +1034,9 @@ export class HistoryPageOrganizer {
       result.searchBypassActive,
       groupChains,
       compactView,
-      result.bucketTargets
+      result.bucketTargets,
+      tagsStore,
+      result.tagCounts
     );
 
     for (let i = 0; i < rows.length; i++) {
@@ -875,6 +1101,57 @@ export class HistoryPageOrganizer {
         }
       }
 
+      if (typeof this.ctx.adapter.actions.syncLibraryRowTagButton === 'function') {
+        const canTag = Boolean(this.cb.getTagsStore) && vm.memberPromptIds.length > 0;
+        if (canTag) {
+          const rowKey = vm.chainRootId
+            ? `chain:${vm.chainRootId}:${vm.isGroupedChainRow ? 'grouped' : vm.resolvedPromptId ?? row.index}`
+            : `chat:${vm.resolvedPromptId ?? row.index}`;
+          const memberIds = vm.memberPromptIds;
+          const isChain = vm.isGroupedChainRow;
+          const tagNamesTip = vm.effectiveTags.map((t) => `#${t.name}`).join(', ');
+          this.ctx.adapter.actions.syncLibraryRowTagButton(
+            row,
+            {
+              tagCount: vm.effectiveTags.length,
+              active: this.openRowTagKey === rowKey,
+              title:
+                vm.effectiveTags.length > 0
+                  ? `Tags: ${tagNamesTip}${isChain ? ` (${memberIds.length} chats in chain)` : ''}`
+                  : isChain
+                    ? `Tag ${memberIds.length} chats in chain`
+                    : 'Add tags',
+            },
+            {
+              onClick: (anchorEl) => {
+                this.chainPopover.close();
+                this.tagFilterPopover.close();
+                this.rowTagPopover.toggle(
+                  anchorEl,
+                  {
+                    toggleKey: rowKey,
+                    memberIds,
+                    isChain,
+                    title: row.title,
+                  },
+                  (openKey) => {
+                    this.openRowTagKey = openKey;
+                    if (this.active) {
+                      this.organizeNow();
+                    }
+                  }
+                );
+              },
+            }
+          );
+        } else {
+          this.ctx.adapter.actions.syncLibraryRowTagButton(row, null);
+        }
+      }
+
+      const tagSummary =
+        vm.effectiveTags.length > 0 ? formatTagChipSummary(vm.effectiveTags, 2) : null;
+
       this.ctx.adapter.actions.syncLibraryRowBadges(
         row,
         {
@@ -888,11 +1165,25 @@ export class HistoryPageOrganizer {
           showArchived: isUnlinkedTransferred,
           showLink: isUnlinkedTransferred,
           metaItems: vm.singleChatMeta.length > 0 ? vm.singleChatMeta : undefined,
+          tags: tagSummary
+            ? {
+                chips: tagSummary.visible.map((t) => ({
+                  id: t.id,
+                  name: t.name,
+                  color: t.color,
+                  active: this.tagFilter?.mode === 'tag' && this.tagFilter.tagId === t.id,
+                })),
+                overflowCount: tagSummary.overflowCount,
+                tooltip: tagSummary.tooltip,
+              }
+            : undefined,
         },
         {
           onChainBadgeClick:
             pill && vm.chainRootId
               ? (anchorEl) => {
+                  this.tagFilterPopover.close();
+                  this.rowTagPopover.close();
                   this.toggleChainPopover(anchorEl, vm.chainRootId!, row.index);
                 }
               : undefined,
@@ -902,12 +1193,23 @@ export class HistoryPageOrganizer {
                 this.cb.onOpenLineageMap();
               }
             : undefined,
+          onTagChipClick: (tagId) => {
+            this.tagFilter =
+              this.tagFilter?.mode === 'tag' && this.tagFilter.tagId === tagId
+                ? null
+                : { mode: 'tag', tagId };
+            this.closePopover();
+            this.organizeNow();
+          },
         }
       );
     }
 
     if (this.chainPopover.isOpen()) {
       this.chainPopover.refresh();
+    }
+    if (this.tagFilterPopover.isOpen()) {
+      this.tagFilterPopover.refresh();
     }
   }
 
@@ -916,7 +1218,9 @@ export class HistoryPageOrganizer {
     searchBypassActive: boolean,
     groupChains: boolean,
     compactView: boolean,
-    bucketTargets: HistoryBucketJumpTarget[]
+    bucketTargets: HistoryBucketJumpTarget[],
+    tagsStore: ChatTagsStore,
+    tagCounts: TagEntityCounts
   ): void {
     for (const def of FILTER_DEFS) {
       const entry = this.filterButtons.get(def.id);
@@ -958,7 +1262,56 @@ export class HistoryPageOrganizer {
       }
     }
 
+    this.syncTagFilterButton(tagsStore, tagCounts, searchBypassActive);
     this.syncJumpSelect(bucketTargets);
+  }
+
+  private syncTagFilterButton(
+    tagsStore: ChatTagsStore,
+    tagCounts: TagEntityCounts,
+    searchBypassActive: boolean
+  ): void {
+    if (!this.tagSplitEl || !this.tagTriggerBtn || !this.tagDotEl || !this.tagLabelEl || !this.tagClearBtn) {
+      return;
+    }
+
+    const activeFilter = searchBypassActive ? null : this.tagFilter;
+    if (!activeFilter) {
+      this.tagSplitEl.classList.remove('has-clear');
+      this.tagTriggerBtn.classList.remove('is-active');
+      this.tagDotEl.hidden = true;
+      this.tagLabelEl.textContent = 'Tags ▾';
+      this.tagClearBtn.hidden = true;
+      return;
+    }
+
+    if (activeFilter.mode === 'untagged') {
+      this.tagSplitEl.classList.add('has-clear');
+      this.tagTriggerBtn.classList.add('is-active');
+      this.tagDotEl.hidden = true;
+      this.tagLabelEl.textContent = `Untagged (${tagCounts.untagged})`;
+      this.tagClearBtn.hidden = false;
+      return;
+    }
+
+    const tag = tagsStore.tags.find((t) => t.id === activeFilter.tagId);
+    if (!tag) {
+      this.tagSplitEl.classList.remove('has-clear');
+      this.tagTriggerBtn.classList.remove('is-active');
+      this.tagDotEl.hidden = true;
+      this.tagLabelEl.textContent = 'Tags ▾';
+      this.tagClearBtn.hidden = true;
+      return;
+    }
+
+    const count = tagCounts.byTagId[tag.id] ?? 0;
+    const spec = getTagColorSpec(tag.color);
+    this.tagSplitEl.classList.add('has-clear');
+    this.tagTriggerBtn.classList.add('is-active');
+    this.tagDotEl.hidden = false;
+    this.tagDotEl.style.backgroundColor = spec.dot;
+    this.tagLabelEl.textContent = `${tag.name} (${count})`;
+    this.tagClearBtn.hidden = false;
   }
 
   private syncJumpSelect(bucketTargets: HistoryBucketJumpTarget[]): void {
@@ -1026,6 +1379,9 @@ export class HistoryPageOrganizer {
     if (this.ownsChainPopover || this.active) {
       this.chainPopover.close();
     }
+    this.tagFilterPopover.close();
+    this.rowTagPopover.close();
+    this.openRowTagKey = null;
   }
 
   /** Exposed for tests to verify toolbar shadow DOM rendering cleanly. */

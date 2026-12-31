@@ -44,6 +44,16 @@ import {
 } from './lineage-ui';
 export { resolveStepTimestampMs };
 import { DEFAULT_RENAME_PREFIX, type HandoffHistoryEntry } from './state';
+import {
+  countTaggedEntities,
+  createEmptyTagsStore,
+  getEffectiveTags,
+  matchesTagFilter,
+  type ChatTag,
+  type ChatTagsStore,
+  type TagEntityCounts,
+  type TagFilter,
+} from './tags';
 
 export type HistoryFilter = 'all' | 'active' | 'chains' | 'pinned' | 'transferred';
 
@@ -171,6 +181,12 @@ export interface HistoryRowViewModel {
   bucketHeader: string | null;
   isFirstVisibleBucket: boolean;
   singleChatMeta: HistoryRowMetaItem[];
+  /** All promptIds represented by this row (single chat ID, or full chain member IDs when grouped). */
+  memberPromptIds: string[];
+  /** True when this row represents a grouped multi-chat chain head. */
+  isGroupedChainRow: boolean;
+  /** Effective deduped tags across `memberPromptIds`. */
+  effectiveTags: ChatTag[];
 }
 
 export interface HistoryPopoverSummaryChip {
@@ -244,6 +260,8 @@ export interface OrganizeHistoryOptions {
   searchQuery: string;
   renamePrefix?: string;
   chatStats?: ChatStatsMap;
+  tagsStore?: ChatTagsStore | null;
+  tagFilter?: TagFilter;
   now?: number;
 }
 
@@ -252,6 +270,7 @@ export interface OrganizeHistoryResult {
   counts: HistoryFilterCounts;
   searchBypassActive: boolean;
   bucketTargets: HistoryBucketJumpTarget[];
+  tagCounts: TagEntityCounts;
 }
 
 /**
@@ -1486,6 +1505,8 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
   const groupChains = Boolean(options.groupChains);
   const searchBypassActive = (options.searchQuery ?? '').trim().length > 0;
   const renamePrefix = options.renamePrefix;
+  const tagsStore = options.tagsStore ?? createEmptyTagsStore();
+  const tagFilter: TagFilter = options.tagFilter ?? null;
   const now = options.now ?? Date.now();
 
   // 1. Index lineage chains & node metadata in O(V + E)
@@ -1728,6 +1749,7 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
   // 6. Assemble view models & filter counts in O(N)
   const viewModels: HistoryRowViewModel[] = new Array(rows.length);
   const bucketLabels: Array<string | null> = new Array(rows.length).fill(null);
+  const tabEntityMemberLists: string[][] = [];
   let activeCount = 0;
   let pinnedCount = 0;
   let transferredCount = 0;
@@ -1767,32 +1789,52 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
 
     if (matchesPinnedFilter) pinnedCount++;
 
-    let visible = true;
-    if (!searchBypassActive) {
-      if (foldedIntoRowIndex !== null) {
-        visible = false;
-      } else {
-        switch (filter) {
-          case 'all':
-            visible = true;
-            break;
-          case 'active':
-            visible = !st.isTransferred;
-            break;
-          case 'chains':
-            visible = st.chainId !== null;
-            break;
-          case 'pinned':
-            visible = matchesPinnedFilter;
-            break;
-          case 'transferred':
-            visible = st.isTransferred;
-            break;
-        }
+    const foldedMembers = foldedMembersByPos.get(i) ?? [];
+    const isGroupedChainHead = groupChains && st.chainId !== null && chainRole === 'head';
+    const memberSet = new Set<string>();
+    if (resolvedPromptId) memberSet.add(resolvedPromptId);
+    if (isGroupedChainHead && st.chainId !== null) {
+      for (const cidNode of chainNodeIdsById.get(st.chainId) ?? []) {
+        memberSet.add(cidNode);
+      }
+      for (const fm of foldedMembers) {
+        if (fm.promptId) memberSet.add(fm.promptId);
       }
     }
+    const memberPromptIds = Array.from(memberSet);
+    const isGroupedChainRow = isGroupedChainHead && memberPromptIds.length > 1;
+    const effectiveTags = getEffectiveTags(tagsStore, memberPromptIds);
 
-    const foldedMembers = foldedMembersByPos.get(i) ?? [];
+    let matchesTab = true;
+    switch (filter) {
+      case 'all':
+        matchesTab = true;
+        break;
+      case 'active':
+        matchesTab = !st.isTransferred;
+        break;
+      case 'chains':
+        matchesTab = st.chainId !== null;
+        break;
+      case 'pinned':
+        matchesTab = matchesPinnedFilter;
+        break;
+      case 'transferred':
+        matchesTab = st.isTransferred;
+        break;
+    }
+
+    if (foldedIntoRowIndex === null && matchesTab) {
+      tabEntityMemberLists.push(memberPromptIds);
+    }
+
+    const matchesTag = matchesTagFilter(tagsStore, memberPromptIds, tagFilter);
+
+    let visible = true;
+    if (!searchBypassActive) {
+      visible = foldedIntoRowIndex === null && matchesTab && matchesTag;
+    }
+
     const matchedStep = st.matchedNodeId ? (stepByNodeId.get(st.matchedNodeId) ?? null) : null;
     const chainTotalSteps = st.chainId !== null ? (chainTotalStepsById.get(st.chainId) ?? 0) : 0;
     const chainStepNumber = matchedStep?.stepNumber ?? null;
@@ -1961,6 +2003,9 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
       bucketHeader: null,
       isFirstVisibleBucket: false,
       singleChatMeta,
+      memberPromptIds,
+      isGroupedChainRow,
+      effectiveTags,
     };
   }
 
@@ -2016,6 +2061,7 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
   }
 
   const bucketTargets = extractVisibleBucketJumpTargets(viewModels);
+  const tagCounts = countTaggedEntities(tagsStore, tabEntityMemberLists);
 
   return {
     viewModels,
@@ -2029,6 +2075,7 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
     },
     searchBypassActive,
     bucketTargets,
+    tagCounts,
   };
 }
 

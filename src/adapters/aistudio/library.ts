@@ -7,6 +7,9 @@ import type {
   LibraryRowMetaItem,
   LibraryRowPinCallbacks,
   LibraryRowPinSpec,
+  LibraryRowTagButtonCallbacks,
+  LibraryRowTagButtonSpec,
+  LibraryRowTagSummarySpec,
   LibraryRowUpdatedSpec,
 } from './types';
 
@@ -25,6 +28,10 @@ export const LIBRARY_PIN_CELL_ATTR = 'data-aispp-pin-cell';
 export const LIBRARY_PIN_HEADER_ATTR = 'data-aispp-pin-header';
 export const LIBRARY_PIN_COL_ATTR = 'data-aispp-pin-col';
 export const LIBRARY_PIN_WRAP_ATTR = 'data-aispp-pin-wrap';
+export const LIBRARY_TAG_BTN_ATTR = 'data-aispp-tag-btn';
+export const LIBRARY_TAG_CELL_ATTR = 'data-aispp-tag-cell';
+export const LIBRARY_TAG_HEADER_ATTR = 'data-aispp-tag-header';
+export const LIBRARY_TAG_COL_ATTR = 'data-aispp-tag-col';
 
 const LIBRARY_ROUTE_RE = /^\/(?:u\/\d+\/)?(?:app\/)?library\/?$/i;
 
@@ -301,19 +308,31 @@ td.mat-column-menu {
   white-space: nowrap;
 }
 
-/* Widen trailing actions column (col, header, and cells) whenever the 1-click Pin button is mounted
-   so Pin and AI Studio's native options menu sit side-by-side with >=10px gap and zero clipping */
-col[${LIBRARY_PIN_COL_ATTR}="1"] {
+/* Widen trailing actions column (col, header, and cells) whenever Pin and/or Tag buttons are mounted
+   so Tag, Pin, and AI Studio's native options menu sit side-by-side cleanly with zero clipping */
+col[${LIBRARY_PIN_COL_ATTR}="1"],
+col[${LIBRARY_TAG_COL_ATTR}="1"] {
   width: 112px !important;
   min-width: 112px !important;
 }
 
+col[${LIBRARY_PIN_COL_ATTR}="1"][${LIBRARY_TAG_COL_ATTR}="1"] {
+  width: 146px !important;
+  min-width: 146px !important;
+}
+
 ms-library-table th[${LIBRARY_PIN_HEADER_ATTR}="1"],
 ms-library-table td[${LIBRARY_PIN_CELL_ATTR}="1"],
+ms-library-table th[${LIBRARY_TAG_HEADER_ATTR}="1"],
+ms-library-table td[${LIBRARY_TAG_CELL_ATTR}="1"],
 th[${LIBRARY_PIN_HEADER_ATTR}="1"],
 td[${LIBRARY_PIN_CELL_ATTR}="1"],
+th[${LIBRARY_TAG_HEADER_ATTR}="1"],
+td[${LIBRARY_TAG_CELL_ATTR}="1"],
 [role="columnheader"][${LIBRARY_PIN_HEADER_ATTR}="1"],
-[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"] {
+[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"],
+[role="columnheader"][${LIBRARY_TAG_HEADER_ATTR}="1"],
+[role="cell"][${LIBRARY_TAG_CELL_ATTR}="1"] {
   width: 112px !important;
   min-width: 112px !important;
   max-width: none !important;
@@ -326,17 +345,35 @@ td[${LIBRARY_PIN_CELL_ATTR}="1"],
   box-sizing: border-box !important;
 }
 
+ms-library-table th[${LIBRARY_PIN_HEADER_ATTR}="1"][${LIBRARY_TAG_HEADER_ATTR}="1"],
+ms-library-table td[${LIBRARY_PIN_CELL_ATTR}="1"][${LIBRARY_TAG_CELL_ATTR}="1"],
+th[${LIBRARY_PIN_HEADER_ATTR}="1"][${LIBRARY_TAG_HEADER_ATTR}="1"],
+td[${LIBRARY_PIN_CELL_ATTR}="1"][${LIBRARY_TAG_CELL_ATTR}="1"],
+[role="columnheader"][${LIBRARY_PIN_HEADER_ATTR}="1"][${LIBRARY_TAG_HEADER_ATTR}="1"],
+[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"][${LIBRARY_TAG_CELL_ATTR}="1"] {
+  width: 146px !important;
+  min-width: 146px !important;
+}
+
 :not(th)[role="columnheader"][${LIBRARY_PIN_HEADER_ATTR}="1"],
-:not(td)[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"] {
+:not(td)[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"],
+:not(th)[role="columnheader"][${LIBRARY_TAG_HEADER_ATTR}="1"],
+:not(td)[role="cell"][${LIBRARY_TAG_CELL_ATTR}="1"] {
   flex: 0 0 112px !important;
 }
 
-:not(td)[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"] {
+:not(th)[role="columnheader"][${LIBRARY_PIN_HEADER_ATTR}="1"][${LIBRARY_TAG_HEADER_ATTR}="1"],
+:not(td)[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"][${LIBRARY_TAG_CELL_ATTR}="1"] {
+  flex: 0 0 146px !important;
+}
+
+:not(td)[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"],
+:not(td)[role="cell"][${LIBRARY_TAG_CELL_ATTR}="1"] {
   display: flex !important;
   flex-direction: row !important;
   align-items: center !important;
   justify-content: flex-end !important;
-  gap: 10px !important;
+  gap: 8px !important;
 }
 
 [${LIBRARY_PIN_WRAP_ATTR}="1"] {
@@ -344,7 +381,7 @@ td[${LIBRARY_PIN_CELL_ATTR}="1"],
   flex-direction: row !important;
   align-items: center !important;
   justify-content: flex-end !important;
-  gap: 10px !important;
+  gap: 8px !important;
   width: auto !important;
   min-width: 0 !important;
   max-width: none !important;
@@ -355,7 +392,9 @@ td[${LIBRARY_PIN_CELL_ATTR}="1"],
 }
 
 td[${LIBRARY_PIN_CELL_ATTR}="1"] ms-prompt-options-menu,
-[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"] ms-prompt-options-menu {
+[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"] ms-prompt-options-menu,
+td[${LIBRARY_TAG_CELL_ATTR}="1"] ms-prompt-options-menu,
+[role="cell"][${LIBRARY_TAG_CELL_ATTR}="1"] ms-prompt-options-menu {
   display: inline-flex !important;
   align-items: center !important;
   justify-content: center !important;
@@ -368,7 +407,8 @@ td[${LIBRARY_PIN_CELL_ATTR}="1"] ms-prompt-options-menu,
   flex-shrink: 0 !important;
 }
 
-.aispp-lib-pin-btn {
+.aispp-lib-pin-btn,
+.aispp-lib-tag-btn {
   position: static;
   display: inline-flex;
   align-items: center;
@@ -390,12 +430,19 @@ td[${LIBRARY_PIN_CELL_ATTR}="1"] ms-prompt-options-menu,
   transition: opacity 0.14s ease, color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
 }
 
+.aispp-lib-tag-btn {
+  margin: 0 6px 0 0;
+}
+
 :not(td)[role="cell"][${LIBRARY_PIN_CELL_ATTR}="1"] > .aispp-lib-pin-btn,
-[${LIBRARY_PIN_WRAP_ATTR}="1"] > .aispp-lib-pin-btn {
+:not(td)[role="cell"][${LIBRARY_TAG_CELL_ATTR}="1"] > .aispp-lib-tag-btn,
+[${LIBRARY_PIN_WRAP_ATTR}="1"] > .aispp-lib-pin-btn,
+[${LIBRARY_PIN_WRAP_ATTR}="1"] > .aispp-lib-tag-btn {
   margin-right: 0;
 }
 
-.aispp-lib-pin-btn svg {
+.aispp-lib-pin-btn svg,
+.aispp-lib-tag-btn svg {
   width: 14px;
   height: 14px;
   display: block;
@@ -405,21 +452,43 @@ td[${LIBRARY_PIN_CELL_ATTR}="1"] ms-prompt-options-menu,
 tr:hover .aispp-lib-pin-btn,
 tr:focus-within .aispp-lib-pin-btn,
 [role="row"]:hover .aispp-lib-pin-btn,
-[role="row"]:focus-within .aispp-lib-pin-btn {
+[role="row"]:focus-within .aispp-lib-pin-btn,
+tr:hover .aispp-lib-tag-btn,
+tr:focus-within .aispp-lib-tag-btn,
+[role="row"]:hover .aispp-lib-tag-btn,
+[role="row"]:focus-within .aispp-lib-tag-btn {
   opacity: 0.78;
 }
 
-.aispp-lib-pin-btn:hover {
+.aispp-lib-pin-btn:hover,
+.aispp-lib-tag-btn:hover {
   opacity: 1 !important;
   color: #e8eaed;
   background: rgba(138, 180, 248, 0.16);
   border-color: rgba(138, 180, 248, 0.36);
 }
 
-.aispp-lib-pin-btn:focus-visible {
+.aispp-lib-pin-btn:focus-visible,
+.aispp-lib-tag-btn:focus-visible {
   opacity: 1 !important;
   outline: 2px solid #8ab4f8;
   outline-offset: 2px;
+}
+
+.aispp-lib-tag-btn.has-tags,
+.aispp-lib-tag-btn.is-open {
+  opacity: 0.95 !important;
+  color: #8ab4f8;
+  background: rgba(138, 180, 248, 0.14);
+  border-color: rgba(138, 180, 248, 0.36);
+}
+
+.aispp-lib-tag-btn.has-tags:hover,
+.aispp-lib-tag-btn.is-open:hover {
+  opacity: 1 !important;
+  color: #a8c7fa;
+  background: rgba(138, 180, 248, 0.24);
+  border-color: rgba(138, 180, 248, 0.65);
 }
 
 .aispp-lib-pin-btn.is-pinned {
@@ -515,6 +584,130 @@ tr:focus-within .aispp-lib-pin-btn,
   user-select: none;
 }
 
+.aispp-lib-row-tags {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.aispp-lib-tag-chip {
+  --aispp-tag-fg: #cbd5e1;
+  --aispp-tag-bg: rgba(148, 163, 184, 0.16);
+  --aispp-tag-border: rgba(148, 163, 184, 0.4);
+  --aispp-tag-dot: #9aa0a6;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 136px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--aispp-tag-border);
+  background: var(--aispp-tag-bg);
+  color: var(--aispp-tag-fg);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: filter 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+}
+
+.aispp-lib-tag-chip:hover {
+  filter: brightness(1.14);
+}
+
+.aispp-lib-tag-chip:focus-visible {
+  outline: 2px solid #8ab4f8;
+  outline-offset: 1px;
+}
+
+.aispp-lib-tag-chip.is-active {
+  box-shadow: 0 0 0 1px var(--aispp-tag-dot);
+  font-weight: 600;
+}
+
+.aispp-lib-tag-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--aispp-tag-dot);
+  flex-shrink: 0;
+}
+
+.aispp-lib-tag-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aispp-lib-tag-overflow {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid rgba(154, 160, 166, 0.34);
+  background: rgba(154, 160, 166, 0.12);
+  color: rgba(189, 193, 198, 0.92);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.aispp-lib-tag-chip.is-color-slate {
+  --aispp-tag-fg: #cbd5e1;
+  --aispp-tag-bg: rgba(148, 163, 184, 0.16);
+  --aispp-tag-border: rgba(148, 163, 184, 0.42);
+  --aispp-tag-dot: #9aa0a6;
+}
+.aispp-lib-tag-chip.is-color-blue {
+  --aispp-tag-fg: #a8c7fa;
+  --aispp-tag-bg: rgba(138, 180, 248, 0.16);
+  --aispp-tag-border: rgba(138, 180, 248, 0.44);
+  --aispp-tag-dot: #8ab4f8;
+}
+.aispp-lib-tag-chip.is-color-cyan {
+  --aispp-tag-fg: #7dd3fc;
+  --aispp-tag-bg: rgba(56, 189, 248, 0.15);
+  --aispp-tag-border: rgba(56, 189, 248, 0.42);
+  --aispp-tag-dot: #67e8f9;
+}
+.aispp-lib-tag-chip.is-color-emerald {
+  --aispp-tag-fg: #81c995;
+  --aispp-tag-bg: rgba(129, 201, 149, 0.15);
+  --aispp-tag-border: rgba(129, 201, 149, 0.42);
+  --aispp-tag-dot: #6ee7b7;
+}
+.aispp-lib-tag-chip.is-color-amber {
+  --aispp-tag-fg: #fdd663;
+  --aispp-tag-bg: rgba(253, 214, 99, 0.15);
+  --aispp-tag-border: rgba(253, 214, 99, 0.42);
+  --aispp-tag-dot: #fcd34d;
+}
+.aispp-lib-tag-chip.is-color-coral {
+  --aispp-tag-fg: #f9ab70;
+  --aispp-tag-bg: rgba(251, 146, 60, 0.16);
+  --aispp-tag-border: rgba(251, 146, 60, 0.44);
+  --aispp-tag-dot: #fdba74;
+}
+.aispp-lib-tag-chip.is-color-rose {
+  --aispp-tag-fg: #f8a5b5;
+  --aispp-tag-bg: rgba(244, 114, 182, 0.16);
+  --aispp-tag-border: rgba(244, 114, 182, 0.42);
+  --aispp-tag-dot: #fda4af;
+}
+.aispp-lib-tag-chip.is-color-violet {
+  --aispp-tag-fg: #d8b4fe;
+  --aispp-tag-bg: rgba(167, 139, 250, 0.16);
+  --aispp-tag-border: rgba(167, 139, 250, 0.44);
+  --aispp-tag-dot: #c4b5fd;
+}
+
 /* Compact row density mode (~25-30 chats per screen) */
 [${LIBRARY_COMPACT_ATTR}="true"] tbody tr,
 [${LIBRARY_COMPACT_ATTR}="true"] tr.mat-mdc-row,
@@ -602,13 +795,74 @@ tr:focus-within .aispp-lib-pin-btn,
   tr.aispp-lib-bucket-start > td[${LIBRARY_BUCKET_HEADER_ATTR}]::before {
     color: #1a73e8;
   }
-  .aispp-lib-pin-btn {
+  .aispp-lib-pin-btn,
+  .aispp-lib-tag-btn {
     color: #5f6368;
   }
-  .aispp-lib-pin-btn:hover {
+  .aispp-lib-pin-btn:hover,
+  .aispp-lib-tag-btn:hover {
     color: #1a73e8;
     background: rgba(26, 115, 232, 0.12);
     border-color: rgba(26, 115, 232, 0.35);
+  }
+  .aispp-lib-tag-btn.has-tags,
+  .aispp-lib-tag-btn.is-open {
+    color: #1a73e8;
+    background: rgba(26, 115, 232, 0.12);
+    border-color: rgba(26, 115, 232, 0.38);
+  }
+  .aispp-lib-tag-chip.is-color-slate {
+    --aispp-tag-fg: #475569;
+    --aispp-tag-bg: rgba(100, 116, 139, 0.11);
+    --aispp-tag-border: rgba(100, 116, 139, 0.34);
+    --aispp-tag-dot: #64748b;
+  }
+  .aispp-lib-tag-chip.is-color-blue {
+    --aispp-tag-fg: #1a73e8;
+    --aispp-tag-bg: rgba(26, 115, 232, 0.1);
+    --aispp-tag-border: rgba(26, 115, 232, 0.36);
+    --aispp-tag-dot: #1a73e8;
+  }
+  .aispp-lib-tag-chip.is-color-cyan {
+    --aispp-tag-fg: #0e7490;
+    --aispp-tag-bg: rgba(8, 145, 178, 0.1);
+    --aispp-tag-border: rgba(8, 145, 178, 0.34);
+    --aispp-tag-dot: #0891b2;
+  }
+  .aispp-lib-tag-chip.is-color-emerald {
+    --aispp-tag-fg: #137333;
+    --aispp-tag-bg: rgba(19, 115, 51, 0.1);
+    --aispp-tag-border: rgba(19, 115, 51, 0.34);
+    --aispp-tag-dot: #1e8e3e;
+  }
+  .aispp-lib-tag-chip.is-color-amber {
+    --aispp-tag-fg: #b06000;
+    --aispp-tag-bg: rgba(249, 171, 0, 0.13);
+    --aispp-tag-border: rgba(249, 171, 0, 0.42);
+    --aispp-tag-dot: #d97706;
+  }
+  .aispp-lib-tag-chip.is-color-coral {
+    --aispp-tag-fg: #c2410c;
+    --aispp-tag-bg: rgba(234, 88, 12, 0.1);
+    --aispp-tag-border: rgba(234, 88, 12, 0.34);
+    --aispp-tag-dot: #ea580c;
+  }
+  .aispp-lib-tag-chip.is-color-rose {
+    --aispp-tag-fg: #be185d;
+    --aispp-tag-bg: rgba(219, 39, 119, 0.1);
+    --aispp-tag-border: rgba(219, 39, 119, 0.34);
+    --aispp-tag-dot: #db2777;
+  }
+  .aispp-lib-tag-chip.is-color-violet {
+    --aispp-tag-fg: #6d28d9;
+    --aispp-tag-bg: rgba(109, 40, 217, 0.1);
+    --aispp-tag-border: rgba(109, 40, 217, 0.34);
+    --aispp-tag-dot: #7c3aed;
+  }
+  .aispp-lib-tag-overflow {
+    color: #5f6368;
+    border-color: rgba(95, 99, 104, 0.28);
+    background: rgba(95, 99, 104, 0.08);
   }
   .aispp-lib-pin-btn.is-pinned {
     color: #b06000;
@@ -624,7 +878,9 @@ tr:focus-within .aispp-lib-pin-btn,
 `;
 
 const badgeCallbacksMap = new WeakMap<HTMLElement, LibraryRowBadgeCallbacks>();
+const metaCallbacksMap = new WeakMap<HTMLElement, LibraryRowBadgeCallbacks>();
 const pinCallbacksMap = new WeakMap<HTMLElement, LibraryRowPinCallbacks>();
+const tagBtnCallbacksMap = new WeakMap<HTMLElement, LibraryRowTagButtonCallbacks>();
 
 function isOwnUiElement(el: Element | null): boolean {
   if (!el) return false;
@@ -664,7 +920,8 @@ function readCleanTextExcludingBadges(root: Element): string {
     root.hasAttribute(LIBRARY_BADGES_ATTR) ||
     root.hasAttribute(LIBRARY_UPDATED_DISPLAY_ATTR) ||
     root.hasAttribute(LIBRARY_ROW_META_ATTR) ||
-    root.hasAttribute(LIBRARY_PIN_BTN_ATTR)
+    root.hasAttribute(LIBRARY_PIN_BTN_ATTR) ||
+    root.hasAttribute(LIBRARY_TAG_BTN_ATTR)
   ) {
     return '';
   }
@@ -694,6 +951,7 @@ function readCleanTextExcludingBadges(root: Element): string {
       el.hasAttribute(LIBRARY_UPDATED_DISPLAY_ATTR) ||
       el.hasAttribute(LIBRARY_ROW_META_ATTR) ||
       el.hasAttribute(LIBRARY_PIN_BTN_ATTR) ||
+      el.hasAttribute(LIBRARY_TAG_BTN_ATTR) ||
       el.getAttribute('data-aispp-root') === '1'
     ) {
       return;
@@ -1286,7 +1544,9 @@ function getRowMetaCellHost(row: LibraryRowInfo): HTMLElement | null {
 
 function syncLibraryRowMeta(
   row: LibraryRowInfo,
-  metaItems: readonly LibraryRowMetaItem[] | undefined
+  metaItems: readonly LibraryRowMetaItem[] | undefined,
+  tags?: LibraryRowTagSummarySpec,
+  callbacks: LibraryRowBadgeCallbacks = {}
 ): void {
   const cellHost = getRowMetaCellHost(row);
   if (!cellHost) return;
@@ -1295,14 +1555,26 @@ function syncLibraryRowMeta(
     `:scope > div[${LIBRARY_ROW_META_ATTR}="1"]`
   );
   const items = metaItems && metaItems.length > 0 ? metaItems : null;
+  const tagChips = tags && tags.chips.length > 0 ? tags : null;
 
-  if (!items) {
-    if (existing) existing.remove();
+  if (!items && !tagChips) {
+    if (existing) {
+      metaCallbacksMap.delete(existing);
+      existing.remove();
+    }
     return;
   }
 
-  const sig = items.map((item) => `${item.kind}:${item.text}:${item.tooltip ?? ''}`).join('|');
+  const itemSig = items
+    ? items.map((item) => `${item.kind}:${item.text}:${item.tooltip ?? ''}`).join('|')
+    : '';
+  const tagSig = tagChips
+    ? `${tagChips.chips.map((c) => `${c.id}:${c.name}:${c.color}:${c.active ? 1 : 0}`).join(',')}|+${tagChips.overflowCount}|${tagChips.tooltip}`
+    : '';
+  const sig = `${itemSig}||${tagSig}`;
+
   if (existing && existing.getAttribute('data-aispp-meta-sig') === sig) {
+    metaCallbacksMap.set(existing, callbacks);
     return;
   }
 
@@ -1316,24 +1588,72 @@ function syncLibraryRowMeta(
   while (metaEl.firstChild) {
     metaEl.removeChild(metaEl.firstChild);
   }
+  metaCallbacksMap.set(metaEl, callbacks);
 
-  items.forEach((item, idx) => {
-    if (idx > 0) {
+  if (items) {
+    items.forEach((item, idx) => {
+      if (idx > 0) {
+        metaEl.appendChild(
+          h('span', { className: 'aispp-lib-row-meta-sep', 'aria-hidden': 'true' }, '·')
+        );
+      }
+      metaEl.appendChild(
+        h(
+          'span',
+          {
+            className: `aispp-lib-row-meta-item${item.kind === 'note' ? ' is-note' : ''}`,
+            title: item.tooltip,
+          },
+          item.text
+        )
+      );
+    });
+  }
+
+  if (tagChips) {
+    if (items) {
       metaEl.appendChild(
         h('span', { className: 'aispp-lib-row-meta-sep', 'aria-hidden': 'true' }, '·')
       );
     }
-    metaEl.appendChild(
-      h(
-        'span',
+    const tagsWrap = h('span', { className: 'aispp-lib-row-tags' });
+    for (const chip of tagChips.chips) {
+      const safeColor = /^[a-z]+$/.test(chip.color) ? chip.color : 'slate';
+      const chipBtn = h(
+        'button',
         {
-          className: `aispp-lib-row-meta-item${item.kind === 'note' ? ' is-note' : ''}`,
-          title: item.tooltip,
+          type: 'button',
+          className: `aispp-lib-tag-chip is-color-${safeColor}${chip.active ? ' is-active' : ''}`,
+          title: chip.active
+            ? `Clear #${chip.name} filter${tagChips.tooltip ? ` (${tagChips.tooltip})` : ''}`
+            : `Filter by #${chip.name}${tagChips.tooltip ? ` (${tagChips.tooltip})` : ''}`,
+          'aria-pressed': String(Boolean(chip.active)),
+          dataset: { tagId: chip.id },
+          onClick: (e: MouseEvent) => {
+            e.preventDefault();
+            e.stopPropagation();
+            metaCallbacksMap.get(metaEl)?.onTagChipClick?.(chip.id, chipBtn);
+          },
         },
-        item.text
-      )
-    );
-  });
+        h('span', { className: 'aispp-lib-tag-dot', 'aria-hidden': 'true' }),
+        h('span', { className: 'aispp-lib-tag-label' }, chip.name)
+      );
+      tagsWrap.appendChild(chipBtn);
+    }
+    if (tagChips.overflowCount > 0) {
+      tagsWrap.appendChild(
+        h(
+          'span',
+          {
+            className: 'aispp-lib-tag-overflow',
+            title: tagChips.tooltip,
+          },
+          `+${tagChips.overflowCount}`
+        )
+      );
+    }
+    metaEl.appendChild(tagsWrap);
+  }
 
   if (!existing) {
     cellHost.appendChild(metaEl);
@@ -1378,7 +1698,7 @@ export function syncLibraryRowBadges(
       badgeCallbacksMap.delete(existing);
       existing.remove();
     }
-    syncLibraryRowMeta(row, spec.metaItems);
+    syncLibraryRowMeta(row, spec.metaItems, spec.tags, callbacks);
     return;
   }
 
@@ -1395,7 +1715,7 @@ export function syncLibraryRowBadges(
   ].join('|');
   if (existing && existing.getAttribute('data-aispp-badge-sig') === sig) {
     badgeCallbacksMap.set(existing, callbacks);
-    syncLibraryRowMeta(row, spec.metaItems);
+    syncLibraryRowMeta(row, spec.metaItems, spec.tags, callbacks);
     return;
   }
 
@@ -1507,7 +1827,7 @@ export function syncLibraryRowBadges(
   if (!existing) {
     host.appendChild(wrapper);
   }
-  syncLibraryRowMeta(row, spec.metaItems);
+  syncLibraryRowMeta(row, spec.metaItems, spec.tags, callbacks);
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -1515,6 +1835,10 @@ const PIN_ICON_PATH_OUTLINE =
   'M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3zm-7.5 3c1.13-.83 1.5-2.08 1.5-3V4h4v5c0 .92.37 2.17 1.5 3h-7z';
 const PIN_ICON_PATH_FILLED =
   'M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z';
+const TAG_ICON_PATH_OUTLINE =
+  'M21.41 11.58l-9-9C12.05 2.22 11.55 2 11 2H4c-1.1 0-2 .9-2 2v7c0 .55.22 1.05.59 1.42l9 9c.36.36.86.58 1.41.58s1.05-.22 1.41-.59l7-7c.37-.36.59-.86.59-1.41s-.23-1.06-.59-1.42zM13 20.01L4 11V4h7v-.01l9 9-7 7.02z';
+const TAG_ICON_PATH_FILLED =
+  'M21.41 11.58l-9-9C12.05 2.22 11.55 2 11 2H4c-1.1 0-2 .9-2 2v7c0 .55.22 1.05.59 1.42l9 9c.36.36.86.58 1.41.58s1.05-.22 1.41-.59l7-7c.37-.36.59-.86.59-1.41s-.23-1.06-.59-1.42zM6.5 8C5.67 8 5 7.33 5 6.5S5.67 5 6.5 5 8 5.67 8 6.5 7.33 8 6.5 8z';
 
 function buildPinSvgIcon(doc: Document, pinned: boolean): SVGSVGElement {
   const svg = doc.createElementNS(SVG_NS, 'svg');
@@ -1525,6 +1849,25 @@ function buildPinSvgIcon(doc: Document, pinned: boolean): SVGSVGElement {
   const path = doc.createElementNS(SVG_NS, 'path');
   path.setAttribute('d', pinned ? PIN_ICON_PATH_FILLED : PIN_ICON_PATH_OUTLINE);
   svg.appendChild(path);
+  return svg;
+}
+
+function buildTagSvgIcon(doc: Document, filled: boolean): SVGSVGElement {
+  const svg = doc.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'currentColor');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const path = doc.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', filled ? TAG_ICON_PATH_FILLED : TAG_ICON_PATH_OUTLINE);
+  svg.appendChild(path);
+  if (!filled) {
+    const circle = doc.createElementNS(SVG_NS, 'circle');
+    circle.setAttribute('cx', '6.5');
+    circle.setAttribute('cy', '6.5');
+    circle.setAttribute('r', '1.5');
+    svg.appendChild(circle);
+  }
   return svg;
 }
 
@@ -1559,19 +1902,25 @@ function findRowOptionsSlot(row: LibraryRowInfo): {
   return { cell: null, mountParent: null, menuEl: null };
 }
 
-function syncLibraryPinColumnHeader(cell: HTMLElement, active: boolean): void {
+function syncLibraryActionColumnHeader(
+  cell: HTMLElement,
+  cellAttr: string,
+  headerAttr: string,
+  colAttr: string,
+  active: boolean
+): void {
   const tableEl = cell.closest<HTMLElement>('table, [role="table"], ms-library-table');
   if (!tableEl) return;
 
   if (!active) {
-    if (tableEl.querySelector(`[${LIBRARY_PIN_CELL_ATTR}="1"]`)) {
+    if (tableEl.querySelector(`[${cellAttr}="1"]`)) {
       return;
     }
-    tableEl.querySelectorAll(`[${LIBRARY_PIN_HEADER_ATTR}]`).forEach((el) => {
-      el.removeAttribute(LIBRARY_PIN_HEADER_ATTR);
+    tableEl.querySelectorAll(`[${headerAttr}]`).forEach((el) => {
+      el.removeAttribute(headerAttr);
     });
-    tableEl.querySelectorAll(`[${LIBRARY_PIN_COL_ATTR}]`).forEach((el) => {
-      el.removeAttribute(LIBRARY_PIN_COL_ATTR);
+    tableEl.querySelectorAll(`[${colAttr}]`).forEach((el) => {
+      el.removeAttribute(colAttr);
     });
     return;
   }
@@ -1598,14 +1947,34 @@ function syncLibraryPinColumnHeader(cell: HTMLElement, active: boolean): void {
     colIdx >= 0 && colIdx < headerCells.length
       ? headerCells[colIdx]
       : headerCells[headerCells.length - 1] ?? null;
-  if (targetHeader && targetHeader.getAttribute(LIBRARY_PIN_HEADER_ATTR) !== '1') {
-    targetHeader.setAttribute(LIBRARY_PIN_HEADER_ATTR, '1');
+  if (targetHeader && targetHeader.getAttribute(headerAttr) !== '1') {
+    targetHeader.setAttribute(headerAttr, '1');
   }
 
   const cols = Array.from(tableEl.querySelectorAll<HTMLElement>('colgroup col'));
-  if (colIdx >= 0 && colIdx < cols.length && cols[colIdx].getAttribute(LIBRARY_PIN_COL_ATTR) !== '1') {
-    cols[colIdx].setAttribute(LIBRARY_PIN_COL_ATTR, '1');
+  if (colIdx >= 0 && colIdx < cols.length && cols[colIdx].getAttribute(colAttr) !== '1') {
+    cols[colIdx].setAttribute(colAttr, '1');
   }
+}
+
+function syncRowWrapAttr(cell: HTMLElement, mountParent: HTMLElement): void {
+  const hasAnyAction =
+    cell.getAttribute(LIBRARY_PIN_CELL_ATTR) === '1' ||
+    cell.getAttribute(LIBRARY_TAG_CELL_ATTR) === '1';
+
+  if (hasAnyAction) {
+    if (mountParent !== cell && mountParent.getAttribute(LIBRARY_PIN_WRAP_ATTR) !== '1') {
+      mountParent.setAttribute(LIBRARY_PIN_WRAP_ATTR, '1');
+    }
+    return;
+  }
+
+  if (mountParent !== cell) {
+    mountParent.removeAttribute(LIBRARY_PIN_WRAP_ATTR);
+  }
+  cell.querySelectorAll(`[${LIBRARY_PIN_WRAP_ATTR}]`).forEach((el) => {
+    el.removeAttribute(LIBRARY_PIN_WRAP_ATTR);
+  });
 }
 
 /**
@@ -1630,13 +1999,14 @@ export function syncLibraryRowPinButton(
       existing.remove();
     }
     cell.removeAttribute(LIBRARY_PIN_CELL_ATTR);
-    if (mountParent !== cell) {
-      mountParent.removeAttribute(LIBRARY_PIN_WRAP_ATTR);
-    }
-    cell.querySelectorAll(`[${LIBRARY_PIN_WRAP_ATTR}]`).forEach((el) => {
-      el.removeAttribute(LIBRARY_PIN_WRAP_ATTR);
-    });
-    syncLibraryPinColumnHeader(cell, false);
+    syncRowWrapAttr(cell, mountParent);
+    syncLibraryActionColumnHeader(
+      cell,
+      LIBRARY_PIN_CELL_ATTR,
+      LIBRARY_PIN_HEADER_ATTR,
+      LIBRARY_PIN_COL_ATTR,
+      false
+    );
     return;
   }
 
@@ -1682,13 +2052,115 @@ export function syncLibraryRowPinButton(
     mountParent.appendChild(btn);
   }
 
-  if (mountParent !== cell && mountParent.getAttribute(LIBRARY_PIN_WRAP_ATTR) !== '1') {
-    mountParent.setAttribute(LIBRARY_PIN_WRAP_ATTR, '1');
-  }
   if (cell.getAttribute(LIBRARY_PIN_CELL_ATTR) !== '1') {
     cell.setAttribute(LIBRARY_PIN_CELL_ATTR, '1');
   }
-  syncLibraryPinColumnHeader(cell, true);
+  syncRowWrapAttr(cell, mountParent);
+  syncLibraryActionColumnHeader(
+    cell,
+    LIBRARY_PIN_CELL_ATTR,
+    LIBRARY_PIN_HEADER_ATTR,
+    LIBRARY_PIN_COL_ATTR,
+    true
+  );
+}
+
+/**
+ * Mounts or updates a compact Tag trigger button immediately LEFT of the Pin button
+ * (or left of the native `⋮` options menu when Pin is absent) without shifting `⋮`.
+ */
+export function syncLibraryRowTagButton(
+  row: LibraryRowInfo,
+  spec: LibraryRowTagButtonSpec | null,
+  callbacks: LibraryRowTagButtonCallbacks = {}
+): void {
+  const { cell, mountParent, menuEl } = findRowOptionsSlot(row);
+  if (!cell || !mountParent) return;
+
+  const existing = cell.querySelector<HTMLButtonElement>(
+    `button[${LIBRARY_TAG_BTN_ATTR}="1"]`
+  );
+
+  if (!spec) {
+    if (existing) {
+      tagBtnCallbacksMap.delete(existing);
+      existing.remove();
+    }
+    cell.removeAttribute(LIBRARY_TAG_CELL_ATTR);
+    syncRowWrapAttr(cell, mountParent);
+    syncLibraryActionColumnHeader(
+      cell,
+      LIBRARY_TAG_CELL_ATTR,
+      LIBRARY_TAG_HEADER_ATTR,
+      LIBRARY_TAG_COL_ATTR,
+      false
+    );
+    return;
+  }
+
+  const doc = cell.ownerDocument || document;
+  ensureLibraryPageStyles(doc);
+
+  const hasTags = spec.tagCount > 0;
+  const isOpen = Boolean(spec.active);
+  const label = hasTags ? `Edit tags (${spec.tagCount})` : 'Add tags';
+  const title = spec.title?.trim() || label;
+  const sig = `${hasTags ? 1 : 0}|${spec.tagCount}|${isOpen ? 1 : 0}|${title}`;
+
+  const btn = existing ?? doc.createElement('button');
+  if (!existing) {
+    btn.type = 'button';
+    btn.className = 'aispp-lib-tag-btn';
+    btn.setAttribute(LIBRARY_TAG_BTN_ATTR, '1');
+    btn.setAttribute('data-aispp-root', '1');
+    btn.setAttribute('aria-haspopup', 'dialog');
+    btn.addEventListener('click', (e: MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      tagBtnCallbacksMap.get(btn)?.onClick?.(btn);
+    });
+  }
+
+  tagBtnCallbacksMap.set(btn, callbacks);
+
+  if (btn.getAttribute('data-aispp-tag-sig') !== sig) {
+    btn.setAttribute('data-aispp-tag-sig', sig);
+    btn.classList.toggle('has-tags', hasTags);
+    btn.classList.toggle('is-open', isOpen);
+    btn.setAttribute('aria-expanded', String(isOpen));
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('title', title);
+    while (btn.firstChild) {
+      btn.removeChild(btn.firstChild);
+    }
+    btn.appendChild(buildTagSvgIcon(doc, hasTags));
+  }
+
+  const pinBtn = mountParent.querySelector<HTMLButtonElement>(
+    `:scope > button[${LIBRARY_PIN_BTN_ATTR}="1"]`
+  );
+  const anchorNode =
+    pinBtn ?? (menuEl && menuEl.parentElement === mountParent ? menuEl : null);
+
+  if (anchorNode) {
+    if (btn.parentElement !== mountParent || btn.nextSibling !== anchorNode) {
+      mountParent.insertBefore(btn, anchorNode);
+    }
+  } else if (btn.parentElement !== mountParent) {
+    mountParent.appendChild(btn);
+  }
+
+  if (cell.getAttribute(LIBRARY_TAG_CELL_ATTR) !== '1') {
+    cell.setAttribute(LIBRARY_TAG_CELL_ATTR, '1');
+  }
+  syncRowWrapAttr(cell, mountParent);
+  syncLibraryActionColumnHeader(
+    cell,
+    LIBRARY_TAG_CELL_ATTR,
+    LIBRARY_TAG_HEADER_ATTR,
+    LIBRARY_TAG_COL_ATTR,
+    true
+  );
 }
 
 export function clearLibraryRowEnhancements(doc: Document = document): void {
@@ -1731,6 +2203,18 @@ export function clearLibraryRowEnhancements(doc: Document = document): void {
   });
   doc.querySelectorAll(`[${LIBRARY_PIN_COL_ATTR}]`).forEach((el) => {
     el.removeAttribute(LIBRARY_PIN_COL_ATTR);
+  });
+  doc.querySelectorAll(`[${LIBRARY_TAG_BTN_ATTR}="1"]`).forEach((el) => {
+    el.remove();
+  });
+  doc.querySelectorAll(`[${LIBRARY_TAG_CELL_ATTR}]`).forEach((el) => {
+    el.removeAttribute(LIBRARY_TAG_CELL_ATTR);
+  });
+  doc.querySelectorAll(`[${LIBRARY_TAG_HEADER_ATTR}]`).forEach((el) => {
+    el.removeAttribute(LIBRARY_TAG_HEADER_ATTR);
+  });
+  doc.querySelectorAll(`[${LIBRARY_TAG_COL_ATTR}]`).forEach((el) => {
+    el.removeAttribute(LIBRARY_TAG_COL_ATTR);
   });
   doc.querySelectorAll(`[${LIBRARY_PIN_WRAP_ATTR}]`).forEach((el) => {
     el.removeAttribute(LIBRARY_PIN_WRAP_ATTR);

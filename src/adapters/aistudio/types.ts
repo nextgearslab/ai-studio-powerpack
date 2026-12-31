@@ -260,6 +260,19 @@ export interface LibraryRowUpdatedSpec {
   isEstimated: boolean;
 }
 
+export interface LibraryRowTagChipSpec {
+  id: string;
+  name: string;
+  color: string;
+  active?: boolean;
+}
+
+export interface LibraryRowTagSummarySpec {
+  chips: readonly LibraryRowTagChipSpec[];
+  overflowCount: number;
+  tooltip: string;
+}
+
 export interface LibraryRowBadgeSpec {
   isPinned: boolean;
   chainCount: number;
@@ -271,11 +284,23 @@ export interface LibraryRowBadgeSpec {
   showArchived: boolean;
   showLink: boolean;
   metaItems?: readonly LibraryRowMetaItem[];
+  tags?: LibraryRowTagSummarySpec;
 }
 
 export interface LibraryRowBadgeCallbacks {
   onChainBadgeClick?: (anchorEl: HTMLElement) => void;
   onLinkClick?: (anchorEl: HTMLElement) => void;
+  onTagChipClick?: (tagId: string, anchorEl: HTMLElement) => void;
+}
+
+export interface LibraryRowTagButtonSpec {
+  tagCount: number;
+  title?: string;
+  active?: boolean;
+}
+
+export interface LibraryRowTagButtonCallbacks {
+  onClick?: (anchorEl: HTMLButtonElement) => void;
 }
 
 export interface LibraryRowPinSpec {
@@ -469,6 +494,11 @@ export interface AiStudioActions {
     row: LibraryRowInfo,
     spec: LibraryRowPinSpec | null,
     callbacks?: LibraryRowPinCallbacks
+  ): void;
+  syncLibraryRowTagButton(
+    row: LibraryRowInfo,
+    spec: LibraryRowTagButtonSpec | null,
+    callbacks?: LibraryRowTagButtonCallbacks
   ): void;
   clearLibraryRowEnhancements(doc?: Document): void;
 }

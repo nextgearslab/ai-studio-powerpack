@@ -58,6 +58,10 @@ export {
   LIBRARY_PIN_COL_ATTR,
   LIBRARY_PIN_HEADER_ATTR,
   LIBRARY_PIN_WRAP_ATTR,
+  LIBRARY_TAG_BTN_ATTR,
+  LIBRARY_TAG_CELL_ATTR,
+  LIBRARY_TAG_COL_ATTR,
+  LIBRARY_TAG_HEADER_ATTR,
   LIBRARY_ROW_HIDDEN_ATTR,
   LIBRARY_ROW_META_ATTR,
   LIBRARY_STYLE_ATTR,
@@ -80,6 +84,7 @@ export {
   syncLibraryRowBadges,
   syncLibraryRowBucket,
   syncLibraryRowPinButton,
+  syncLibraryRowTagButton,
   syncLibraryRowUpdatedCell,
   unmountLibraryToolbar,
 } from './library';
