@@ -111,12 +111,15 @@ import {
   removeExternalLink,
   saveCustomLabel,
   setExternalLink,
+  updateExternalLinkCheckpoint,
   type ExternalDirection,
   type ExternalLinksStore,
 } from './external-links';
 import {
+  ExternalLinkComposerShield,
   ExternalLinkInChatBanner,
   ExternalLinkModal,
+  ExternalLinkTurnDivider,
 } from './external-links-ui';
 import { CurrentChatTagDialog } from './tag-ui';
 import {
@@ -311,6 +314,10 @@ class HandoffWorkflowController {
   private currentChatTagDialog: CurrentChatTagDialog | null = null;
   private externalLinkModal: ExternalLinkModal | null = null;
   private externalLinkBanner: ExternalLinkInChatBanner | null = null;
+  private externalLinkShield: ExternalLinkComposerShield | null = null;
+  private externalLinkDivider: ExternalLinkTurnDivider | null = null;
+  private externalSurfaceObserver: MutationObserver | null = null;
+  private externalSurfaceSyncTimerId = -1;
   private historyOrganizer: HistoryPageOrganizer | null = null;
   private sawNewChatForPendingLink = false;
   private titleSyncTimerId = -1;
@@ -517,6 +524,7 @@ class HandoffWorkflowController {
         promptId: this.getCurrentPromptId(),
         title: ctx.adapter.selectors.getCurrentChatTitle(),
       }),
+      getCurrentTurnCount: () => ctx.adapter.selectors.getChatTurnCount(document),
       onSave: (entry) => this.handleSaveExternalLink(entry),
       onRemove: (promptId) => this.handleRemoveExternalLink(promptId),
       onRemoveCustomLabel: (label) => this.handleRemoveCustomLabel(label),
@@ -524,9 +532,60 @@ class HandoffWorkflowController {
       unmountDialog: (id) => ctx.ui.unmountDialog(id),
     });
 
+    this.externalLinkShield = new ExternalLinkComposerShield({
+      getStore: () => this.externalLinksStore,
+      getCurrentPromptId: () => this.getCurrentPromptId(),
+      isLightTheme: () => ctx.adapter.selectors.isLibraryLightTheme(document),
+      mountShieldHost: (hostEl) =>
+        typeof ctx.adapter.actions.mountComposerShield === 'function'
+          ? ctx.adapter.actions.mountComposerShield(document, hostEl)
+          : false,
+      unmountShieldHost: () => {
+        if (typeof ctx.adapter.actions.unmountComposerShield === 'function') {
+          ctx.adapter.actions.unmountComposerShield(document);
+        }
+      },
+      onCopyUrl: async (url) => {
+        const ok = await copyTextBestEffort(url);
+        if (!ok) {
+          ctx.ui.toast('Clipboard copy unavailable', { level: 'warn', durationMs: 2200 });
+        }
+        return ok;
+      },
+      onUnlock: () => {
+        this.externalLinkBanner?.sync(false);
+      },
+      timers: ctx.timers,
+    });
+
+    this.externalLinkDivider = new ExternalLinkTurnDivider({
+      getStore: () => this.externalLinksStore,
+      getCurrentPromptId: () => this.getCurrentPromptId(),
+      isLightTheme: () => ctx.adapter.selectors.isLibraryLightTheme(document),
+      mountDividerHost: (afterTurnNumber, hostEl) =>
+        typeof ctx.adapter.actions.mountChatTurnDivider === 'function'
+          ? ctx.adapter.actions.mountChatTurnDivider(document, afterTurnNumber, hostEl)
+          : false,
+      unmountDividerHost: () => {
+        if (typeof ctx.adapter.actions.unmountChatTurnDivider === 'function') {
+          ctx.adapter.actions.unmountChatTurnDivider(document);
+        }
+      },
+      timers: ctx.timers,
+    });
+
     this.externalLinkBanner = new ExternalLinkInChatBanner({
       getStore: () => this.externalLinksStore,
       getCurrentPromptId: () => this.getCurrentPromptId(),
+      getCurrentTurnCount: () => ctx.adapter.selectors.getChatTurnCount(document),
+      isComposerUnlocked: (promptId) =>
+        Boolean(this.externalLinkShield?.isDismissed(promptId)),
+      onRelockComposer: (promptId) => {
+        this.externalLinkShield?.clearDismissal(promptId);
+        this.syncExternalLinkSurfaces(true);
+      },
+      onUpdateCheckpoint: (promptId, turnCount) =>
+        this.handleUpdateExternalCheckpoint(promptId, turnCount),
       isLightTheme: () => ctx.adapter.selectors.isLibraryLightTheme(document),
       mountBannerHost: (hostEl) =>
         typeof ctx.adapter.actions.mountChatTopBanner === 'function'
@@ -720,7 +779,7 @@ class HandoffWorkflowController {
         void this.handlePromptRouteSettled();
       }
       this.refreshLineagePillBadge();
-      this.externalLinkBanner?.sync(true);
+      this.syncExternalLinkSurfaces(true);
     });
 
     // Keep history list fresh if open across tabs
@@ -859,7 +918,7 @@ class HandoffWorkflowController {
       void this.handlePromptRouteSettled();
     }
     this.refreshLineagePillBadge();
-    this.externalLinkBanner?.sync(true);
+    this.syncExternalLinkSurfaces(true);
   }
 
   onSettingsChange(next: HandoffWorkflowSettings, prev?: HandoffWorkflowSettings): void {
@@ -950,6 +1009,11 @@ class HandoffWorkflowController {
     this.externalLinkModal = null;
     this.externalLinkBanner?.dispose();
     this.externalLinkBanner = null;
+    this.externalLinkShield?.dispose();
+    this.externalLinkShield = null;
+    this.externalLinkDivider?.dispose();
+    this.externalLinkDivider = null;
+    this.stopExternalSurfaceObserver();
     this.tagsStore = createEmptyTagsStore();
     this.externalLinksStore = createEmptyExternalLinksStore();
     this.historyCache = [];
@@ -3783,7 +3847,7 @@ class HandoffWorkflowController {
       this.scheduleDelayedTitleSync(chatId, 1800);
     }
     this.refreshLineagePillBadge();
-    this.externalLinkBanner?.sync(true);
+    this.syncExternalLinkSurfaces(true);
   }
 
   private async tryCommitPendingLineageLink(): Promise<void> {
@@ -4088,12 +4152,101 @@ class HandoffWorkflowController {
     });
   }
 
+  private syncExternalLinkSurfaces(scheduleRetries = true): void {
+    this.externalLinkBanner?.sync(scheduleRetries);
+    this.externalLinkShield?.sync(scheduleRetries);
+    this.externalLinkDivider?.sync(scheduleRetries);
+    this.syncExternalSurfaceObserver();
+  }
+
+  private stopExternalSurfaceObserver(): void {
+    if (this.externalSurfaceObserver) {
+      this.externalSurfaceObserver.disconnect();
+      this.externalSurfaceObserver = null;
+    }
+    if (this.ctx && this.externalSurfaceSyncTimerId !== -1) {
+      this.ctx.timers.clearTimeout(this.externalSurfaceSyncTimerId);
+      this.externalSurfaceSyncTimerId = -1;
+    }
+  }
+
+  /**
+   * Keeps the moved-chat composer shield, inline turn divider, and banner checkpoint
+   * button synced when Angular asynchronously mounts/re-renders turns or composer.
+   * Only active on chats marked `moved_out` (zero overhead on normal chats).
+   */
+  private syncExternalSurfaceObserver(): void {
+    const ctx = this.ctx;
+    const promptId = this.getCurrentPromptId();
+    const entry = promptId ? getExternalLink(this.externalLinksStore, promptId) : null;
+    const needsObserver = Boolean(ctx && promptId && entry && entry.direction === 'moved_out');
+
+    if (!needsObserver) {
+      this.stopExternalSurfaceObserver();
+      return;
+    }
+
+    if (this.externalSurfaceObserver || !ctx || !document.body) return;
+
+    const isOwnNode = (node: Node | EventTarget | null): boolean => {
+      if (ctx.ui.isOwnNode(node)) return true;
+      if (node instanceof Element) {
+        return node.getAttribute('data-aispp-root') === '1' || Boolean(node.closest('[data-aispp-root="1"]'));
+      }
+      return false;
+    };
+
+    this.externalSurfaceObserver = ctx.timers.observeMutations(
+      document.body,
+      { childList: true, subtree: true },
+      (records) => {
+        let hasExternalDomChange = false;
+        for (const rec of records) {
+          if (isOwnNode(rec.target)) {
+            continue;
+          }
+          if (rec.addedNodes.length > 0 || rec.removedNodes.length > 0) {
+            let nonOwn = false;
+            for (const n of Array.from(rec.addedNodes)) {
+              if (!isOwnNode(n)) {
+                nonOwn = true;
+                break;
+              }
+            }
+            if (!nonOwn) {
+              for (const n of Array.from(rec.removedNodes)) {
+                if (!isOwnNode(n)) {
+                  nonOwn = true;
+                  break;
+                }
+              }
+            }
+            if (nonOwn) {
+              hasExternalDomChange = true;
+              break;
+            }
+          }
+        }
+        if (!hasExternalDomChange || !this.ctx) return;
+        if (this.externalSurfaceSyncTimerId !== -1) {
+          this.ctx.timers.clearTimeout(this.externalSurfaceSyncTimerId);
+        }
+        this.externalSurfaceSyncTimerId = this.ctx.timers.setTimeout(() => {
+          this.externalSurfaceSyncTimerId = -1;
+          this.externalLinkBanner?.sync(false);
+          this.externalLinkShield?.sync(false);
+          this.externalLinkDivider?.sync(false);
+        }, 140);
+      }
+    );
+  }
+
   private applyUpdatedExternalLinksStore(next: unknown): void {
     this.externalLinksStore = normalizeExternalLinksStore(next);
     this.syncExternalLinkQuickActionForRoute(
       typeof location !== 'undefined' ? location.pathname : ''
     );
-    this.externalLinkBanner?.sync(true);
+    this.syncExternalLinkSurfaces(true);
     this.externalLinkModal?.refreshChips();
     this.historyOrganizer?.handleExternalLinksUpdated();
     this.refreshLineageViewsIfOpen();
@@ -4105,16 +4258,35 @@ class HandoffWorkflowController {
     accountLabel: string;
     direction: ExternalDirection;
     note?: string;
+    movedAtTurnCount?: number;
   }): Promise<{ ok: boolean; error?: string }> {
     const ctx = this.ctx;
     if (!ctx) return { ok: false, error: 'Plugin is not active.' };
+
+    const isActiveChat = entry.promptId === this.getCurrentPromptId();
+    const existingBefore = getExternalLink(this.externalLinksStore, entry.promptId);
+    let movedAtTurnCount = entry.movedAtTurnCount;
+    if (
+      entry.direction === 'moved_out' &&
+      movedAtTurnCount === undefined &&
+      !existingBefore?.movedAtTurnCount &&
+      isActiveChat
+    ) {
+      const liveTurns = ctx.adapter.selectors.getChatTurnCount(document);
+      if (liveTurns > 0) {
+        movedAtTurnCount = liveTurns;
+      }
+    }
 
     let error: string | undefined;
     const updated = await ctx.storage.mutateData<ExternalLinksStore>(
       EXTERNAL_LINKS_DATA_KEY,
       createEmptyExternalLinksStore(),
       (raw) => {
-        const res = setExternalLink(normalizeExternalLinksStore(raw), entry);
+        const res = setExternalLink(normalizeExternalLinksStore(raw), {
+          ...entry,
+          ...(movedAtTurnCount !== undefined ? { movedAtTurnCount } : {}),
+        });
         if (res.error || !res.entry) {
           error = res.error ?? 'Could not save external link.';
           return res.store;
@@ -4128,6 +4300,7 @@ class HandoffWorkflowController {
     }
 
     this.externalLinkBanner?.clearDismissal(entry.promptId);
+    this.externalLinkShield?.clearDismissal(entry.promptId);
     this.applyUpdatedExternalLinksStore(updated);
     ctx.ui.toast(
       entry.direction === 'continued_from'
@@ -4136,6 +4309,43 @@ class HandoffWorkflowController {
       { level: 'info', durationMs: 2400 }
     );
     return { ok: true };
+  }
+
+  private async handleUpdateExternalCheckpoint(
+    promptId: string,
+    turnCount: number
+  ): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    let error: string | undefined;
+    const updated = await ctx.storage.mutateData<ExternalLinksStore>(
+      EXTERNAL_LINKS_DATA_KEY,
+      createEmptyExternalLinksStore(),
+      (raw) => {
+        const res = updateExternalLinkCheckpoint(
+          normalizeExternalLinksStore(raw),
+          promptId,
+          turnCount
+        );
+        if (res.error || !res.entry) {
+          error = res.error ?? 'Could not update checkpoint.';
+          return res.store;
+        }
+        return res.store;
+      }
+    );
+
+    if (error) {
+      ctx.ui.toast(error, { level: 'warn', durationMs: 2400 });
+      return;
+    }
+
+    this.applyUpdatedExternalLinksStore(updated);
+    ctx.ui.toast(`Updated move checkpoint to turn #${Math.floor(turnCount)}`, {
+      level: 'info',
+      durationMs: 2200,
+    });
   }
 
   private async handleRemoveCustomLabel(label: string): Promise<void> {

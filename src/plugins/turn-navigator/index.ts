@@ -1,7 +1,12 @@
 import type { TranscriptTurn } from '../../adapters/aistudio/types';
 import type { PluginContext, PowerpackPlugin } from '../../core/types';
 import { isEditableEventTarget } from '../../core/ui/dom';
-import { buildExportFilename, formatChatAsMarkdown, type ExportOptions } from './exporter';
+import {
+  buildExportFilename,
+  formatChatAsMarkdown,
+  type ExportMovedCheckpoint,
+  type ExportOptions,
+} from './exporter';
 import {
   ChatHydrationCache,
   computeIndexCoverage,
@@ -19,6 +24,8 @@ import {
   type IndexActionResult,
   type IndexProgressInfo,
   type IndexStatusSummary,
+  type MovedChatCheckpointInfo,
+  type TurnExportRequestOptions,
 } from './ui';
 
 export interface TurnNavigatorSettings extends Record<string, unknown> {
@@ -35,6 +42,55 @@ const DIALOG_ID = 'turn-navigator';
 const STYLE_ID = 'turn-navigator';
 const QA_NAVIGATOR_ID = 'open-turn-navigator';
 const QA_EXPORT_ID = 'export-chat-markdown';
+const HANDOFF_PLUGIN_ID = 'handoff-workflow';
+const HANDOFF_EXTERNAL_LINKS_KEY = 'externalLinks';
+
+/**
+ * Defensively reads a `moved_out` turn checkpoint for `promptId` from
+ * `aispp:data:handoff-workflow:externalLinks` without any hard dependency on `handoff-workflow`.
+ */
+export function extractMovedChatCheckpoint(
+  rawExternalLinksStore: unknown,
+  promptId: string | null | undefined
+): MovedChatCheckpointInfo | null {
+  if (!promptId || typeof promptId !== 'string') return null;
+  const cleanId = promptId.trim();
+  if (!cleanId) return null;
+  if (
+    !rawExternalLinksStore ||
+    typeof rawExternalLinksStore !== 'object' ||
+    Array.isArray(rawExternalLinksStore)
+  ) {
+    return null;
+  }
+  const links = (rawExternalLinksStore as { links?: unknown }).links;
+  if (!links || typeof links !== 'object' || Array.isArray(links)) {
+    return null;
+  }
+  if (!Object.prototype.hasOwnProperty.call(links, cleanId)) {
+    return null;
+  }
+  const rec = (links as Record<string, unknown>)[cleanId];
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) {
+    return null;
+  }
+  const entry = rec as {
+    direction?: unknown;
+    accountLabel?: unknown;
+    movedAtTurnCount?: unknown;
+  };
+  if (entry.direction !== 'moved_out') return null;
+  if (typeof entry.accountLabel !== 'string' || !entry.accountLabel.trim()) return null;
+  if (typeof entry.movedAtTurnCount !== 'number' || !Number.isFinite(entry.movedAtTurnCount)) {
+    return null;
+  }
+  const turnCount = Math.floor(entry.movedAtTurnCount);
+  if (turnCount < 1) return null;
+  return {
+    accountLabel: entry.accountLabel.trim(),
+    movedAtTurnCount: turnCount,
+  };
+}
 
 export function isAltJEvent(e: KeyboardEvent): boolean {
   if (e.repeat) return false;
@@ -115,10 +171,27 @@ class TurnNavigatorController {
   private settings: TurnNavigatorSettings = { ...DEFAULT_SETTINGS };
   private dialog: TurnNavigatorDialog | null = null;
   private readonly hydrationCache = new ChatHydrationCache();
+  private externalLinksRaw: unknown = null;
 
   async init(ctx: PluginContext<TurnNavigatorSettings>): Promise<void> {
     this.ctx = ctx;
     this.settings = await ctx.storage.getSettings();
+    this.externalLinksRaw = await ctx.storage.readExternalData<unknown>(
+      HANDOFF_PLUGIN_ID,
+      HANDOFF_EXTERNAL_LINKS_KEY,
+      null
+    );
+
+    ctx.storage.onExternalDataChange<unknown>(
+      HANDOFF_PLUGIN_ID,
+      HANDOFF_EXTERNAL_LINKS_KEY,
+      (next) => {
+        this.externalLinksRaw = next;
+        if (this.dialog?.isOpen()) {
+          this.dialog.refreshTurns();
+        }
+      }
+    );
 
     ctx.ui.addStyleSheet(STYLE_ID, TURN_NAVIGATOR_CSS);
 
@@ -126,6 +199,7 @@ class TurnNavigatorController {
       readTurns: () => this.readTurnsWithCacheOverlay(),
       getCacheStatus: () => this.getCurrentChatCacheStatus(),
       getIndexStatus: () => this.getCurrentIndexStatus(),
+      getMovedCheckpoint: () => this.getCurrentMovedCheckpoint(),
       runIndex: async (onProgress, signal) => {
         return await this.executeIndex(onProgress, signal);
       },
@@ -215,6 +289,7 @@ class TurnNavigatorController {
 
   dispose(): void {
     this.hydrationCache.clear();
+    this.externalLinksRaw = null;
     this.dialog?.dispose();
     this.dialog = null;
     if (this.ctx) {
@@ -224,6 +299,13 @@ class TurnNavigatorController {
       this.ctx.ui.removeStyleSheet(STYLE_ID);
     }
     this.ctx = null;
+  }
+
+  private getCurrentMovedCheckpoint(): MovedChatCheckpointInfo | null {
+    const ctx = this.ctx;
+    if (!ctx) return null;
+    const promptId = ctx.adapter.selectors.getPromptIdFromLocation();
+    return extractMovedChatCheckpoint(this.externalLinksRaw, promptId);
   }
 
   private getCurrentChatCacheKey(): string {
@@ -412,7 +494,9 @@ class TurnNavigatorController {
 
   private buildMarkdownForTurns(
     turns: readonly TranscriptTurn[],
-    opts: Pick<ExportOptions, 'includeThoughts' | 'includeTimestamps'>
+    opts: Pick<ExportOptions, 'includeThoughts' | 'includeTimestamps'> & {
+      movedCheckpoint?: ExportMovedCheckpoint;
+    }
   ): { markdown: string; title: string; exportedAt: Date; sizeStr: string } {
     const ctx = this.ctx!;
     const title = ctx.adapter.selectors.getCurrentChatTitle();
@@ -424,6 +508,7 @@ class TurnNavigatorController {
       title,
       model: model !== 'unknown' ? model : undefined,
       exportedAt,
+      ...(opts.movedCheckpoint ? { movedCheckpoint: opts.movedCheckpoint } : {}),
     });
     return {
       markdown,
@@ -435,7 +520,7 @@ class TurnNavigatorController {
 
   private async executeExport(
     mode: 'download' | 'copy' | 'rescan',
-    opts: Pick<ExportOptions, 'includeThoughts' | 'includeTimestamps'>,
+    opts: TurnExportRequestOptions,
     onProgress: (progress: ExportProgressInfo) => void,
     signal: AbortSignal
   ): Promise<ExportActionResult> {
@@ -458,41 +543,66 @@ class TurnNavigatorController {
       };
     }
 
+    const checkpoint =
+      !forceRescan && opts.onlyAfterMoved ? this.getCurrentMovedCheckpoint() : null;
+    const sliceStartIndex =
+      checkpoint &&
+      checkpoint.movedAtTurnCount > 0 &&
+      checkpoint.movedAtTurnCount < liveTurns.length
+        ? checkpoint.movedAtTurnCount
+        : 0;
+    const isPartialExport = sliceStartIndex > 0 && checkpoint !== null;
+
     const nowMs = Date.now();
     const existingCache = forceRescan ? null : this.hydrationCache.get(chatKey, nowMs);
+    const liveSnapshots = liveTurns.map(toLiveTurnSnapshot);
     const coverage = computeIndexCoverage(
-      liveTurns.map(toLiveTurnSnapshot),
+      liveSnapshots,
       existingCache,
       nowMs,
       this.hydrationCache.getTtlMs()
     );
     const plan = coverage.plan;
 
+    const missingIndices = isPartialExport
+      ? coverage.missingIndices.filter((idx) => idx >= sliceStartIndex)
+      : coverage.missingIndices;
+
+    let reusedCountForExport = plan.reusedFromCacheCount;
+    if (isPartialExport) {
+      reusedCountForExport = 0;
+      for (let i = sliceStartIndex; i < liveSnapshots.length; i++) {
+        if (!plan.mergedTurns[i]?.virtualized && !liveSnapshots[i].isRenderedOnScreen) {
+          reusedCountForExport++;
+        }
+      }
+    }
+
     let finalTurns = plan.mergedTurns;
     let scannedCount = 0;
 
-    if (coverage.missingCount > 0) {
-      const isIncremental = !forceRescan && plan.reusedFromCacheCount > 0;
-      const pendingTotal = coverage.missingCount;
+    if (missingIndices.length > 0) {
+      const isIncremental = !forceRescan && reusedCountForExport > 0;
+      const pendingTotal = missingIndices.length;
 
       onProgress({
         hydrated: 0,
         pendingTotal,
-        cachedCount: plan.reusedFromCacheCount,
-        totalTurns: liveTurns.length,
+        cachedCount: reusedCountForExport,
+        totalTurns: isPartialExport ? liveTurns.length - sliceStartIndex : liveTurns.length,
         isIncremental,
       });
 
       const hydratedSnapshot = await ctx.adapter.actions.hydrateAndReadAllTurns({
         doc: document,
         signal,
-        targetIndices: coverage.missingIndices,
+        targetIndices: missingIndices,
         onProgress: (loaded, total) => {
           onProgress({
             hydrated: loaded,
             pendingTotal: total > 0 ? total : pendingTotal,
-            cachedCount: plan.reusedFromCacheCount,
-            totalTurns: liveTurns.length,
+            cachedCount: reusedCountForExport,
+            totalTurns: isPartialExport ? liveTurns.length - sliceStartIndex : liveTurns.length,
             isIncremental,
           });
         },
@@ -502,7 +612,9 @@ class TurnNavigatorController {
 
       // Persist whatever complete turns were gathered so progress isn't lost even on cancel
       if (finalTurns.some((t) => !t.virtualized)) {
-        this.hydrationCache.setFromTurns(chatKey, finalTurns, Date.now());
+        this.hydrationCache.setFromTurns(chatKey, finalTurns, Date.now(), {
+          explicit: !isPartialExport,
+        });
       }
 
       if (signal.aborted) {
@@ -513,13 +625,23 @@ class TurnNavigatorController {
       scannedCount = pendingTotal;
     } else {
       // 0ms cache hit (plus any on-screen live DOM refreshes): refresh cache timestamp & live edits
-      this.hydrationCache.setFromTurns(chatKey, finalTurns, Date.now());
+      this.hydrationCache.setFromTurns(chatKey, finalTurns, Date.now(), {
+        explicit: !isPartialExport,
+      });
     }
 
-    const totalCount = finalTurns.length;
-    const unhydratedCount = finalTurns.filter((t) => t.virtualized).length;
+    const turnsToExport = isPartialExport ? finalTurns.slice(sliceStartIndex) : finalTurns;
+    const totalCount = turnsToExport.length;
+    const unhydratedCount = turnsToExport.filter((t) => t.virtualized).length;
     const hydratedCount = Math.max(0, totalCount - unhydratedCount);
     const countText = turnCountLabel(totalCount);
+
+    const partialRangeSuffix = isPartialExport
+      ? totalCount === 1
+        ? ` (#${sliceStartIndex + 1})`
+        : ` (#${sliceStartIndex + 1}–#${sliceStartIndex + totalCount})`
+      : '';
+    const partialTurnWord = totalCount === 1 ? 'new turn' : 'new turns';
 
     if (mode === 'rescan') {
       if (unhydratedCount > 0) {
@@ -551,18 +673,29 @@ class TurnNavigatorController {
       };
     }
 
+    const movedCheckpointOpt: ExportMovedCheckpoint | undefined =
+      isPartialExport && checkpoint
+        ? {
+            movedAtTurnCount: checkpoint.movedAtTurnCount,
+            accountLabel: checkpoint.accountLabel,
+          }
+        : undefined;
+
     const readyOpts = {
       includeThoughts: opts.includeThoughts,
       includeTimestamps: opts.includeTimestamps,
+      ...(movedCheckpointOpt ? { movedCheckpoint: movedCheckpointOpt } : {}),
     };
-    const builtInitial = this.buildMarkdownForTurns(finalTurns, readyOpts);
+    const builtInitial = this.buildMarkdownForTurns(turnsToExport, readyOpts);
     const { markdown, title, exportedAt, sizeStr } = builtInitial;
 
     if (mode === 'download') {
       const filename = buildExportFilename(title, exportedAt);
       triggerMarkdownDownload(markdown, filename);
       if (unhydratedCount > 0) {
-        const partialMsg = `Downloaded ${countText} (${unhydratedWarningDetail(unhydratedCount)})`;
+        const partialMsg = isPartialExport
+          ? `Downloaded ${totalCount} ${partialTurnWord}${partialRangeSuffix} (${unhydratedWarningDetail(unhydratedCount)})`
+          : `Downloaded ${countText} (${unhydratedWarningDetail(unhydratedCount)})`;
         ctx.ui.toast(partialMsg, {
           level: 'warn',
           durationMs: 3800,
@@ -576,7 +709,9 @@ class TurnNavigatorController {
           },
         };
       }
-      const completeMsg = `Downloaded ${countText} (.md) ✓`;
+      const completeMsg = isPartialExport
+        ? `Downloaded ${totalCount} ${partialTurnWord}${partialRangeSuffix} (.md) ✓`
+        : `Downloaded ${countText} (.md) ✓`;
       ctx.ui.toast(completeMsg, {
         level: 'info',
         durationMs: 2800,
@@ -594,14 +729,16 @@ class TurnNavigatorController {
     const copyRes = await copyTextToClipboard(markdown);
     if (copyRes.ok) {
       let detailSuffix = '';
-      if (scannedCount === 0 && plan.reusedFromCacheCount > 0) {
+      if (scannedCount === 0 && reusedCountForExport > 0) {
         detailSuffix = ' · instant from cache';
-      } else if (scannedCount > 0 && plan.reusedFromCacheCount > 0) {
+      } else if (scannedCount > 0 && reusedCountForExport > 0) {
         detailSuffix = ` · ${scannedCount} new ${scannedCount === 1 ? 'turn' : 'turns'} scanned`;
       }
 
       if (unhydratedCount > 0) {
-        const partialMsg = `Copied ${countText} (${unhydratedWarningDetail(unhydratedCount)})`;
+        const partialMsg = isPartialExport
+          ? `Copied ${totalCount} ${partialTurnWord}${partialRangeSuffix} (${unhydratedWarningDetail(unhydratedCount)})`
+          : `Copied ${countText} (${unhydratedWarningDetail(unhydratedCount)})`;
         ctx.ui.toast(partialMsg, {
           level: 'warn',
           durationMs: 3800,
@@ -616,7 +753,9 @@ class TurnNavigatorController {
         };
       }
 
-      const completeMsg = `Copied all ${countText} ✓`;
+      const completeMsg = isPartialExport
+        ? `Copied ${totalCount} ${partialTurnWord}${partialRangeSuffix} ✓`
+        : `Copied all ${countText} ✓`;
       ctx.ui.toast(completeMsg, {
         level: 'info',
         durationMs: 2800,
@@ -637,14 +776,16 @@ class TurnNavigatorController {
     const blockedBannerText =
       unhydratedCount > 0
         ? `Hydrated ${hydratedCount}/${totalCount} turns (${unhydratedWarningDetail(unhydratedCount)}) — browser blocked auto-copy`
-        : `Hydrated all ${countText} — browser blocked auto-copy after scrolling`;
+        : isPartialExport
+          ? `Hydrated ${totalCount} ${partialTurnWord}${partialRangeSuffix} — browser blocked auto-copy after scrolling`
+          : `Hydrated all ${countText} — browser blocked auto-copy after scrolling`;
 
     ctx.ui.toast(`Hydration finished — click "${RECOVERY_COPY_BUTTON_LABEL}"`, {
       level: 'warn',
       durationMs: 5000,
     });
 
-    const cachedTurnsSnapshot = finalTurns;
+    const cachedTurnsSnapshot = turnsToExport;
     const readyMarkdown = markdown;
     const readySizeStr = sizeStr;
     return {
@@ -659,6 +800,7 @@ class TurnNavigatorController {
             const currentOpts = {
               includeThoughts: this.settings.includeThoughts,
               includeTimestamps: this.settings.includeTimestamps,
+              ...(movedCheckpointOpt ? { movedCheckpoint: movedCheckpointOpt } : {}),
             };
             const optsUnchanged =
               currentOpts.includeThoughts === readyOpts.includeThoughts &&
@@ -669,7 +811,9 @@ class TurnNavigatorController {
             const retryRes = await copyTextToClipboard(built.markdown);
             if (retryRes.ok) {
               if (unhydratedCount > 0) {
-                const partialMsg = `Copied ${countText} (${unhydratedWarningDetail(unhydratedCount)})`;
+                const partialMsg = isPartialExport
+                  ? `Copied ${totalCount} ${partialTurnWord}${partialRangeSuffix} (${unhydratedWarningDetail(unhydratedCount)})`
+                  : `Copied ${countText} (${unhydratedWarningDetail(unhydratedCount)})`;
                 ctx.ui.toast(partialMsg, {
                   level: 'warn',
                   durationMs: 3800,
@@ -683,7 +827,9 @@ class TurnNavigatorController {
                   },
                 };
               }
-              const completeMsg = `Copied all ${countText} ✓`;
+              const completeMsg = isPartialExport
+                ? `Copied ${totalCount} ${partialTurnWord}${partialRangeSuffix} ✓`
+                : `Copied all ${countText} ✓`;
               ctx.ui.toast(completeMsg, {
                 level: 'info',
                 durationMs: 2800,

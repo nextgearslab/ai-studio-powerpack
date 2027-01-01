@@ -12,7 +12,10 @@ import { EventBus } from '../../src/core/event-bus';
 import { PluginManager } from '../../src/core/plugin-manager';
 import { StorageManager, type StorageBackend } from '../../src/core/storage';
 import type { MainBridgeClient, ShadowUiHost } from '../../src/core/types';
-import { plugin as turnNavigatorPlugin } from '../../src/plugins/turn-navigator';
+import {
+  extractMovedChatCheckpoint,
+  plugin as turnNavigatorPlugin,
+} from '../../src/plugins/turn-navigator';
 import {
   buildExportFilename,
   formatChatAsMarkdown,
@@ -1989,5 +1992,301 @@ describe('Turn Navigator export auto-hydration, retry recovery, non-text turns &
       expect(statusBanner.classList.contains('aispp-tn-status--success')).toBe(true)
     );
     expect(statusBanner.textContent).toContain('Copied all 2 turns ✓');
+  });
+});
+
+describe('Turn Navigator moved-chat checkpoint divider & post-move partial export', () => {
+  let manager: PluginManager | null = null;
+  let ui: ReturnType<typeof createMockUi>;
+  let originalClipboard: PropertyDescriptor | undefined;
+
+  beforeEach(() => {
+    document.body.textContent = '';
+    ui = createMockUi();
+    originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    window.history.replaceState({}, '', '/prompts/prompt_alpha_01');
+  });
+
+  afterEach(async () => {
+    if (manager) {
+      await manager.setEnabled('turn-navigator', false);
+      manager = null;
+    }
+    if (originalClipboard) {
+      Object.defineProperty(navigator, 'clipboard', originalClipboard);
+    } else {
+      Reflect.deleteProperty(navigator, 'clipboard');
+    }
+    vi.restoreAllMocks();
+    document.body.textContent = '';
+  });
+
+  function createSeededBackend(initial: Record<string, unknown>): StorageBackend {
+    const store = new Map<string, unknown>(Object.entries(initial));
+    return {
+      async get(keys) {
+        const out: Record<string, unknown> = {};
+        if (keys === null) {
+          for (const [k, v] of store.entries()) out[k] = v;
+          return out;
+        }
+        const list = Array.isArray(keys) ? keys : [keys];
+        for (const k of list) {
+          if (store.has(k)) out[k] = store.get(k);
+        }
+        return out;
+      },
+      async set(items) {
+        for (const [k, v] of Object.entries(items)) store.set(k, v);
+      },
+      async remove(keys) {
+        const list = Array.isArray(keys) ? keys : [keys];
+        for (const k of list) store.delete(k);
+      },
+      addChangeListener: () => () => {},
+    };
+  }
+
+  async function bootWithExternalLinks(
+    externalLinksStore: unknown,
+    adapterOverrides?: Partial<typeof aistudioAdapter.actions>
+  ): Promise<{ dialog: HTMLDialogElement }> {
+    const bus = new EventBus();
+    const initial: Record<string, unknown> = {};
+    if (externalLinksStore !== undefined) {
+      initial['aispp:data:handoff-workflow:externalLinks'] = externalLinksStore;
+    }
+    const storage = new StorageManager(createSeededBackend(initial));
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    const adapter = {
+      selectors: aistudioAdapter.selectors,
+      actions: {
+        ...aistudioAdapter.actions,
+        ...adapterOverrides,
+      },
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter });
+    manager.register(turnNavigatorPlugin);
+    await manager.boot();
+    return { dialog: ui.dialogs.get('turn-navigator:turn-navigator')! };
+  }
+
+  it('defensively parses movedAtTurnCount from externalLinks store and ignores continued_from or malformed entries', () => {
+    const raw = {
+      version: 1,
+      links: {
+        prompt_alpha_01: {
+          promptId: 'prompt_alpha_01',
+          targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_02',
+          accountLabel: 'Account B',
+          direction: 'moved_out',
+          movedAtTurnCount: 45,
+          updatedAt: 1000,
+        },
+        prompt_alpha_02: {
+          promptId: 'prompt_alpha_02',
+          targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_01',
+          accountLabel: 'Free',
+          direction: 'continued_from',
+          movedAtTurnCount: 45,
+          updatedAt: 2000,
+        },
+        prompt_alpha_legacy: {
+          promptId: 'prompt_alpha_legacy',
+          targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_03',
+          accountLabel: 'Free',
+          direction: 'moved_out',
+          updatedAt: 3000,
+        },
+      },
+    };
+
+    expect(extractMovedChatCheckpoint(raw, 'prompt_alpha_01')).toEqual({
+      accountLabel: 'Account B',
+      movedAtTurnCount: 45,
+    });
+    expect(extractMovedChatCheckpoint(raw, 'prompt_alpha_02')).toBeNull();
+    expect(extractMovedChatCheckpoint(raw, 'prompt_alpha_legacy')).toBeNull();
+    expect(extractMovedChatCheckpoint(null, 'prompt_alpha_01')).toBeNull();
+    expect(extractMovedChatCheckpoint('corrupt', 'prompt_alpha_01')).toBeNull();
+  });
+
+  it('formats partial post-move Markdown with accurate 1-based turn numbers and subtitle note', () => {
+    const fixedDate = new Date(2026, 11, 25, 14, 30, 0);
+    const slicedTurns: TranscriptTurn[] = [
+      { index: 45, role: 'user', text: 'Follow-up after move', hasCode: false, virtualized: false },
+      { index: 46, role: 'model', text: 'Reply after move', hasCode: false, virtualized: false },
+    ];
+
+    const md = formatChatAsMarkdown(slicedTurns, {
+      includeThoughts: false,
+      includeTimestamps: false,
+      title: 'Project Alpha',
+      exportedAt: fixedDate,
+      movedCheckpoint: { movedAtTurnCount: 45, accountLabel: 'Account B' },
+    });
+
+    expect(md).toContain('> Turns 46–47 (added after move checkpoint at turn 45)');
+    expect(md).toContain('## Turn 46 · User');
+    expect(md).toContain('## Turn 47 · Model');
+    expect(md).not.toContain('## Turn 1 ·');
+  });
+
+  it('shows amber moved divider, defaults Only after moved (+N) checked, hydrates ONLY indices >= movedAtTurnCount, and supports unchecking for full export', async () => {
+    // 48 total turns; marked moved at turn #45 -> 3 new turns (#46, #47, #48 -> indices 45, 46, 47)
+    // Make older turns 0..44 AND new turn 45 virtualized (off-screen), while 46 & 47 are visible on-screen
+    const liveTurns: TranscriptTurn[] = Array.from({ length: 48 }, (_, i) => {
+      const role: 'user' | 'model' = i % 2 === 0 ? 'user' : 'model';
+      const onScreen = i >= 46;
+      return {
+        index: i,
+        domId: `turn-${i}`,
+        role,
+        text: onScreen ? `Turn ${i + 1} visible body` : '',
+        hasCode: false,
+        virtualized: !onScreen,
+      };
+    });
+
+    const hydrateMock = vi.fn(async (opts?: { targetIndices?: readonly number[] }) => {
+      const targets = new Set(opts?.targetIndices ?? []);
+      return liveTurns.map((t) =>
+        targets.has(t.index)
+          ? { ...t, text: `Hydrated turn ${t.index + 1} body`, virtualized: false }
+          : { ...t }
+      );
+    });
+
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const externalLinksStore = {
+      version: 1,
+      links: {
+        prompt_alpha_01: {
+          promptId: 'prompt_alpha_01',
+          targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_02',
+          accountLabel: 'Account B',
+          direction: 'moved_out',
+          movedAtTurnCount: 45,
+          updatedAt: 1000,
+        },
+      },
+    };
+
+    const { dialog } = await bootWithExternalLinks(externalLinksStore, {
+      readRenderedTurns: vi.fn(() => liveTurns.map((t) => ({ ...t }))),
+      hydrateAndReadAllTurns: hydrateMock,
+    });
+
+    ui.quickActions.get('turn-navigator:export-chat-markdown')!.onClick();
+
+    // 1. Visual amber divider row sits right between turn #45 (index 44) and turn #46 (index 45)
+    const listChildren = Array.from(dialog.querySelector<HTMLElement>('.aispp-tn-list')!.children);
+    const dividerIdx = listChildren.findIndex((el) => el.classList.contains('aispp-tn-moved-divider'));
+    expect(dividerIdx).toBe(45);
+    expect(listChildren[dividerIdx - 1].textContent).toContain('#45');
+    expect(listChildren[dividerIdx].textContent).toContain('↗ Marked moved to Account B');
+    expect(listChildren[dividerIdx + 1].textContent).toContain('#46');
+
+    // 2. Checkbox "Only after moved (+3)" is visible and defaulted to checked
+    const onlyMovedCb = dialog.querySelector<HTMLInputElement>(
+      '[data-aispp-tn-option="only-after-moved"]'
+    )!;
+    const onlyMovedLabel = onlyMovedCb.closest('label')!;
+    expect(onlyMovedLabel.hidden).toBe(false);
+    expect(onlyMovedLabel.textContent).toContain('Only after moved (+3)');
+    expect(onlyMovedCb.checked).toBe(true);
+
+    // 3. Copy Markdown with "Only after moved (+3)" checked hydrates ONLY index 45 (skips 0..44!)
+    const copyBtn = dialog.querySelector<HTMLButtonElement>('[data-aispp-tn-action="copy"]')!;
+    copyBtn.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+
+    expect(hydrateMock).toHaveBeenCalledTimes(1);
+    expect(hydrateMock).toHaveBeenCalledWith(expect.objectContaining({ targetIndices: [45] }));
+
+    const partialMd = writeText.mock.calls[0][0];
+    expect(partialMd).toContain('> Turns 46–48 (added after move checkpoint at turn 45)');
+    expect(partialMd).toContain('## Turn 46 · Model');
+    expect(partialMd).toContain('Hydrated turn 46 body');
+    expect(partialMd).toContain('## Turn 47 · User');
+    expect(partialMd).toContain('## Turn 48 · Model');
+    expect(partialMd).not.toContain('## Turn 45 ·');
+    expect(partialMd).not.toContain('## Turn 1 ·');
+
+    // 4. Unchecking "Only after moved" exports all 1..48 turns normally
+    onlyMovedCb.checked = false;
+    onlyMovedCb.dispatchEvent(new Event('change'));
+    copyBtn.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+
+    expect(hydrateMock).toHaveBeenCalledTimes(2);
+    const secondTargets = hydrateMock.mock.calls[1][0]?.targetIndices ?? [];
+    expect(secondTargets).toContain(0);
+    expect(secondTargets).toContain(44);
+    expect(secondTargets).not.toContain(45); // Already cached from partial export!
+
+    const fullMd = writeText.mock.calls[1][0];
+    expect(fullMd).not.toContain('added after move checkpoint');
+    expect(fullMd).toContain('## Turn 1 · User');
+    expect(fullMd).toContain('## Turn 45 · User');
+    expect(fullMd).toContain('## Turn 48 · Model');
+  });
+
+  it('handles movedAtTurnCount >= totalTurns (newTurnCount === 0) gracefully without hiding normal export', async () => {
+    const liveTurns: TranscriptTurn[] = [
+      { index: 0, domId: 't0', role: 'user', text: 'First turn', hasCode: false, virtualized: false },
+      { index: 1, domId: 't1', role: 'model', text: 'Second turn', hasCode: false, virtualized: false },
+    ];
+
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const externalLinksStore = {
+      version: 1,
+      links: {
+        prompt_alpha_01: {
+          promptId: 'prompt_alpha_01',
+          targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_02',
+          accountLabel: 'Free',
+          direction: 'moved_out',
+          movedAtTurnCount: 2,
+          updatedAt: 1000,
+        },
+      },
+    };
+
+    const { dialog } = await bootWithExternalLinks(externalLinksStore, {
+      readRenderedTurns: vi.fn(() => liveTurns.map((t) => ({ ...t }))),
+      hydrateAndReadAllTurns: vi.fn(async () => liveTurns.map((t) => ({ ...t }))),
+    });
+
+    ui.quickActions.get('turn-navigator:export-chat-markdown')!.onClick();
+
+    const onlyMovedCb = dialog.querySelector<HTMLInputElement>(
+      '[data-aispp-tn-option="only-after-moved"]'
+    )!;
+    expect(onlyMovedCb.closest('label')!.hidden).toBe(true);
+    expect(onlyMovedCb.checked).toBe(false);
+
+    // Normal full export still works seamlessly
+    const copyBtn = dialog.querySelector<HTMLButtonElement>('[data-aispp-tn-action="copy"]')!;
+    copyBtn.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const md = writeText.mock.calls[0][0];
+    expect(md).toContain('## Turn 1 · User');
+    expect(md).toContain('## Turn 2 · Model');
+    expect(md).not.toContain('added after move checkpoint');
   });
 });

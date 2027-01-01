@@ -1,8 +1,17 @@
-import { findLeftSidebar, findPromptTextarea, findRunSettingsPanel } from './selectors';
+import {
+  collectChatTurnElements,
+  findLeftSidebar,
+  findPromptBoxContainer,
+  findPromptTextarea,
+  findRunSettingsPanel,
+} from './selectors';
 
 export const WIDE_CHAT_ATTR = 'data-aispp-wide-chat';
 export const ZEN_HIDE_ATTR = 'data-aispp-zen-hide';
 export const CHAT_TOP_BANNER_ATTR = 'data-aispp-chat-banner';
+export const COMPOSER_SHIELD_ATTR = 'data-aispp-composer-shield';
+export const COMPOSER_SHIELD_HOST_POS_ATTR = 'data-aispp-composer-shield-pos';
+export const CHAT_TURN_DIVIDER_ATTR = 'data-aispp-turn-divider';
 export type WideChatRole = 'turn' | 'prompt';
 
 export const WIDE_CHAT_CODE_SELECTORS = ['pre', 'ms-code-block'] as const;
@@ -539,6 +548,210 @@ export function mountChatTopBanner(doc: Document, hostEl: HTMLElement): boolean 
  */
 export function unmountChatTopBanner(doc: Document = document): void {
   doc.querySelectorAll(`[${CHAT_TOP_BANNER_ATTR}="1"]`).forEach((el) => {
+    el.remove();
+  });
+}
+
+function isUnsafeComposerContainer(el: HTMLElement | null, doc: Document): boolean {
+  if (!el) return true;
+  if (el === doc.body || el === doc.documentElement) return true;
+  if (isOwnUiNode(el)) return true;
+  if (el.matches('main, [role="main"], nav, aside, header, ms-autoscroll-container')) return true;
+  if (el.closest('[role="dialog"], mat-dialog-container, .cdk-overlay-container, ms-run-settings, ms-right-side-panel, ms-sliding-right-panel')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Finds AI Studio's prompt composer container element so a blocking overlay shield
+ * cleanly covers the composer box without disturbing chat scrolling above it.
+ */
+export function findPromptComposerContainer(doc: Document = document): HTMLElement | null {
+  const isGlobalDoc = typeof document !== 'undefined' && doc === document;
+  const runSettings = isGlobalDoc ? findRunSettingsPanel() : null;
+
+  const textarea =
+    (isGlobalDoc ? findPromptTextarea() : null) ??
+    Array.from(doc.querySelectorAll<HTMLElement>(PROMPT_TEXTAREA_FALLBACK_SELECTOR)).find(
+      (el) =>
+        !isOwnUiNode(el) &&
+        !el.closest('[role="dialog"], mat-dialog-container, .cdk-overlay-container') &&
+        (!runSettings || !runSettings.contains(el))
+    ) ??
+    null;
+
+  if (textarea) {
+    const promptBox = textarea.closest<HTMLElement>('ms-prompt-box');
+    if (promptBox && !isUnsafeComposerContainer(promptBox, doc)) {
+      return promptBox;
+    }
+    const wrapper = textarea.closest<HTMLElement>('ms-prompt-input-wrapper, ms-chunk-input');
+    if (wrapper && !isUnsafeComposerContainer(wrapper, doc)) {
+      return wrapper;
+    }
+  }
+
+  for (const sel of ['ms-prompt-box', 'ms-prompt-input-wrapper', 'ms-chunk-input']) {
+    const candidates = doc.querySelectorAll<HTMLElement>(sel);
+    for (const el of candidates) {
+      if (isUnsafeComposerContainer(el, doc)) continue;
+      if (runSettings?.contains(el)) continue;
+      return el;
+    }
+  }
+
+  if (isGlobalDoc) {
+    const box = findPromptBoxContainer();
+    if (box && !isUnsafeComposerContainer(box, doc)) {
+      return box;
+    }
+  }
+
+  if (textarea) {
+    const footerOrForm = textarea.closest<HTMLElement>('footer, form');
+    if (footerOrForm && !isUnsafeComposerContainer(footerOrForm, doc)) {
+      return footerOrForm;
+    }
+    if (textarea.parentElement && !isUnsafeComposerContainer(textarea.parentElement, doc)) {
+      return textarea.parentElement;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Mounts a Shadow DOM overlay shield directly over AI Studio's prompt composer container.
+ * Preserves layout & chat scrollability, restores any temporary `position: relative` on unmount,
+ * and blurs any focused prompt input underneath.
+ */
+export function mountComposerShield(doc: Document, hostEl: HTMLElement): boolean {
+  const container = findPromptComposerContainer(doc);
+  if (!container) return false;
+
+  const win = doc.defaultView ?? (typeof window !== 'undefined' ? window : null);
+  const computed = win ? win.getComputedStyle(container) : null;
+  const computedPos = computed?.position || container.style.position;
+
+  // Restore position attribute on any previous host container that is no longer targeted
+  doc.querySelectorAll<HTMLElement>(`[${COMPOSER_SHIELD_HOST_POS_ATTR}="1"]`).forEach((prev) => {
+    if (prev !== container) {
+      prev.removeAttribute(COMPOSER_SHIELD_HOST_POS_ATTR);
+      prev.style.position = '';
+    }
+  });
+
+  if (!computedPos || computedPos === 'static') {
+    container.style.position = 'relative';
+    container.setAttribute(COMPOSER_SHIELD_HOST_POS_ATTR, '1');
+  }
+
+  const radius = computed?.borderRadius;
+  if (radius && radius !== '0px' && radius !== 'normal') {
+    hostEl.style.setProperty('--aispp-shield-radius', radius);
+  } else {
+    hostEl.style.removeProperty('--aispp-shield-radius');
+  }
+
+  hostEl.setAttribute(COMPOSER_SHIELD_ATTR, '1');
+  hostEl.setAttribute('data-aispp-root', '1');
+  hostEl.style.position = 'absolute';
+  hostEl.style.inset = '0';
+  hostEl.style.zIndex = '40';
+  hostEl.style.display = 'flex';
+  hostEl.style.alignItems = 'center';
+  hostEl.style.justifyContent = 'center';
+  hostEl.style.pointerEvents = 'auto';
+  hostEl.style.boxSizing = 'border-box';
+
+  doc.querySelectorAll(`[${COMPOSER_SHIELD_ATTR}="1"]`).forEach((el) => {
+    if (el !== hostEl) el.remove();
+  });
+
+  if (hostEl.parentElement !== container) {
+    container.appendChild(hostEl);
+  }
+
+  const activeEl = doc.activeElement;
+  if (
+    activeEl instanceof HTMLElement &&
+    container.contains(activeEl) &&
+    activeEl !== hostEl &&
+    !hostEl.contains(activeEl)
+  ) {
+    try {
+      activeEl.blur();
+    } catch {}
+  }
+
+  return true;
+}
+
+/**
+ * Cleanly removes any mounted composer shield host and restores temporary positioning styles.
+ */
+export function unmountComposerShield(doc: Document = document): void {
+  doc.querySelectorAll(`[${COMPOSER_SHIELD_ATTR}="1"]`).forEach((el) => {
+    el.remove();
+  });
+  doc.querySelectorAll<HTMLElement>(`[${COMPOSER_SHIELD_HOST_POS_ATTR}="1"]`).forEach((el) => {
+    el.removeAttribute(COMPOSER_SHIELD_HOST_POS_ATTR);
+    el.style.position = '';
+  });
+}
+
+/**
+ * Mounts an inline Shadow DOM divider pill immediately after 1-based turn `#afterTurnNumber`
+ * inside the chat stream. Tagged with `data-aispp-root="1"` so turn counting and extraction
+ * always ignore it. Idempotent across repeated calls.
+ */
+export function mountChatTurnDivider(
+  doc: Document,
+  afterTurnNumber: number,
+  hostEl: HTMLElement
+): boolean {
+  if (!Number.isInteger(afterTurnNumber) || afterTurnNumber < 1) {
+    unmountChatTurnDivider(doc);
+    return false;
+  }
+
+  const turns = collectChatTurnElements(doc);
+  if (afterTurnNumber > turns.length) {
+    unmountChatTurnDivider(doc);
+    return false;
+  }
+
+  const targetTurn = turns[afterTurnNumber - 1];
+  const parent = targetTurn?.parentElement;
+  if (!targetTurn || !parent) {
+    unmountChatTurnDivider(doc);
+    return false;
+  }
+
+  hostEl.setAttribute(CHAT_TURN_DIVIDER_ATTR, '1');
+  hostEl.setAttribute('data-aispp-root', '1');
+  hostEl.style.display = 'block';
+  hostEl.style.width = '100%';
+  hostEl.style.boxSizing = 'border-box';
+
+  doc.querySelectorAll(`[${CHAT_TURN_DIVIDER_ATTR}="1"]`).forEach((el) => {
+    if (el !== hostEl) el.remove();
+  });
+
+  if (hostEl.parentElement === parent && hostEl.previousSibling === targetTurn) {
+    return true;
+  }
+
+  parent.insertBefore(hostEl, targetTurn.nextSibling);
+  return true;
+}
+
+/**
+ * Cleanly removes any mounted in-chat turn checkpoint divider from the document.
+ */
+export function unmountChatTurnDivider(doc: Document = document): void {
+  doc.querySelectorAll(`[${CHAT_TURN_DIVIDER_ATTR}="1"]`).forEach((el) => {
     el.remove();
   });
 }

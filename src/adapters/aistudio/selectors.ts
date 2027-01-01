@@ -1006,27 +1006,31 @@ function filterOutermost(elements: Element[]): Element[] {
   return elements.filter((el) => !elements.some((other) => other !== el && other.contains(el)));
 }
 
-export function getChatTurnCount(root: Document = document): number {
-  const msTurns = Array.from(root.querySelectorAll('ms-chat-turn')).filter(
+export function collectChatTurnElements(root: Document = document): HTMLElement[] {
+  const msTurns = Array.from(root.querySelectorAll<HTMLElement>('ms-chat-turn')).filter(
     (t) => !isOwnUiNode(t)
   );
   if (msTurns.length > 0) {
-    return filterOutermost(msTurns).length;
+    return filterOutermost(msTurns) as HTMLElement[];
   }
 
   const roleTurns = Array.from(
-    root.querySelectorAll('[data-turn-role="User"], [data-turn-role="Model"]')
+    root.querySelectorAll<HTMLElement>('[data-turn-role="User"], [data-turn-role="Model"]')
   ).filter((t) => !isOwnUiNode(t));
   if (roleTurns.length > 0) {
-    return filterOutermost(roleTurns).length;
+    return filterOutermost(roleTurns) as HTMLElement[];
   }
 
   const containerTurns = Array.from(
-    root.querySelectorAll(
+    root.querySelectorAll<HTMLElement>(
       '.chat-turn-container.user, .chat-turn-container.model, .user-prompt-container, .model-prompt-container'
     )
   ).filter((t) => !isOwnUiNode(t));
-  return filterOutermost(containerTurns).length;
+  return filterOutermost(containerTurns) as HTMLElement[];
+}
+
+export function getChatTurnCount(root: Document = document): number {
+  return collectChatTurnElements(root).length;
 }
 
 export function getUnsentPromptText(root: Document = document): string {

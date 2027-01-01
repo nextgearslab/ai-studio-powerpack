@@ -29,6 +29,7 @@ export {
   scrollToTurnIndex,
 } from './transcript';
 export {
+  collectChatTurnElements,
   countTurnActionButtons,
   findModelCarouselRows,
   findModelDrawerSearchInput,
@@ -106,6 +107,9 @@ export {
 } from './extraction';
 export {
   CHAT_TOP_BANNER_ATTR,
+  CHAT_TURN_DIVIDER_ATTR,
+  COMPOSER_SHIELD_ATTR,
+  COMPOSER_SHIELD_HOST_POS_ATTR,
   WIDE_CHAT_ATTR,
   WIDE_CHAT_CODE_SELECTORS,
   WIDE_CHAT_PROSE_SELECTORS,
@@ -113,9 +117,14 @@ export {
   applyZenModeTargets,
   clearWideChatContainers,
   clearZenModeTargets,
+  findPromptComposerContainer,
   mountChatTopBanner,
+  mountChatTurnDivider,
+  mountComposerShield,
   tagWideChatContainers,
   unmountChatTopBanner,
+  unmountChatTurnDivider,
+  unmountComposerShield,
   type WideChatRole,
 } from './layout';
 export {

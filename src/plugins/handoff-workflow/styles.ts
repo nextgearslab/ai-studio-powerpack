@@ -2562,6 +2562,41 @@ dialog.aispp-ext-dialog[open] {
   line-height: 1.45;
 }
 
+.aispp-ext-checkpoint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(253, 214, 99, 0.09);
+  border: 1px solid rgba(253, 214, 99, 0.34);
+  font-size: 11.5px;
+  color: #fde49b;
+}
+
+.aispp-ext-checkpoint-row[hidden] {
+  display: none;
+}
+
+.aispp-ext-checkpoint-text {
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.aispp-ext-checkpoint-btn {
+  padding: 3px 8px;
+  font-size: 11px;
+  border-color: rgba(253, 214, 99, 0.5);
+  background: rgba(253, 214, 99, 0.16);
+  color: #fef3c7;
+}
+
+.aispp-ext-checkpoint-btn:hover {
+  background: rgba(253, 214, 99, 0.28);
+}
+
 .aispp-ext-field-error,
 .aispp-ext-form-error {
   font-size: 11.5px;

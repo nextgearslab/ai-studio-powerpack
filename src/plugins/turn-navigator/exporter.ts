@@ -1,11 +1,17 @@
 import type { TranscriptTurn } from '../../adapters/aistudio/types';
 
+export interface ExportMovedCheckpoint {
+  movedAtTurnCount: number;
+  accountLabel?: string;
+}
+
 export interface ExportOptions {
   includeThoughts: boolean;
   includeTimestamps: boolean;
   title?: string;
   model?: string;
   exportedAt?: Date;
+  movedCheckpoint?: ExportMovedCheckpoint;
 }
 
 const WINDOWS_RESERVED_NAMES = new Set([
@@ -88,10 +94,30 @@ export function formatChatAsMarkdown(
   }
   metaParts.push(turnCountLabel);
 
-  const sections: string[] = [
-    `# ${title}`,
-    `> ${metaParts.join(' · ')}`,
-  ];
+  const metaLines: string[] = [`> ${metaParts.join(' · ')}`];
+  if (
+    opts.movedCheckpoint &&
+    Number.isInteger(opts.movedCheckpoint.movedAtTurnCount) &&
+    opts.movedCheckpoint.movedAtTurnCount > 0 &&
+    turns.length > 0
+  ) {
+    const firstTurnNum =
+      Number.isInteger(turns[0].index) && turns[0].index >= 0 ? turns[0].index + 1 : 1;
+    const lastTurn = turns[turns.length - 1];
+    const lastTurnNum =
+      Number.isInteger(lastTurn.index) && lastTurn.index >= 0
+        ? lastTurn.index + 1
+        : turns.length;
+    const rangeLabel =
+      firstTurnNum === lastTurnNum
+        ? `Turn ${firstTurnNum}`
+        : `Turns ${firstTurnNum}–${lastTurnNum}`;
+    metaLines.push(
+      `> ${rangeLabel} (added after move checkpoint at turn ${opts.movedCheckpoint.movedAtTurnCount})`
+    );
+  }
+
+  const sections: string[] = [`# ${title}`, metaLines.join('\n')];
 
   if (turns.length === 0) {
     sections.push('_No turns found in this conversation._');

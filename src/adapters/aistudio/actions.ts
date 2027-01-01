@@ -10,8 +10,12 @@ import {
   clearWideChatContainers,
   clearZenModeTargets,
   mountChatTopBanner,
+  mountChatTurnDivider,
+  mountComposerShield,
   tagWideChatContainers,
   unmountChatTopBanner,
+  unmountChatTurnDivider,
+  unmountComposerShield,
 } from './layout';
 import {
   clearLibraryRowEnhancements,
@@ -3434,6 +3438,10 @@ export const aistudioActions: AiStudioActions = {
   clearZenModeTargets,
   mountChatTopBanner,
   unmountChatTopBanner,
+  mountComposerShield,
+  unmountComposerShield,
+  mountChatTurnDivider,
+  unmountChatTurnDivider,
   mountLibraryToolbar,
   unmountLibraryToolbar,
   openLibraryRow,

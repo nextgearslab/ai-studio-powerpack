@@ -18,6 +18,8 @@ export interface ExternalContinuation {
   accountLabel: string;
   direction: ExternalDirection;
   note?: string;
+  /** Total turns in the chat when marked `moved_out` (1-based last turn before move -> new turns start at `movedAtTurnCount + 1`). */
+  movedAtTurnCount?: number;
   updatedAt: number;
 }
 
@@ -42,6 +44,7 @@ export interface SetExternalLinkInput {
   accountLabel: string;
   direction?: ExternalDirection;
   note?: string;
+  movedAtTurnCount?: number | null;
   updatedAt?: number;
 }
 
@@ -127,6 +130,12 @@ export function normalizeExternalDirection(raw: unknown): ExternalDirection {
   return raw === 'continued_from' ? 'continued_from' : 'moved_out';
 }
 
+export function normalizeMovedAtTurnCount(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  const floored = Math.floor(raw);
+  return floored > 0 ? floored : undefined;
+}
+
 /**
  * Validates and normalizes an external continuation URL.
  * Strictly accepts only well-formed `https://` or `http://` URLs with a non-empty host.
@@ -196,6 +205,10 @@ export function normalizeExternalLinksStore(raw: unknown): ExternalLinksStore {
 
       const direction = normalizeExternalDirection(rec.direction);
       const note = normalizeExternalNote(rec.note);
+      const movedAtTurnCount =
+        direction === 'moved_out'
+          ? normalizeMovedAtTurnCount(rec.movedAtTurnCount)
+          : undefined;
       const updatedAt =
         typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) && rec.updatedAt > 0
           ? rec.updatedAt
@@ -207,6 +220,7 @@ export function normalizeExternalLinksStore(raw: unknown): ExternalLinksStore {
         accountLabel,
         direction,
         ...(note ? { note } : {}),
+        ...(movedAtTurnCount ? { movedAtTurnCount } : {}),
         updatedAt,
       };
     }
@@ -256,6 +270,15 @@ export function setExternalLink(
 
   const direction = normalizeExternalDirection(input.direction);
   const note = normalizeExternalNote(input.note);
+  const existing = Object.prototype.hasOwnProperty.call(safeStore.links, promptId)
+    ? safeStore.links[promptId]
+    : undefined;
+  const movedAtTurnCount =
+    direction === 'moved_out'
+      ? input.movedAtTurnCount !== undefined
+        ? normalizeMovedAtTurnCount(input.movedAtTurnCount)
+        : existing?.movedAtTurnCount
+      : undefined;
   const updatedAt =
     typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt) && input.updatedAt > 0
       ? input.updatedAt
@@ -267,6 +290,7 @@ export function setExternalLink(
     accountLabel,
     direction,
     ...(note ? { note } : {}),
+    ...(movedAtTurnCount ? { movedAtTurnCount } : {}),
     updatedAt,
   };
 
@@ -279,6 +303,62 @@ export function setExternalLink(
       safeStore.savedLabels
     ),
     entry,
+  };
+}
+
+/**
+ * Updates `movedAtTurnCount` on an existing `moved_out` external continuation link
+ * without changing its URL, account label, or note.
+ */
+export function updateExternalLinkCheckpoint(
+  store: ExternalLinksStore,
+  promptId: string,
+  movedAtTurnCount: number,
+  updatedAt?: number
+): SetExternalLinkResult {
+  const safeStore = normalizeExternalLinksStore(store);
+  if (!isSafeKey(promptId)) {
+    return { store: safeStore, entry: null, error: 'Missing chat ID.' };
+  }
+  const id = promptId.trim();
+  const existing = getExternalLink(safeStore, id);
+  if (!existing) {
+    return { store: safeStore, entry: null, error: 'External link not found.' };
+  }
+  if (existing.direction !== 'moved_out') {
+    return {
+      store: safeStore,
+      entry: null,
+      error: 'Turn checkpoint is only supported for moved-out chats.',
+    };
+  }
+  const cleanCount = normalizeMovedAtTurnCount(movedAtTurnCount);
+  if (!cleanCount) {
+    return {
+      store: safeStore,
+      entry: null,
+      error: 'Turn checkpoint must be a positive turn count.',
+    };
+  }
+
+  const nextEntry: ExternalContinuation = {
+    ...existing,
+    movedAtTurnCount: cleanCount,
+    updatedAt:
+      typeof updatedAt === 'number' && Number.isFinite(updatedAt) && updatedAt > 0
+        ? updatedAt
+        : Date.now(),
+  };
+
+  return {
+    store: buildStore(
+      {
+        ...safeStore.links,
+        [id]: nextEntry,
+      },
+      safeStore.savedLabels
+    ),
+    entry: nextEntry,
   };
 }
 

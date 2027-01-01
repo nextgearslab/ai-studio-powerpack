@@ -1,12 +1,21 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CHAT_TOP_BANNER_ATTR,
+  CHAT_TURN_DIVIDER_ATTR,
+  COMPOSER_SHIELD_ATTR,
+  COMPOSER_SHIELD_HOST_POS_ATTR,
   LIBRARY_ROW_META_ATTR,
   clearLibraryRowEnhancements,
+  getChatTurnCount,
   getLibraryRows,
   mountChatTopBanner,
+  mountChatTurnDivider,
+  mountComposerShield,
+  readRenderedTurns,
   syncLibraryRowBadges,
   unmountChatTopBanner,
+  unmountChatTurnDivider,
+  unmountComposerShield,
 } from '../src/adapters/aistudio';
 import {
   SETTINGS_CATEGORY_ID,
@@ -29,18 +38,22 @@ import {
   getQuickLabelChips,
   loadExternalLinks,
   normalizeExternalLinksStore,
+  normalizeMovedAtTurnCount,
   removeCustomLabel,
   removeExternalLink,
   saveCustomLabel,
   saveExternalLinks,
   setExternalLink,
+  updateExternalLinkCheckpoint,
   validateExternalUrl,
   type ExternalLinksStorageLike,
   type ExternalLinksStore,
 } from '../src/plugins/handoff-workflow/external-links';
 import {
+  ExternalLinkComposerShield,
   ExternalLinkInChatBanner,
   ExternalLinkModal,
+  ExternalLinkTurnDivider,
 } from '../src/plugins/handoff-workflow/external-links-ui';
 import { organizeHistoryRows } from '../src/plugins/handoff-workflow/history-logic';
 import {
@@ -85,6 +98,8 @@ function createMemoryStorage(initial: Record<string, unknown> = {}): {
 afterEach(() => {
   clearLibraryRowEnhancements(document);
   unmountChatTopBanner(document);
+  unmountComposerShield(document);
+  unmountChatTurnDivider(document);
   document.body.innerHTML = '';
 });
 
@@ -704,5 +719,354 @@ describe('Backup & Port round-trip for External Continuation Links', () => {
     expect(applied.writtenKeys).toBe(1);
     expect(map.get(extKey)).toEqual(extStore);
     storage.dispose();
+  });
+});
+
+describe('Turn checkpoint (movedAtTurnCount) persistence, normalization & updates', () => {
+  it('normalizes movedAtTurnCount, preserves backward compatibility when omitted, and strips on continued_from', () => {
+    expect(normalizeMovedAtTurnCount(45)).toBe(45);
+    expect(normalizeMovedAtTurnCount(45.9)).toBe(45);
+    expect(normalizeMovedAtTurnCount(0)).toBeUndefined();
+    expect(normalizeMovedAtTurnCount(-3)).toBeUndefined();
+    expect(normalizeMovedAtTurnCount(Number.NaN)).toBeUndefined();
+    expect(normalizeMovedAtTurnCount('45')).toBeUndefined();
+
+    const normalized = normalizeExternalLinksStore({
+      version: 1,
+      links: {
+        prompt_alpha_01: {
+          promptId: 'prompt_alpha_01',
+          targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_02',
+          accountLabel: 'Account B',
+          direction: 'moved_out',
+          movedAtTurnCount: 45,
+          updatedAt: 1700001000000,
+        },
+        prompt_alpha_legacy: {
+          promptId: 'prompt_alpha_legacy',
+          targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_03',
+          accountLabel: 'Free',
+          direction: 'moved_out',
+          updatedAt: 1700001000001,
+        },
+        prompt_alpha_continued: {
+          promptId: 'prompt_alpha_continued',
+          targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_04',
+          accountLabel: 'Pro',
+          direction: 'continued_from',
+          movedAtTurnCount: 12,
+          updatedAt: 1700001000002,
+        },
+      },
+    });
+
+    expect(normalized.links.prompt_alpha_01.movedAtTurnCount).toBe(45);
+    expect(normalized.links.prompt_alpha_legacy.movedAtTurnCount).toBeUndefined();
+    expect(normalized.links.prompt_alpha_continued.movedAtTurnCount).toBeUndefined();
+  });
+
+  it('preserves existing movedAtTurnCount on metadata edits and updates via updateExternalLinkCheckpoint', () => {
+    let store = setExternalLink(createEmptyExternalLinksStore(), {
+      promptId: 'prompt_alpha_01',
+      targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_02',
+      accountLabel: 'Account B',
+      direction: 'moved_out',
+      movedAtTurnCount: 45,
+      updatedAt: 1000,
+    }).store;
+
+    // Editing note/label without specifying movedAtTurnCount preserves checkpoint 45
+    const edited = setExternalLink(store, {
+      promptId: 'prompt_alpha_01',
+      targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_02',
+      accountLabel: 'Free',
+      direction: 'moved_out',
+      note: 'Updated note',
+      updatedAt: 2000,
+    });
+    expect(edited.entry?.movedAtTurnCount).toBe(45);
+    store = edited.store;
+
+    // Dedicated checkpoint update helper advances checkpoint cleanly
+    const bumped = updateExternalLinkCheckpoint(store, 'prompt_alpha_01', 48, 3000);
+    expect(bumped.error).toBeUndefined();
+    expect(bumped.entry?.movedAtTurnCount).toBe(48);
+    expect(bumped.entry?.accountLabel).toBe('Free');
+    expect(bumped.entry?.note).toBe('Updated note');
+    store = bumped.store;
+
+    // Rejects invalid turn counts and missing/continued_from entries
+    expect(updateExternalLinkCheckpoint(store, 'prompt_alpha_01', 0).error).toBeTruthy();
+    expect(updateExternalLinkCheckpoint(store, 'prompt_missing', 10).error).toBeTruthy();
+
+    const contStore = setExternalLink(store, {
+      promptId: 'prompt_alpha_02',
+      targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_01',
+      accountLabel: 'Pro',
+      direction: 'continued_from',
+      updatedAt: 4000,
+    }).store;
+    expect(updateExternalLinkCheckpoint(contStore, 'prompt_alpha_02', 10).error).toBeTruthy();
+  });
+
+  it('shows checkpoint & Update to current (#48) button in ExternalLinkModal when active chat has grown', async () => {
+    const store = setExternalLink(createEmptyExternalLinksStore(), {
+      promptId: 'prompt_alpha_01',
+      targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_02',
+      accountLabel: 'Account B',
+      direction: 'moved_out',
+      movedAtTurnCount: 45,
+      updatedAt: 1000,
+    }).store;
+
+    let mountedDlg: HTMLDialogElement | null = null;
+    const savedCalls: Array<{ movedAtTurnCount?: number }> = [];
+
+    const modal = new ExternalLinkModal({
+      getStore: () => store,
+      getCurrentChatInfo: () => ({ promptId: 'prompt_alpha_01', title: 'Project Alpha' }),
+      getCurrentTurnCount: () => 48,
+      onSave: async (entry) => {
+        savedCalls.push({ movedAtTurnCount: entry.movedAtTurnCount });
+        return { ok: true };
+      },
+      onRemove: async () => {},
+      mountDialog: (_id, dlg) => {
+        mountedDlg = dlg;
+        document.body.appendChild(dlg);
+      },
+      unmountDialog: () => {
+        mountedDlg?.remove();
+        mountedDlg = null;
+      },
+    });
+
+    modal.open();
+    const row = mountedDlg!.querySelector<HTMLElement>('.aispp-ext-checkpoint-row')!;
+    expect(row.hidden).toBe(false);
+    expect(row.textContent).toContain('Marked moved at turn #45');
+
+    const updateBtn = row.querySelector<HTMLButtonElement>('[data-action="update-checkpoint"]')!;
+    expect(updateBtn).not.toBeNull();
+    expect(updateBtn.textContent).toBe('Update to current (#48)');
+
+    updateBtn.click();
+    expect(row.textContent).toContain('Marked moved at turn #48');
+    expect(row.querySelector('[data-action="update-checkpoint"]')).toBeNull();
+
+    mountedDlg!.querySelector<HTMLButtonElement>('.aispp-btn-primary')!.click();
+    await Promise.resolve();
+    expect(savedCalls).toEqual([{ movedAtTurnCount: 48 }]);
+
+    modal.dispose();
+  });
+});
+
+describe('Blocking amber composer shield & inline turn checkpoint divider', () => {
+  it('mounts blocking amber composer shield ONLY on moved_out chats (not continued_from) with real <a href> and session unlock', async () => {
+    document.body.innerHTML = `
+      <main>
+        <ms-autoscroll-container>
+          <ms-chat-turn><div data-turn-role="User"><p>Turn 1</p></div></ms-chat-turn>
+        </ms-autoscroll-container>
+        <ms-prompt-box>
+          <textarea placeholder="Start typing a prompt"></textarea>
+        </ms-prompt-box>
+      </main>
+    `;
+
+    const promptBox = document.querySelector<HTMLElement>('ms-prompt-box')!;
+    let store = setExternalLink(createEmptyExternalLinksStore(), {
+      promptId: 'prompt_alpha_01',
+      targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_02',
+      accountLabel: 'Account B',
+      direction: 'moved_out',
+      movedAtTurnCount: 45,
+      updatedAt: 1000,
+    }).store;
+
+    const timers = new PluginDisposables();
+    const onCopyUrl = vi.fn(async () => true);
+    const onUnlock = vi.fn();
+    let activePromptId: string | null = 'prompt_alpha_01';
+
+    const shield = new ExternalLinkComposerShield({
+      getStore: () => store,
+      getCurrentPromptId: () => activePromptId,
+      isLightTheme: () => false,
+      mountShieldHost: (host) => mountComposerShield(document, host),
+      unmountShieldHost: () => unmountComposerShield(document),
+      onCopyUrl,
+      onUnlock,
+      timers,
+    });
+
+    shield.sync(false);
+
+    const host = document.querySelector<HTMLElement>(`[${COMPOSER_SHIELD_ATTR}="1"]`)!;
+    expect(host).not.toBeNull();
+    expect(host.parentElement).toBe(promptBox);
+    expect(promptBox.getAttribute(COMPOSER_SHIELD_HOST_POS_ATTR)).toBe('1');
+    expect(promptBox.style.position).toBe('relative');
+
+    const shadow = shield.getShadowRoot()!;
+    expect(shadow.textContent).toContain('↗ Chat moved to Account B');
+    expect(shadow.textContent).toContain('Marked at turn #45');
+
+    const anchor = shadow.querySelector<HTMLAnchorElement>('a.aispp-ext-shield-link')!;
+    expect(anchor).not.toBeNull();
+    expect(anchor.getAttribute('href')).toBe('https://aistudio.google.com/prompts/prompt_alpha_02');
+    expect(anchor.getAttribute('target')).toBe('_blank');
+    expect(anchor.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(anchor.getAttribute('title')).toContain('Open link as');
+
+    // Copy URL feedback
+    const copyBtn = shadow.querySelector<HTMLButtonElement>('[data-action="copy-url"]')!;
+    copyBtn.click();
+    await Promise.resolve();
+    expect(onCopyUrl).toHaveBeenCalledWith('https://aistudio.google.com/prompts/prompt_alpha_02');
+    expect(copyBtn.textContent).toBe('Copied ✓');
+
+    // Unlock dismisses composer shield for this tab session and restores container position
+    const unlockBtn = shadow.querySelector<HTMLButtonElement>('[data-action="unlock-composer"]')!;
+    unlockBtn.click();
+    expect(onUnlock).toHaveBeenCalledWith('prompt_alpha_01');
+    expect(shield.isDismissed('prompt_alpha_01')).toBe(true);
+    expect(document.querySelector(`[${COMPOSER_SHIELD_ATTR}="1"]`)).toBeNull();
+    expect(promptBox.getAttribute(COMPOSER_SHIELD_HOST_POS_ATTR)).toBeNull();
+    expect(promptBox.style.position).toBe('');
+
+    // Re-syncing while dismissed keeps it unlocked
+    shield.sync(false);
+    expect(document.querySelector(`[${COMPOSER_SHIELD_ATTR}="1"]`)).toBeNull();
+
+    // Switching to a continued_from chat MUST NOT mount the blocking shield
+    store = setExternalLink(store, {
+      promptId: 'prompt_alpha_02',
+      targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_01',
+      accountLabel: 'Free',
+      direction: 'continued_from',
+      updatedAt: 2000,
+    }).store;
+    activePromptId = 'prompt_alpha_02';
+    shield.sync(false);
+    expect(document.querySelector(`[${COMPOSER_SHIELD_ATTR}="1"]`)).toBeNull();
+
+    // Clearing dismissal on prompt_alpha_01 re-mounts cleanly, then dispose tears down
+    activePromptId = 'prompt_alpha_01';
+    shield.clearDismissal('prompt_alpha_01');
+    shield.sync(false);
+    expect(document.querySelector(`[${COMPOSER_SHIELD_ATTR}="1"]`)).not.toBeNull();
+
+    shield.dispose();
+    timers.disposeAll();
+    expect(document.querySelector(`[${COMPOSER_SHIELD_ATTR}="1"]`)).toBeNull();
+  });
+
+  it('renders inline turn checkpoint divider right after turn #movedAtTurnCount without affecting turn counting or extraction', () => {
+    document.body.innerHTML = `
+      <main>
+        <ms-autoscroll-container>
+          <ms-chat-turn><div data-turn-role="User"><ms-text-chunk><p>Turn 1</p></ms-text-chunk></div></ms-chat-turn>
+          <ms-chat-turn><div data-turn-role="Model"><ms-text-chunk><p>Turn 2</p></ms-text-chunk></div></ms-chat-turn>
+          <ms-chat-turn><div data-turn-role="User"><ms-text-chunk><p>Turn 3</p></ms-text-chunk></div></ms-chat-turn>
+        </ms-autoscroll-container>
+      </main>
+    `;
+
+    const store = setExternalLink(createEmptyExternalLinksStore(), {
+      promptId: 'prompt_alpha_01',
+      targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_02',
+      accountLabel: 'Account B',
+      direction: 'moved_out',
+      movedAtTurnCount: 2,
+      updatedAt: 1000,
+    }).store;
+
+    const timers = new PluginDisposables();
+    const divider = new ExternalLinkTurnDivider({
+      getStore: () => store,
+      getCurrentPromptId: () => 'prompt_alpha_01',
+      isLightTheme: () => false,
+      mountDividerHost: (afterTurn, host) => mountChatTurnDivider(document, afterTurn, host),
+      unmountDividerHost: () => unmountChatTurnDivider(document),
+      timers,
+    });
+
+    divider.sync(false);
+    // Idempotent second sync should keep single divider in exact slot
+    divider.sync(false);
+
+    const dividers = document.querySelectorAll<HTMLElement>(`[${CHAT_TURN_DIVIDER_ATTR}="1"]`);
+    expect(dividers).toHaveLength(1);
+    const turns = Array.from(document.querySelectorAll('ms-chat-turn'));
+    expect(turns[1].nextElementSibling).toBe(dividers[0]);
+    expect(dividers[0].nextElementSibling).toBe(turns[2]);
+    expect(divider.getShadowRoot()!.textContent).toContain('↗ Moved to Account B (turn #2)');
+
+    // Never interferes with turn counting or transcript extraction
+    expect(getChatTurnCount(document)).toBe(3);
+    expect(readRenderedTurns(document)).toHaveLength(3);
+
+    divider.dispose();
+    timers.disposeAll();
+    expect(document.querySelector(`[${CHAT_TURN_DIVIDER_ATTR}="1"]`)).toBeNull();
+  });
+
+  it('shows Update checkpoint and Re-lock controls in slim top banner when chat grows and composer is unlocked', async () => {
+    document.body.innerHTML = `
+      <main>
+        <ms-prompt-header><h1>Project Alpha</h1></ms-prompt-header>
+        <div class="chat-body">
+          <ms-autoscroll-container><ms-chat-turn>Hello</ms-chat-turn></ms-autoscroll-container>
+        </div>
+      </main>
+    `;
+
+    const store = setExternalLink(createEmptyExternalLinksStore(), {
+      promptId: 'prompt_alpha_01',
+      targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_02',
+      accountLabel: 'Free',
+      direction: 'moved_out',
+      movedAtTurnCount: 45,
+      updatedAt: 1000,
+    }).store;
+
+    const timers = new PluginDisposables();
+    const onRelockComposer = vi.fn();
+    const onUpdateCheckpoint = vi.fn();
+
+    const banner = new ExternalLinkInChatBanner({
+      getStore: () => store,
+      getCurrentPromptId: () => 'prompt_alpha_01',
+      getCurrentTurnCount: () => 48,
+      isComposerUnlocked: () => true,
+      onRelockComposer,
+      onUpdateCheckpoint,
+      isLightTheme: () => false,
+      mountBannerHost: (host) => mountChatTopBanner(document, host),
+      unmountBannerHost: () => unmountChatTopBanner(document),
+      onCopyUrl: async () => true,
+      onEdit: () => {},
+      timers,
+    });
+
+    banner.sync(false);
+    const shadow = banner.getShadowRoot()!;
+    expect(shadow.textContent).toContain('Turn #45');
+
+    const updateBtn = shadow.querySelector<HTMLButtonElement>('[data-action="update-checkpoint"]')!;
+    expect(updateBtn).not.toBeNull();
+    expect(updateBtn.textContent).toBe('Update checkpoint (#48)');
+    updateBtn.click();
+    expect(onUpdateCheckpoint).toHaveBeenCalledWith('prompt_alpha_01', 48);
+
+    const relockBtn = shadow.querySelector<HTMLButtonElement>('[data-action="relock-composer"]')!;
+    expect(relockBtn).not.toBeNull();
+    relockBtn.click();
+    expect(onRelockComposer).toHaveBeenCalledWith('prompt_alpha_01');
+
+    banner.dispose();
+    timers.disposeAll();
   });
 });

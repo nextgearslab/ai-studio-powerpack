@@ -232,6 +232,19 @@ dialog.aispp-tn-dialog[open] {
   cursor: pointer;
 }
 
+.aispp-tn-check-label[hidden] {
+  display: none;
+}
+
+.aispp-tn-check-label.is-moved-only {
+  color: #fdd663;
+  font-weight: 600;
+}
+
+.aispp-tn-check-label.is-moved-only input {
+  accent-color: #fdd663;
+}
+
 .aispp-tn-export-btns {
   display: flex;
   align-items: center;
@@ -513,6 +526,34 @@ dialog.aispp-tn-dialog[open] {
   color: var(--aispp-muted);
 }
 
+.aispp-tn-moved-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 2px;
+  user-select: none;
+}
+
+.aispp-tn-moved-divider-line {
+  flex: 1 1 auto;
+  height: 1px;
+  background: rgba(253, 214, 99, 0.36);
+}
+
+.aispp-tn-moved-divider-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(253, 214, 99, 0.14);
+  border: 1px solid rgba(253, 214, 99, 0.48);
+  color: #fdd663;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 .aispp-tn-empty {
   padding: 28px 14px;
   text-align: center;
@@ -597,10 +638,21 @@ export interface IndexActionResult {
   totalTurns: number;
 }
 
+export interface MovedChatCheckpointInfo {
+  accountLabel: string;
+  movedAtTurnCount: number;
+}
+
+export interface TurnExportRequestOptions
+  extends Pick<ExportOptions, 'includeThoughts' | 'includeTimestamps'> {
+  onlyAfterMoved?: boolean;
+}
+
 export interface TurnNavigatorUiOptions {
   readTurns: () => TranscriptTurn[];
   getCacheStatus: () => CacheStatusSummary;
   getIndexStatus: () => IndexStatusSummary;
+  getMovedCheckpoint?: () => MovedChatCheckpointInfo | null;
   runIndex: (
     onProgress: (progress: IndexProgressInfo) => void,
     signal: AbortSignal
@@ -609,7 +661,7 @@ export interface TurnNavigatorUiOptions {
   copyTurnText: (turn: TranscriptTurn) => Promise<void>;
   runExport: (
     mode: 'download' | 'copy' | 'rescan',
-    opts: Pick<ExportOptions, 'includeThoughts' | 'includeTimestamps'>,
+    opts: TurnExportRequestOptions,
     onProgress: (progress: ExportProgressInfo) => void,
     signal: AbortSignal
   ) => Promise<ExportActionResult>;
@@ -657,6 +709,9 @@ export class TurnNavigatorDialog {
   private readonly exportPanelEl: HTMLDivElement;
   private readonly includeThoughtsEl: HTMLInputElement;
   private readonly includeTimestampsEl: HTMLInputElement;
+  private readonly onlyAfterMovedEl: HTMLInputElement;
+  private readonly onlyAfterMovedTextEl: HTMLSpanElement;
+  private readonly onlyAfterMovedLabelEl: HTMLLabelElement;
   private readonly downloadBtn: HTMLButtonElement;
   private readonly copyMdBtn: HTMLButtonElement;
   private readonly cacheRowEl: HTMLDivElement;
@@ -669,6 +724,9 @@ export class TurnNavigatorDialog {
 
   private allTurns: TranscriptTurn[] = [];
   private filteredResults: TurnSearchResult[] = [];
+  private movedCheckpoint: MovedChatCheckpointInfo | null = null;
+  private lastCheckpointKey = '';
+  private userToggledOnlyAfterMoved = false;
   private indexStatus: IndexStatusSummary = {
     totalTurns: 0,
     indexedCount: 0,
@@ -792,6 +850,26 @@ export class TurnNavigatorDialog {
       },
     });
 
+    this.onlyAfterMovedEl = h('input', {
+      type: 'checkbox',
+      checked: false,
+      dataset: { aisppTnOption: 'only-after-moved' },
+      onChange: () => {
+        this.userToggledOnlyAfterMoved = true;
+      },
+    });
+    this.onlyAfterMovedTextEl = h('span', {}, 'Only after moved');
+    this.onlyAfterMovedLabelEl = h(
+      'label',
+      {
+        className: 'aispp-tn-check-label is-moved-only',
+        hidden: true,
+        title: 'Export only turns added after the move checkpoint',
+      },
+      this.onlyAfterMovedEl,
+      this.onlyAfterMovedTextEl
+    );
+
     this.downloadBtn = h(
       'button',
       {
@@ -870,7 +948,8 @@ export class TurnNavigatorDialog {
           { className: 'aispp-tn-check-label' },
           this.includeTimestampsEl,
           'Include Timestamps'
-        )
+        ),
+        this.onlyAfterMovedLabelEl
       ),
       h('div', { className: 'aispp-tn-export-btns' }, this.downloadBtn, this.copyMdBtn),
       this.cacheRowEl,
@@ -968,6 +1047,8 @@ export class TurnNavigatorDialog {
     const defaults = this.opts.getExportDefaults();
     this.includeThoughtsEl.checked = defaults.includeThoughts;
     this.includeTimestampsEl.checked = defaults.includeTimestamps;
+    this.lastCheckpointKey = '';
+    this.userToggledOnlyAfterMoved = false;
 
     this.setExportExpanded(Boolean(opts.expandExport));
     this.searchInputEl.value = '';
@@ -1010,9 +1091,38 @@ export class TurnNavigatorDialog {
     this.allTurns = this.opts.readTurns();
     const n = this.allTurns.length;
     this.countBadgeEl.textContent = `${n} ${n === 1 ? 'turn' : 'turns'}`;
+    this.syncMovedCheckpointControl();
     this.syncCacheStatus();
     this.syncIndexBar();
     this.applyFilter();
+  }
+
+  private syncMovedCheckpointControl(): void {
+    const cp = this.opts.getMovedCheckpoint?.() ?? null;
+    this.movedCheckpoint =
+      cp && Number.isInteger(cp.movedAtTurnCount) && cp.movedAtTurnCount > 0 ? cp : null;
+
+    const totalTurns = this.allTurns.length;
+    const newTurnCount = this.movedCheckpoint
+      ? Math.max(0, totalTurns - this.movedCheckpoint.movedAtTurnCount)
+      : 0;
+
+    if (this.movedCheckpoint && newTurnCount > 0) {
+      const key = `${this.movedCheckpoint.movedAtTurnCount}|${this.movedCheckpoint.accountLabel}`;
+      this.onlyAfterMovedLabelEl.hidden = false;
+      this.onlyAfterMovedTextEl.textContent = `Only after moved (+${newTurnCount})`;
+      if (!this.userToggledOnlyAfterMoved || this.lastCheckpointKey !== key) {
+        this.onlyAfterMovedEl.checked = true;
+        this.lastCheckpointKey = key;
+        this.userToggledOnlyAfterMoved = false;
+      }
+      return;
+    }
+
+    this.onlyAfterMovedLabelEl.hidden = true;
+    this.onlyAfterMovedEl.checked = false;
+    this.lastCheckpointKey = '';
+    this.userToggledOnlyAfterMoved = false;
   }
 
   syncCacheStatus(): void {
@@ -1257,8 +1367,45 @@ export class TurnNavigatorDialog {
       );
     } else {
       const frag = document.createDocumentFragment();
+      const cp = this.movedCheckpoint;
+      const createMovedDivider = (info: MovedChatCheckpointInfo): HTMLElement =>
+        h(
+          'div',
+          {
+            className: 'aispp-tn-moved-divider',
+            role: 'separator',
+            'aria-label': `Marked moved to ${info.accountLabel} at turn #${info.movedAtTurnCount}`,
+            dataset: { movedAtTurn: String(info.movedAtTurnCount) },
+          },
+          h('span', { className: 'aispp-tn-moved-divider-line', 'aria-hidden': 'true' }),
+          h(
+            'span',
+            { className: 'aispp-tn-moved-divider-pill' },
+            `↗ Marked moved to ${info.accountLabel}`
+          ),
+          h('span', { className: 'aispp-tn-moved-divider-line', 'aria-hidden': 'true' })
+        );
+
+      const hasFilteredBeforeAndAfter =
+        Boolean(cp) &&
+        rawQuery.length > 0 &&
+        this.filteredResults.some((r) => r.turn.index < cp!.movedAtTurnCount) &&
+        this.filteredResults.some((r) => r.turn.index >= cp!.movedAtTurnCount);
+      let insertedFilteredDivider = false;
+
       this.filteredResults.forEach((result, listIdx) => {
         const turn = result.turn;
+
+        if (
+          hasFilteredBeforeAndAfter &&
+          !insertedFilteredDivider &&
+          cp &&
+          turn.index >= cp.movedAtTurnCount
+        ) {
+          frag.appendChild(createMovedDivider(cp));
+          insertedFilteredDivider = true;
+        }
+
         const isActive = listIdx === this.activeIndex;
         const roleText = turn.role === 'user' ? 'You' : 'Model';
         const roleClass =
@@ -1349,6 +1496,10 @@ export class TurnNavigatorDialog {
         );
 
         frag.appendChild(card);
+
+        if (cp && !rawQuery && turn.index === cp.movedAtTurnCount - 1) {
+          frag.appendChild(createMovedDivider(cp));
+        }
       });
       this.listEl.appendChild(frag);
     }
@@ -1485,6 +1636,7 @@ export class TurnNavigatorDialog {
         {
           includeThoughts: this.includeThoughtsEl.checked,
           includeTimestamps: this.includeTimestampsEl.checked,
+          onlyAfterMoved: !this.onlyAfterMovedLabelEl.hidden && this.onlyAfterMovedEl.checked,
         },
         (progress) => {
           if (progress.pendingTotal > 0) {

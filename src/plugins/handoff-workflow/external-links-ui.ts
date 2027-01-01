@@ -122,6 +122,20 @@ const IN_CHAT_BANNER_SHADOW_CSS = `
   flex-shrink: 0;
 }
 
+.aispp-ext-banner-checkpoint {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--eb-btn-border);
+  color: var(--eb-muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .aispp-ext-banner-note {
   min-width: 0;
   overflow: hidden;
@@ -204,6 +218,17 @@ const IN_CHAT_BANNER_SHADOW_CSS = `
   background: var(--eb-btn-hover);
 }
 
+.aispp-ext-banner-btn.is-accent {
+  border-color: var(--eb-pill-border);
+  background: var(--eb-pill-bg);
+  color: var(--eb-accent);
+  font-weight: 600;
+}
+
+.aispp-ext-banner-btn.is-accent:hover {
+  background: var(--eb-link-hover);
+}
+
 .aispp-ext-banner-btn.is-copied {
   color: #81c995;
   border-color: rgba(129, 201, 149, 0.5);
@@ -238,6 +263,242 @@ const IN_CHAT_BANNER_SHADOW_CSS = `
 }
 `;
 
+const IN_CHAT_COMPOSER_SHIELD_SHADOW_CSS = `
+:host {
+  all: initial;
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  pointer-events: auto;
+  font-family: 'Google Sans', Roboto, system-ui, -apple-system, sans-serif;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+.aispp-ext-shield {
+  color-scheme: dark;
+  --es-bg: rgba(42, 30, 11, 0.94);
+  --es-border: rgba(253, 214, 99, 0.62);
+  --es-accent: #fdd663;
+  --es-pill-bg: rgba(253, 214, 99, 0.16);
+  --es-pill-border: rgba(253, 214, 99, 0.5);
+  --es-text: #fef3c7;
+  --es-muted: rgba(254, 243, 199, 0.78);
+  --es-btn-bg: rgba(255, 255, 255, 0.08);
+  --es-btn-border: rgba(255, 255, 255, 0.2);
+  --es-btn-hover: rgba(255, 255, 255, 0.16);
+  --es-link-bg: rgba(253, 214, 99, 0.22);
+  --es-link-hover: rgba(253, 214, 99, 0.34);
+  width: 100%;
+  height: 100%;
+  min-height: 64px;
+  padding: 12px 16px;
+  border-radius: var(--aispp-shield-radius, 18px);
+  background: var(--es-bg);
+  backdrop-filter: blur(8px);
+  border: 1.5px solid var(--es-border);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.38);
+  color: var(--es-text);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.aispp-ext-shield[data-theme="light"] {
+  color-scheme: light;
+  --es-bg: rgba(254, 247, 224, 0.96);
+  --es-border: rgba(249, 171, 0, 0.65);
+  --es-accent: #9a5200;
+  --es-pill-bg: rgba(249, 171, 0, 0.16);
+  --es-pill-border: rgba(249, 171, 0, 0.5);
+  --es-text: #3c2a00;
+  --es-muted: #7a5800;
+  --es-btn-bg: rgba(60, 64, 67, 0.06);
+  --es-btn-border: rgba(60, 64, 67, 0.24);
+  --es-btn-hover: rgba(60, 64, 67, 0.13);
+  --es-link-bg: rgba(249, 171, 0, 0.22);
+  --es-link-hover: rgba(249, 171, 0, 0.34);
+  box-shadow: 0 8px 24px rgba(154, 82, 0, 0.14);
+}
+
+.aispp-ext-shield-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.aispp-ext-shield-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--es-accent);
+  line-height: 1.3;
+}
+
+.aispp-ext-shield-meta {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--es-pill-bg);
+  border: 1px solid var(--es-pill-border);
+  color: var(--es-text);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.aispp-ext-shield-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.aispp-ext-shield-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--es-pill-border);
+  background: var(--es-link-bg);
+  color: var(--es-accent);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.aispp-ext-shield-link:hover {
+  background: var(--es-link-hover);
+  text-decoration: underline;
+}
+
+.aispp-ext-shield-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--es-btn-border);
+  background: var(--es-btn-bg);
+  color: var(--es-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.aispp-ext-shield-btn:hover {
+  background: var(--es-btn-hover);
+}
+
+.aispp-ext-shield-btn.is-copied {
+  color: #81c995;
+  border-color: rgba(129, 201, 149, 0.55);
+}
+
+.aispp-ext-shield[data-theme="light"] .aispp-ext-shield-btn.is-copied {
+  color: #137333;
+  border-color: rgba(19, 115, 51, 0.45);
+}
+
+.aispp-ext-shield-btn.is-unlock {
+  color: var(--es-muted);
+}
+
+.aispp-ext-shield-btn.is-unlock:hover {
+  color: var(--es-text);
+}
+
+.aispp-ext-shield-link:focus-visible,
+.aispp-ext-shield-btn:focus-visible {
+  outline: 2px solid var(--es-accent);
+  outline-offset: 2px;
+}
+`;
+
+const IN_CHAT_TURN_DIVIDER_SHADOW_CSS = `
+:host {
+  all: initial;
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  font-family: 'Google Sans', Roboto, system-ui, -apple-system, sans-serif;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+.aispp-ext-turn-divider {
+  color-scheme: dark;
+  --ed-line: rgba(253, 214, 99, 0.34);
+  --ed-bg: rgba(45, 34, 15, 0.72);
+  --ed-border: rgba(253, 214, 99, 0.44);
+  --ed-text: #fdd663;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  max-width: 960px;
+  margin: 14px auto;
+  padding: 0 16px;
+  user-select: none;
+}
+
+.aispp-ext-turn-divider[data-theme="light"] {
+  color-scheme: light;
+  --ed-line: rgba(249, 171, 0, 0.42);
+  --ed-bg: rgba(254, 247, 224, 0.92);
+  --ed-border: rgba(249, 171, 0, 0.52);
+  --ed-text: #9a5200;
+}
+
+.aispp-ext-turn-divider-line {
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--ed-line);
+}
+
+.aispp-ext-turn-divider-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 11px;
+  border-radius: 999px;
+  background: var(--ed-bg);
+  border: 1px solid var(--ed-border);
+  color: var(--ed-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+`;
+
 export function formatExternalDirectionLabel(
   direction: ExternalDirection,
   accountLabel: string
@@ -259,12 +520,14 @@ export function formatExternalCompactBadge(
 export interface ExternalLinkModalCallbacks {
   getStore: () => ExternalLinksStore;
   getCurrentChatInfo: () => { promptId: string | null; title: string };
+  getCurrentTurnCount?: () => number;
   onSave: (entry: {
     promptId: string;
     targetUrl: string;
     accountLabel: string;
     direction: ExternalDirection;
     note?: string;
+    movedAtTurnCount?: number;
   }) => Promise<{ ok: boolean; error?: string }>;
   onRemove: (promptId: string) => Promise<void>;
   onRemoveCustomLabel?: (label: string) => Promise<void> | void;
@@ -285,10 +548,13 @@ export class ExternalLinkModal {
   private refreshChipsFn: (() => void) | null = null;
 
   private activePromptId: string | null = null;
+  private isActiveChat = false;
+  private liveTurnCount = 0;
   private direction: ExternalDirection = 'moved_out';
   private accountLabel = '';
   private targetUrl = '';
   private note = '';
+  private movedAtTurnCount: number | undefined = undefined;
   private hasExisting = false;
   private saving = false;
 
@@ -314,6 +580,9 @@ export class ExternalLinkModal {
     const title = target?.title ?? (promptId === fallback.promptId ? fallback.title : promptId ?? '');
 
     this.activePromptId = promptId;
+    this.isActiveChat = Boolean(promptId && promptId === fallback.promptId);
+    const rawTurns = this.isActiveChat ? (this.cb.getCurrentTurnCount?.() ?? 0) : 0;
+    this.liveTurnCount = Number.isFinite(rawTurns) && rawTurns > 0 ? Math.floor(rawTurns) : 0;
     this.saving = false;
 
     const existing = promptId ? getExternalLink(this.cb.getStore(), promptId) : null;
@@ -322,6 +591,8 @@ export class ExternalLinkModal {
     this.accountLabel = existing?.accountLabel ?? '';
     this.targetUrl = existing?.targetUrl ?? '';
     this.note = existing?.note ?? '';
+    this.movedAtTurnCount =
+      existing?.direction === 'moved_out' ? existing.movedAtTurnCount : undefined;
 
     if (this.titleEl) {
       this.titleEl.textContent = existing
@@ -506,12 +777,78 @@ export class ExternalLinkModal {
       '↙ Continued from another account'
     );
 
+    const checkpointRow = h('div', {
+      className: 'aispp-ext-checkpoint-row',
+      hidden: true,
+    });
+
+    const syncCheckpointRow = () => {
+      clearChildren(checkpointRow);
+      if (this.direction !== 'moved_out') {
+        checkpointRow.hidden = true;
+        return;
+      }
+
+      if (this.movedAtTurnCount && this.movedAtTurnCount > 0) {
+        checkpointRow.hidden = false;
+        checkpointRow.appendChild(
+          h(
+            'span',
+            { className: 'aispp-ext-checkpoint-text' },
+            `Marked moved at turn #${this.movedAtTurnCount}`
+          )
+        );
+        if (this.isActiveChat && this.liveTurnCount > this.movedAtTurnCount) {
+          checkpointRow.appendChild(
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'aispp-btn aispp-btn-sm aispp-ext-checkpoint-btn',
+                dataset: { action: 'update-checkpoint' },
+                onClick: () => {
+                  this.movedAtTurnCount = this.liveTurnCount;
+                  syncCheckpointRow();
+                },
+              },
+              `Update to current (#${this.liveTurnCount})`
+            )
+          );
+        }
+        return;
+      }
+
+      if (this.isActiveChat && this.liveTurnCount > 0) {
+        checkpointRow.hidden = false;
+        checkpointRow.appendChild(
+          h(
+            'span',
+            { className: 'aispp-ext-checkpoint-text' },
+            `Turn checkpoint will be set at turn #${this.liveTurnCount}`
+          )
+        );
+        return;
+      }
+
+      if (this.hasExisting) {
+        checkpointRow.hidden = false;
+        checkpointRow.appendChild(
+          h('span', { className: 'aispp-ext-checkpoint-text' }, 'No turn checkpoint set')
+        );
+        return;
+      }
+
+      checkpointRow.hidden = true;
+    };
+
     const syncDirButtons = () => {
       movedBtn.classList.toggle('is-active', this.direction === 'moved_out');
       movedBtn.setAttribute('aria-pressed', String(this.direction === 'moved_out'));
       continuedBtn.classList.toggle('is-active', this.direction === 'continued_from');
       continuedBtn.setAttribute('aria-pressed', String(this.direction === 'continued_from'));
+      syncCheckpointRow();
     };
+    syncCheckpointRow();
 
     const quickChipsRow = h('div', {
       className: 'aispp-ext-quick-chips',
@@ -728,12 +1065,18 @@ export class ExternalLinkModal {
       this.saving = true;
       saveBtn.disabled = true;
       try {
+        const resolvedCheckpoint =
+          this.direction === 'moved_out'
+            ? this.movedAtTurnCount ??
+              (this.isActiveChat && this.liveTurnCount > 0 ? this.liveTurnCount : undefined)
+            : undefined;
         const res = await this.cb.onSave({
           promptId,
           targetUrl: urlRes.url,
           accountLabel: cleanLabel,
           direction: this.direction,
           note: this.note,
+          ...(resolvedCheckpoint ? { movedAtTurnCount: resolvedCheckpoint } : {}),
         });
         if (!res.ok) {
           formErrorEl.textContent = res.error ?? 'Could not save external link.';
@@ -754,6 +1097,7 @@ export class ExternalLinkModal {
         h('span', { className: 'aispp-ext-field-label' }, 'Direction'),
         h('div', { className: 'aispp-ext-dir-group', role: 'group', 'aria-label': 'Continuation direction' }, movedBtn, continuedBtn)
       ),
+      checkpointRow,
       h(
         'div',
         { className: 'aispp-ext-field' },
@@ -826,6 +1170,10 @@ export class ExternalLinkModal {
 export interface InChatBannerCallbacks {
   getStore: () => ExternalLinksStore;
   getCurrentPromptId: () => string | null;
+  getCurrentTurnCount?: () => number;
+  isComposerUnlocked?: (promptId: string) => boolean;
+  onRelockComposer?: (promptId: string) => void;
+  onUpdateCheckpoint?: (promptId: string, turnCount: number) => Promise<void> | void;
   isLightTheme: () => boolean;
   mountBannerHost: (hostEl: HTMLElement) => boolean;
   unmountBannerHost: () => void;
@@ -874,9 +1222,14 @@ export class ExternalLinkInChatBanner {
     if (!this.hostEl || !this.shadow) return;
 
     const isLight = this.cb.isLightTheme();
-    const sig = `${entry.promptId}|${entry.direction}|${entry.accountLabel}|${entry.targetUrl}|${entry.note ?? ''}|${isLight ? 1 : 0}`;
+    const rawTurns = this.cb.getCurrentTurnCount?.() ?? 0;
+    const currentTurnCount =
+      Number.isFinite(rawTurns) && rawTurns > 0 ? Math.floor(rawTurns) : 0;
+    const composerUnlocked =
+      entry.direction === 'moved_out' && Boolean(this.cb.isComposerUnlocked?.(entry.promptId));
+    const sig = `${entry.promptId}|${entry.direction}|${entry.accountLabel}|${entry.targetUrl}|${entry.note ?? ''}|${entry.movedAtTurnCount ?? 0}|${currentTurnCount}|${composerUnlocked ? 1 : 0}|${isLight ? 1 : 0}`;
     if (this.lastRenderedSig !== sig) {
-      this.renderBanner(entry, isLight);
+      this.renderBanner(entry, isLight, currentTurnCount, composerUnlocked);
       this.lastRenderedSig = sig;
     }
 
@@ -923,7 +1276,12 @@ export class ExternalLinkInChatBanner {
     this.shadow = shadow;
   }
 
-  private renderBanner(entry: ExternalContinuation, isLight: boolean): void {
+  private renderBanner(
+    entry: ExternalContinuation,
+    isLight: boolean,
+    currentTurnCount: number,
+    composerUnlocked: boolean
+  ): void {
     if (!this.shadow) return;
 
     // Remove previous banner node(s), preserving the <style> element
@@ -973,6 +1331,49 @@ export class ExternalLinkInChatBanner {
       'Open link ↗'
     );
 
+    const canUpdateCheckpoint =
+      !isContinued &&
+      Boolean(this.cb.onUpdateCheckpoint) &&
+      currentTurnCount > 0 &&
+      (entry.movedAtTurnCount === undefined || currentTurnCount > entry.movedAtTurnCount);
+
+    const checkpointBtn = canUpdateCheckpoint
+      ? h(
+          'button',
+          {
+            type: 'button',
+            className: 'aispp-ext-banner-btn is-accent',
+            dataset: { action: 'update-checkpoint' },
+            title: entry.movedAtTurnCount
+              ? `Update move checkpoint from turn #${entry.movedAtTurnCount} to #${currentTurnCount}`
+              : `Set move checkpoint at turn #${currentTurnCount}`,
+            onClick: () => {
+              void this.cb.onUpdateCheckpoint?.(entry.promptId, currentTurnCount);
+            },
+          },
+          entry.movedAtTurnCount
+            ? `Update checkpoint (#${currentTurnCount})`
+            : `Set checkpoint (#${currentTurnCount})`
+        )
+      : null;
+
+    const relockBtn =
+      !isContinued && composerUnlocked && this.cb.onRelockComposer
+        ? h(
+            'button',
+            {
+              type: 'button',
+              className: 'aispp-ext-banner-btn is-accent',
+              dataset: { action: 'relock-composer' },
+              title: 'Re-lock prompt composer shield',
+              onClick: () => {
+                this.cb.onRelockComposer?.(entry.promptId);
+              },
+            },
+            '🔒 Re-lock'
+          )
+        : null;
+
     const editBtn = h(
       'button',
       {
@@ -1017,6 +1418,16 @@ export class ExternalLinkInChatBanner {
         'div',
         { className: 'aispp-ext-banner-left' },
         h('span', { className: 'aispp-ext-banner-badge' }, badgeText),
+        !isContinued && entry.movedAtTurnCount
+          ? h(
+              'span',
+              {
+                className: 'aispp-ext-banner-checkpoint',
+                title: `Marked moved at turn #${entry.movedAtTurnCount}`,
+              },
+              `Turn #${entry.movedAtTurnCount}`
+            )
+          : null,
         entry.note
           ? h(
               'span',
@@ -1033,6 +1444,8 @@ export class ExternalLinkInChatBanner {
           { className: 'aispp-ext-banner-hint', 'aria-hidden': 'true' },
           'Right-click link → Open as profile'
         ),
+        checkpointBtn,
+        relockBtn,
         linkEl,
         copyBtn,
         editBtn,
@@ -1056,6 +1469,386 @@ export class ExternalLinkInChatBanner {
         }
         if (this.hostEl && !this.hostEl.isConnected) {
           this.cb.mountBannerHost(this.hostEl);
+        }
+      }, delay);
+      this.retryTimerIds.push(id);
+    }
+  }
+
+  private clearRetries(): void {
+    for (const id of this.retryTimerIds) {
+      this.cb.timers.clearTimeout(id);
+    }
+    this.retryTimerIds = [];
+  }
+}
+
+export interface ComposerShieldCallbacks {
+  getStore: () => ExternalLinksStore;
+  getCurrentPromptId: () => string | null;
+  isLightTheme: () => boolean;
+  mountShieldHost: (hostEl: HTMLElement) => boolean;
+  unmountShieldHost: () => void;
+  onCopyUrl: (url: string) => Promise<boolean>;
+  onUnlock?: (promptId: string) => void;
+  timers: DisposableTracker;
+}
+
+/**
+ * High-visibility blocking amber overlay shield mounted directly over AI Studio's prompt
+ * composer on `moved_out` chats (never on `continued_from` chats). Dismissible per tab
+ * session via `× Unlock composer` so the user can intentionally type if desired.
+ */
+export class ExternalLinkComposerShield {
+  private readonly cb: ComposerShieldCallbacks;
+  private hostEl: HTMLDivElement | null = null;
+  private shadow: ShadowRoot | null = null;
+  private dismissedPromptIds = new Set<string>();
+  private retryTimerIds: number[] = [];
+  private copiedTimerId = -1;
+  private lastRenderedSig = '';
+  private disposed = false;
+
+  constructor(cb: ComposerShieldCallbacks) {
+    this.cb = cb;
+  }
+
+  isDismissed(promptId: string): boolean {
+    return this.dismissedPromptIds.has(promptId);
+  }
+
+  clearDismissal(promptId: string): void {
+    this.dismissedPromptIds.delete(promptId);
+  }
+
+  sync(scheduleRetries = true): void {
+    if (this.disposed) return;
+    this.clearRetries();
+
+    const promptId = this.cb.getCurrentPromptId();
+    const entry = promptId ? getExternalLink(this.cb.getStore(), promptId) : null;
+
+    if (
+      !promptId ||
+      !entry ||
+      entry.direction !== 'moved_out' ||
+      this.dismissedPromptIds.has(promptId)
+    ) {
+      this.unmount();
+      return;
+    }
+
+    this.ensureHost();
+    if (!this.hostEl || !this.shadow) return;
+
+    const isLight = this.cb.isLightTheme();
+    const sig = `${entry.promptId}|${entry.accountLabel}|${entry.targetUrl}|${entry.movedAtTurnCount ?? 0}|${isLight ? 1 : 0}`;
+    if (this.lastRenderedSig !== sig) {
+      this.renderShield(entry, isLight);
+      this.lastRenderedSig = sig;
+    }
+
+    const mounted = this.cb.mountShieldHost(this.hostEl);
+    if (!mounted && scheduleRetries) {
+      this.scheduleMountRetries();
+    }
+  }
+
+  unmount(): void {
+    this.clearRetries();
+    if (this.copiedTimerId !== -1) {
+      this.cb.timers.clearTimeout(this.copiedTimerId);
+      this.copiedTimerId = -1;
+    }
+    this.cb.unmountShieldHost();
+    if (this.hostEl) {
+      this.hostEl.remove();
+    }
+    this.lastRenderedSig = '';
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.unmount();
+    this.hostEl = null;
+    this.shadow = null;
+    this.dismissedPromptIds.clear();
+  }
+
+  getShadowRoot(): ShadowRoot | null {
+    return this.shadow;
+  }
+
+  private ensureHost(): void {
+    if (this.hostEl && this.shadow) return;
+    const host = document.createElement('div');
+    const shadow = host.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = IN_CHAT_COMPOSER_SHIELD_SHADOW_CSS;
+    shadow.appendChild(style);
+    this.hostEl = host;
+    this.shadow = shadow;
+  }
+
+  private renderShield(entry: ExternalContinuation, isLight: boolean): void {
+    if (!this.shadow) return;
+
+    for (const child of Array.from(this.shadow.children)) {
+      if (child.tagName !== 'STYLE') {
+        child.remove();
+      }
+    }
+
+    const linkEl = h(
+      'a',
+      {
+        href: entry.targetUrl,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        className: 'aispp-ext-shield-link',
+        title: 'Right-click → Open link as [Profile]',
+      },
+      'Open link ↗'
+    );
+
+    const copyBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-ext-shield-btn',
+        dataset: { action: 'copy-url' },
+        title: `Copy ${entry.targetUrl}`,
+        onClick: () => {
+          void this.cb.onCopyUrl(entry.targetUrl).then((ok) => {
+            if (!ok || this.disposed) return;
+            copyBtn.textContent = 'Copied ✓';
+            copyBtn.classList.add('is-copied');
+            if (this.copiedTimerId !== -1) {
+              this.cb.timers.clearTimeout(this.copiedTimerId);
+            }
+            this.copiedTimerId = this.cb.timers.setTimeout(() => {
+              this.copiedTimerId = -1;
+              copyBtn.textContent = 'Copy URL';
+              copyBtn.classList.remove('is-copied');
+            }, 1800);
+          });
+        },
+      },
+      'Copy URL'
+    );
+
+    const unlockBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'aispp-ext-shield-btn is-unlock',
+        dataset: { action: 'unlock-composer' },
+        title: 'Unlock composer for this tab session so you can keep typing here',
+        'aria-label': 'Unlock prompt composer for this tab session',
+        onClick: () => {
+          this.dismissedPromptIds.add(entry.promptId);
+          this.unmount();
+          this.cb.onUnlock?.(entry.promptId);
+        },
+      },
+      '× Unlock composer'
+    );
+
+    const shieldEl = h(
+      'div',
+      {
+        className: 'aispp-ext-shield',
+        role: 'alert',
+        'aria-label': `Chat moved to ${entry.accountLabel}`,
+        dataset: {
+          theme: isLight ? 'light' : 'dark',
+          promptId: entry.promptId,
+        },
+      },
+      h(
+        'div',
+        { className: 'aispp-ext-shield-info' },
+        h('span', { className: 'aispp-ext-shield-title' }, `↗ Chat moved to ${entry.accountLabel}`),
+        entry.movedAtTurnCount
+          ? h(
+              'span',
+              { className: 'aispp-ext-shield-meta' },
+              `Marked at turn #${entry.movedAtTurnCount}`
+            )
+          : null
+      ),
+      h('div', { className: 'aispp-ext-shield-actions' }, linkEl, copyBtn, unlockBtn)
+    );
+
+    this.shadow.appendChild(shieldEl);
+  }
+
+  private scheduleMountRetries(): void {
+    this.clearRetries();
+    for (const delay of BANNER_MOUNT_RETRY_DELAYS_MS) {
+      const id = this.cb.timers.setTimeout(() => {
+        if (this.disposed) return;
+        const promptId = this.cb.getCurrentPromptId();
+        const entry = promptId ? getExternalLink(this.cb.getStore(), promptId) : null;
+        if (
+          !promptId ||
+          !entry ||
+          entry.direction !== 'moved_out' ||
+          this.dismissedPromptIds.has(promptId)
+        ) {
+          this.unmount();
+          return;
+        }
+        if (this.hostEl && !this.hostEl.isConnected) {
+          this.cb.mountShieldHost(this.hostEl);
+        }
+      }, delay);
+      this.retryTimerIds.push(id);
+    }
+  }
+
+  private clearRetries(): void {
+    for (const id of this.retryTimerIds) {
+      this.cb.timers.clearTimeout(id);
+    }
+    this.retryTimerIds = [];
+  }
+}
+
+export interface TurnDividerCallbacks {
+  getStore: () => ExternalLinksStore;
+  getCurrentPromptId: () => string | null;
+  isLightTheme: () => boolean;
+  mountDividerHost: (afterTurnNumber: number, hostEl: HTMLElement) => boolean;
+  unmountDividerHost: () => void;
+  timers: DisposableTracker;
+}
+
+/**
+ * Subtle, non-intrusive inline horizontal divider rendered directly after turn
+ * `#movedAtTurnCount` in the chat stream whenever a `moved_out` chat has a checkpoint.
+ */
+export class ExternalLinkTurnDivider {
+  private readonly cb: TurnDividerCallbacks;
+  private hostEl: HTMLDivElement | null = null;
+  private shadow: ShadowRoot | null = null;
+  private retryTimerIds: number[] = [];
+  private lastRenderedSig = '';
+  private disposed = false;
+
+  constructor(cb: TurnDividerCallbacks) {
+    this.cb = cb;
+  }
+
+  sync(scheduleRetries = true): void {
+    if (this.disposed) return;
+    this.clearRetries();
+
+    const promptId = this.cb.getCurrentPromptId();
+    const entry = promptId ? getExternalLink(this.cb.getStore(), promptId) : null;
+    const checkpoint =
+      entry && entry.direction === 'moved_out' ? entry.movedAtTurnCount : undefined;
+
+    if (!promptId || !entry || !checkpoint || checkpoint < 1) {
+      this.unmount();
+      return;
+    }
+
+    this.ensureHost();
+    if (!this.hostEl || !this.shadow) return;
+
+    const isLight = this.cb.isLightTheme();
+    const sig = `${entry.promptId}|${entry.accountLabel}|${checkpoint}|${isLight ? 1 : 0}`;
+    if (this.lastRenderedSig !== sig) {
+      this.renderDivider(entry.accountLabel, checkpoint, isLight);
+      this.lastRenderedSig = sig;
+    }
+
+    const mounted = this.cb.mountDividerHost(checkpoint, this.hostEl);
+    if (!mounted && scheduleRetries) {
+      this.scheduleMountRetries();
+    }
+  }
+
+  unmount(): void {
+    this.clearRetries();
+    this.cb.unmountDividerHost();
+    if (this.hostEl) {
+      this.hostEl.remove();
+    }
+    this.lastRenderedSig = '';
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.unmount();
+    this.hostEl = null;
+    this.shadow = null;
+  }
+
+  getShadowRoot(): ShadowRoot | null {
+    return this.shadow;
+  }
+
+  private ensureHost(): void {
+    if (this.hostEl && this.shadow) return;
+    const host = document.createElement('div');
+    const shadow = host.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = IN_CHAT_TURN_DIVIDER_SHADOW_CSS;
+    shadow.appendChild(style);
+    this.hostEl = host;
+    this.shadow = shadow;
+  }
+
+  private renderDivider(
+    accountLabel: string,
+    movedAtTurnCount: number,
+    isLight: boolean
+  ): void {
+    if (!this.shadow) return;
+
+    for (const child of Array.from(this.shadow.children)) {
+      if (child.tagName !== 'STYLE') {
+        child.remove();
+      }
+    }
+
+    const text = `↗ Moved to ${accountLabel} (turn #${movedAtTurnCount})`;
+    const dividerEl = h(
+      'div',
+      {
+        className: 'aispp-ext-turn-divider',
+        role: 'separator',
+        'aria-label': text,
+        dataset: {
+          theme: isLight ? 'light' : 'dark',
+          turnCheckpoint: String(movedAtTurnCount),
+        },
+      },
+      h('span', { className: 'aispp-ext-turn-divider-line', 'aria-hidden': 'true' }),
+      h('span', { className: 'aispp-ext-turn-divider-pill' }, text),
+      h('span', { className: 'aispp-ext-turn-divider-line', 'aria-hidden': 'true' })
+    );
+
+    this.shadow.appendChild(dividerEl);
+  }
+
+  private scheduleMountRetries(): void {
+    this.clearRetries();
+    for (const delay of BANNER_MOUNT_RETRY_DELAYS_MS) {
+      const id = this.cb.timers.setTimeout(() => {
+        if (this.disposed) return;
+        const promptId = this.cb.getCurrentPromptId();
+        const entry = promptId ? getExternalLink(this.cb.getStore(), promptId) : null;
+        const checkpoint =
+          entry && entry.direction === 'moved_out' ? entry.movedAtTurnCount : undefined;
+        if (!promptId || !entry || !checkpoint || checkpoint < 1) {
+          this.unmount();
+          return;
+        }
+        if (this.hostEl) {
+          this.cb.mountDividerHost(checkpoint, this.hostEl);
         }
       }, delay);
       this.retryTimerIds.push(id);

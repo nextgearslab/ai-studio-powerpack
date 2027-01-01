@@ -515,6 +515,10 @@ export interface AiStudioActions {
   clearZenModeTargets(doc?: Document): void;
   mountChatTopBanner(doc: Document, hostEl: HTMLElement): boolean;
   unmountChatTopBanner(doc?: Document): void;
+  mountComposerShield(doc: Document, hostEl: HTMLElement): boolean;
+  unmountComposerShield(doc?: Document): void;
+  mountChatTurnDivider(doc: Document, afterTurnNumber: number, hostEl: HTMLElement): boolean;
+  unmountChatTurnDivider(doc?: Document): void;
   mountLibraryToolbar(doc: Document, hostEl: HTMLElement): boolean;
   unmountLibraryToolbar(doc?: Document): void;
   openLibraryRow(row: LibraryRowInfo, navigateFn?: (url: string) => void): boolean;
