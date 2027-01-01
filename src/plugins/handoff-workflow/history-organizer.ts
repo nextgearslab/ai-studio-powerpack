@@ -1,5 +1,5 @@
 import type { PluginContext } from '../../core/types';
-import { clearChildren, h } from '../../core/ui/dom';
+import { attachShadowKeyboardIsolation, clearChildren, h } from '../../core/ui/dom';
 import { normalizePinnedChats, type PinnedChat } from '../real-links/pins';
 import { UnifiedChainPopover } from './chain-popover';
 import type { ChatStatsMap } from './chat-stats';
@@ -814,6 +814,7 @@ export class HistoryPageOrganizer {
     if (!this.toolbarHostEl) {
       const host = document.createElement('div');
       const shadow = host.attachShadow({ mode: 'open' });
+      attachShadowKeyboardIsolation(shadow);
       const style = document.createElement('style');
       style.textContent = HISTORY_TOOLBAR_SHADOW_CSS;
       shadow.appendChild(style);

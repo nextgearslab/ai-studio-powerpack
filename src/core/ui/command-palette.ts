@@ -4,7 +4,7 @@ import type {
   CommandPaletteSearchProvider,
   CommandPaletteSnippetPart,
 } from '../types';
-import { clearChildren, h } from './dom';
+import { clearChildren, h, isEditableEventTarget } from './dom';
 import { normalizeQuickActionLabel } from './quick-menu-logic';
 import type { ShadowHostManager } from './shadow-host';
 
@@ -260,8 +260,10 @@ export function filterAndRankCommands<T extends CommandPaletteItem>(
   return scored.map((entry) => entry.item);
 }
 
-function isAltKEvent(e: KeyboardEvent): boolean {
+export function isAltKEvent(e: KeyboardEvent): boolean {
+  if (e.repeat) return false;
   if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
+  if (typeof e.getModifierState === 'function' && e.getModifierState('AltGraph')) return false;
   return e.key.toLowerCase() === 'k' || e.code === 'KeyK';
 }
 
@@ -287,6 +289,7 @@ export class CommandPalette {
 
   private readonly handleGlobalKeydown = (e: KeyboardEvent): void => {
     if (!isAltKEvent(e)) return;
+    if (!this.isOpen() && this.ui.isOwnNode(e.target) && isEditableEventTarget(e)) return;
     e.preventDefault();
     e.stopPropagation();
     this.toggle();

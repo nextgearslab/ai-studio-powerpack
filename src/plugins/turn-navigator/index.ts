@@ -1,5 +1,6 @@
 import type { TranscriptTurn } from '../../adapters/aistudio/types';
 import type { PluginContext, PowerpackPlugin } from '../../core/types';
+import { isEditableEventTarget } from '../../core/ui/dom';
 import { buildExportFilename, formatChatAsMarkdown, type ExportOptions } from './exporter';
 import {
   ChatHydrationCache,
@@ -35,8 +36,10 @@ const STYLE_ID = 'turn-navigator';
 const QA_NAVIGATOR_ID = 'open-turn-navigator';
 const QA_EXPORT_ID = 'export-chat-markdown';
 
-function isAltJEvent(e: KeyboardEvent): boolean {
+export function isAltJEvent(e: KeyboardEvent): boolean {
+  if (e.repeat) return false;
   if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
+  if (typeof e.getModifierState === 'function' && e.getModifierState('AltGraph')) return false;
   return e.key.toLowerCase() === 'j' || e.code === 'KeyJ';
 }
 
@@ -174,6 +177,7 @@ class TurnNavigatorController {
       'keydown',
       (e: KeyboardEvent) => {
         if (!isAltJEvent(e)) return;
+        if (!this.dialog?.isOpen() && ctx.ui.isOwnNode(e.target) && isEditableEventTarget(e)) return;
         e.preventDefault();
         e.stopPropagation();
         this.toggleDialog();

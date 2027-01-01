@@ -741,16 +741,21 @@ export class LineageQuickJumpPopover {
       true
     );
 
-    const unsubKey = this.cb.timers.addEventListener(document, 'keydown', (e: KeyboardEvent) => {
-      if (!this.popoverEl) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        const anchor = this.anchorEl;
-        this.close();
-        anchor?.focus();
-      }
-    });
+    const unsubKey = this.cb.timers.addEventListener(
+      document,
+      'keydown',
+      (e: KeyboardEvent) => {
+        if (!this.popoverEl) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          const anchor = this.anchorEl;
+          this.close();
+          anchor?.focus();
+        }
+      },
+      true
+    );
 
     const unsubResize = listenViewportResize(() => {
       this.positionToAnchor();

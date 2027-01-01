@@ -5,6 +5,7 @@ import {
   ZEN_HIDE_ATTR,
 } from '../../adapters/aistudio/layout';
 import type { PluginContext, PowerpackPlugin } from '../../core/types';
+import { isEditableEventTarget } from '../../core/ui/dom';
 
 export interface WideChatSettings extends Record<string, unknown> {
   chatWidthPercent: number;
@@ -121,8 +122,10 @@ ${nestedResets.join(',\n')} {
   return `${blocks.join('\n\n')}\n`;
 }
 
-function isAltZEvent(e: KeyboardEvent): boolean {
+export function isAltZEvent(e: KeyboardEvent): boolean {
+  if (e.repeat) return false;
   if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
+  if (typeof e.getModifierState === 'function' && e.getModifierState('AltGraph')) return false;
   return e.key.toLowerCase() === 'z' || e.code === 'KeyZ';
 }
 
@@ -161,6 +164,7 @@ class WideChatController {
       'keydown',
       (e: KeyboardEvent) => {
         if (!isAltZEvent(e)) return;
+        if (ctx.ui.isOwnNode(e.target) && isEditableEventTarget(e)) return;
         e.preventDefault();
         e.stopPropagation();
         this.toggleZenMode();

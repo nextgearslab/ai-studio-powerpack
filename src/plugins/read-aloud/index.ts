@@ -1,5 +1,6 @@
 import type { TurnActionMountHandle } from '../../adapters/aistudio/types';
 import type { PluginContext, PowerpackPlugin, SelectOption } from '../../core/types';
+import { isEditableEventTarget } from '../../core/ui/dom';
 import {
   DEFAULT_READ_ALOUD_SETTINGS,
   MAX_PITCH,
@@ -235,6 +236,7 @@ class ReadAloudController {
       'keydown',
       (e) => {
         if (isAltRHotkeyEvent(e)) {
+          if (ctx.ui.isOwnNode(e.target) && isEditableEventTarget(e)) return;
           e.preventDefault();
           e.stopPropagation();
           this.handleAltRHotkey();

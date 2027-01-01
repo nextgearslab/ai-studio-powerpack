@@ -1,5 +1,6 @@
 import { STALE_TAB_BLOCKED_ERROR_NAME } from '../../core/bridge';
 import { StorageMutationAbort } from '../../core/storage';
+import { isEditableEventTarget } from '../../core/ui/dom';
 import type {
   HookStatsSnapshot,
   NetRpcCompleteEvent,
@@ -2323,6 +2324,8 @@ class UsageMeterController {
       document,
       'keydown',
       (e) => {
+        if (ctx.ui.isOwnNode(e.target)) return;
+        if (isEditableEventTarget(e) && !selectors.isPromptTextarea(e.target)) return;
         if (
           e.key === 'Enter' &&
           (e.ctrlKey || e.metaKey || (!e.shiftKey && selectors.isPromptTextarea(e.target)))

@@ -95,3 +95,160 @@ export function clearChildren(node: Element): void {
     node.removeChild(node.firstChild);
   }
 }
+
+/**
+ * Returns true if the given DOM node is an editable form control (`<input>`, `<textarea>`,
+ * `<select>`) or a contenteditable host. Handles both live browsers (`isContentEditable`)
+ * and test environments like jsdom (`contenteditable` attribute).
+ */
+export function isEditableElement(node: unknown): boolean {
+  if (!node || typeof node !== 'object') return false;
+  const el = node as Partial<HTMLElement>;
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+    return true;
+  }
+  if (el.isContentEditable === true) {
+    return true;
+  }
+  if (typeof el.getAttribute === 'function') {
+    const ce = el.getAttribute('contenteditable');
+    if (ce !== null && ce.toLowerCase() !== 'false') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true when an event originated inside an editable element (`<input>`, `<textarea>`,
+ * `<select>`, or `[contenteditable]`), walking `event.composedPath()` so editable controls
+ * nested inside Shadow DOM roots are always detected even from `window`/`document` listeners.
+ */
+export function isEditableEventTarget(e: Event): boolean {
+  const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+  const candidates: EventTarget[] = path.length > 0 ? path : e.target ? [e.target] : [];
+
+  let blockedContentEditable = false;
+  for (const node of candidates) {
+    if (!node || typeof node !== 'object') continue;
+    const el = node as Partial<HTMLElement>;
+    const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      return true;
+    }
+    if (!blockedContentEditable) {
+      if (el.isContentEditable === true) {
+        return true;
+      }
+      if (typeof el.getAttribute === 'function') {
+        const ce = el.getAttribute('contenteditable');
+        if (ce !== null) {
+          if (ce.toLowerCase() === 'false') {
+            blockedContentEditable = true;
+          } else {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  if (path.length === 0 && e.target instanceof Node) {
+    let cur: Element | null =
+      e.target instanceof Element ? e.target : e.target.parentElement;
+    let blocked = false;
+    while (cur) {
+      const tag = cur.tagName.toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      if (!blocked) {
+        if ((cur as HTMLElement).isContentEditable === true) return true;
+        const ce = cur.getAttribute('contenteditable');
+        if (ce !== null) {
+          if (ce.toLowerCase() === 'false') {
+            blocked = true;
+          } else {
+            return true;
+          }
+        }
+      }
+      cur = cur.parentElement;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Returns true if the event originated inside an open `<dialog>` or visible dialog/modal
+ * overlay (`role="dialog"`, `role="alertdialog"`, or `aria-modal="true"`) within `stopAt`.
+ */
+export function isInsideOpenDialogOrModal(e: Event, stopAt?: EventTarget): boolean {
+  const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+  const candidates: EventTarget[] = path.length > 0 ? path : e.target ? [e.target] : [];
+
+  for (const node of candidates) {
+    if (stopAt && node === stopAt) break;
+    if (!node || typeof node !== 'object') continue;
+    const el = node as Partial<HTMLElement>;
+    const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+    if (tag === 'DIALOG') {
+      const dlg = el as HTMLDialogElement;
+      if (dlg.open || (typeof dlg.hasAttribute === 'function' && dlg.hasAttribute('open'))) {
+        return true;
+      }
+    }
+    if (typeof el.getAttribute === 'function') {
+      const role = el.getAttribute('role');
+      const isModalRole =
+        role === 'dialog' || role === 'alertdialog' || el.getAttribute('aria-modal') === 'true';
+      if (isModalRole && !(el as HTMLElement).hidden && el.getAttribute('hidden') === null) {
+        return true;
+      }
+    }
+  }
+
+  if (path.length === 0 && e.target instanceof Node) {
+    let cur: Element | null =
+      e.target instanceof Element ? e.target : e.target.parentElement;
+    while (cur && cur !== stopAt) {
+      const tag = cur.tagName.toUpperCase();
+      if (tag === 'DIALOG' && ((cur as HTMLDialogElement).open || cur.hasAttribute('open'))) {
+        return true;
+      }
+      const role = cur.getAttribute('role');
+      if (
+        (role === 'dialog' || role === 'alertdialog' || cur.getAttribute('aria-modal') === 'true') &&
+        !(cur as HTMLElement).hidden &&
+        !cur.hasAttribute('hidden')
+      ) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Stops `keydown`, `keyup`, and `keypress` events originating inside editable controls or open
+ * `<dialog>` / modal overlays within a Shadow Root from bubbling out to `document` / `window`
+ * (where Chrome retargets `event.target` to the Shadow host `<div>`, triggering host-page global
+ * shortcuts). Does NOT call `preventDefault()` so native typing and local dialog shortcuts work.
+ */
+export function attachShadowKeyboardIsolation(shadow: ShadowRoot): () => void {
+  const isolate = (e: Event): void => {
+    if (isEditableEventTarget(e) || isInsideOpenDialogOrModal(e, shadow)) {
+      e.stopPropagation();
+    }
+  };
+  shadow.addEventListener('keydown', isolate);
+  shadow.addEventListener('keyup', isolate);
+  shadow.addEventListener('keypress', isolate);
+  return () => {
+    shadow.removeEventListener('keydown', isolate);
+    shadow.removeEventListener('keyup', isolate);
+    shadow.removeEventListener('keypress', isolate);
+  };
+}

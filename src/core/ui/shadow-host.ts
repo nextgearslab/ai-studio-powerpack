@@ -9,7 +9,7 @@ import {
   type ToastOptions,
   type ToolbarButtonDef,
 } from '../types';
-import { h } from './dom';
+import { attachShadowKeyboardIsolation, h } from './dom';
 import {
   DEFAULT_VIEWPORT_MARGIN,
   DRAG_THRESHOLD_PX,
@@ -165,6 +165,7 @@ export class ShadowHostManager implements ShadowUiHost {
       this.hostEl.id = HOST_ID;
       this.hostEl.dataset.aisppRoot = '1';
       this.shadow = this.hostEl.attachShadow({ mode: 'open' });
+      attachShadowKeyboardIsolation(this.shadow);
       this.syncStyleSheets();
 
       this.toastWrap = h('div', { className: 'aispp-toast-wrap', 'aria-live': 'polite' });
