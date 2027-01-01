@@ -3,6 +3,7 @@ import type {
   LibraryElements,
   LibraryRowBadgeCallbacks,
   LibraryRowBadgeSpec,
+  LibraryRowExternalLinkSpec,
   LibraryRowInfo,
   LibraryRowMetaItem,
   LibraryRowPinCallbacks,
@@ -659,6 +660,49 @@ tr:focus-within .aispp-lib-tag-btn,
   user-select: none;
 }
 
+.aispp-lib-ext-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 180px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(253, 214, 99, 0.48);
+  background: rgba(253, 214, 99, 0.14);
+  color: #fdd663;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: filter 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.aispp-lib-ext-chip:hover {
+  filter: brightness(1.12);
+  background: rgba(253, 214, 99, 0.24);
+  border-color: rgba(253, 214, 99, 0.78);
+}
+
+.aispp-lib-ext-chip.is-continued-from {
+  border-color: rgba(56, 189, 248, 0.48);
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+}
+
+.aispp-lib-ext-chip.is-continued-from:hover {
+  background: rgba(56, 189, 248, 0.24);
+  border-color: rgba(56, 189, 248, 0.78);
+}
+
+.aispp-lib-ext-chip:focus-visible {
+  outline: 2px solid #8ab4f8;
+  outline-offset: 1px;
+}
+
 .aispp-lib-tag-chip.is-color-slate {
   --aispp-tag-fg: #cbd5e1;
   --aispp-tag-bg: rgba(148, 163, 184, 0.16);
@@ -863,6 +907,24 @@ tr:focus-within .aispp-lib-tag-btn,
     color: #5f6368;
     border-color: rgba(95, 99, 104, 0.28);
     background: rgba(95, 99, 104, 0.08);
+  }
+  .aispp-lib-ext-chip {
+    color: #b06000;
+    border-color: rgba(249, 171, 0, 0.45);
+    background: rgba(249, 171, 0, 0.14);
+  }
+  .aispp-lib-ext-chip:hover {
+    background: rgba(249, 171, 0, 0.24);
+    border-color: rgba(249, 171, 0, 0.72);
+  }
+  .aispp-lib-ext-chip.is-continued-from {
+    color: #0e7490;
+    border-color: rgba(8, 145, 178, 0.38);
+    background: rgba(8, 145, 178, 0.11);
+  }
+  .aispp-lib-ext-chip.is-continued-from:hover {
+    background: rgba(8, 145, 178, 0.2);
+    border-color: rgba(8, 145, 178, 0.65);
   }
   .aispp-lib-pin-btn.is-pinned {
     color: #b06000;
@@ -1546,6 +1608,7 @@ function syncLibraryRowMeta(
   row: LibraryRowInfo,
   metaItems: readonly LibraryRowMetaItem[] | undefined,
   tags?: LibraryRowTagSummarySpec,
+  externalLink?: LibraryRowExternalLinkSpec,
   callbacks: LibraryRowBadgeCallbacks = {}
 ): void {
   const cellHost = getRowMetaCellHost(row);
@@ -1556,8 +1619,9 @@ function syncLibraryRowMeta(
   );
   const items = metaItems && metaItems.length > 0 ? metaItems : null;
   const tagChips = tags && tags.chips.length > 0 ? tags : null;
+  const extSpec = externalLink && externalLink.accountLabel.trim() ? externalLink : null;
 
-  if (!items && !tagChips) {
+  if (!items && !tagChips && !extSpec) {
     if (existing) {
       metaCallbacksMap.delete(existing);
       existing.remove();
@@ -1571,7 +1635,10 @@ function syncLibraryRowMeta(
   const tagSig = tagChips
     ? `${tagChips.chips.map((c) => `${c.id}:${c.name}:${c.color}:${c.active ? 1 : 0}`).join(',')}|+${tagChips.overflowCount}|${tagChips.tooltip}`
     : '';
-  const sig = `${itemSig}||${tagSig}`;
+  const extSig = extSpec
+    ? `${extSpec.promptId}:${extSpec.direction}:${extSpec.accountLabel}:${extSpec.targetUrl}:${extSpec.note ?? ''}`
+    : '';
+  const sig = `${itemSig}||${tagSig}||${extSig}`;
 
   if (existing && existing.getAttribute('data-aispp-meta-sig') === sig) {
     metaCallbacksMap.set(existing, callbacks);
@@ -1589,6 +1656,8 @@ function syncLibraryRowMeta(
     metaEl.removeChild(metaEl.firstChild);
   }
   metaCallbacksMap.set(metaEl, callbacks);
+
+  let renderedAnySection = false;
 
   if (items) {
     items.forEach((item, idx) => {
@@ -1608,10 +1677,51 @@ function syncLibraryRowMeta(
         )
       );
     });
+    renderedAnySection = true;
+  }
+
+  if (extSpec) {
+    if (renderedAnySection) {
+      metaEl.appendChild(
+        h('span', { className: 'aispp-lib-row-meta-sep', 'aria-hidden': 'true' }, '·')
+      );
+    }
+    const isContinuedFrom = extSpec.direction === 'continued_from';
+    const labelText = isContinuedFrom
+      ? `↙ From · ${extSpec.accountLabel}`
+      : `↗ Moved · ${extSpec.accountLabel}`;
+    const tooltipBase = isContinuedFrom
+      ? `Continued from ${extSpec.accountLabel}`
+      : `Moved to ${extSpec.accountLabel}`;
+    const tooltip = extSpec.note
+      ? `${tooltipBase} — ${extSpec.note} · Click for link & options`
+      : `${tooltipBase} · Click for link & options`;
+
+    const extBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: `aispp-lib-ext-chip${isContinuedFrom ? ' is-continued-from' : ' is-moved-out'}`,
+        title: tooltip,
+        'aria-haspopup': 'dialog',
+        dataset: {
+          externalPromptId: extSpec.promptId,
+          externalDirection: extSpec.direction,
+        },
+        onClick: (e: MouseEvent) => {
+          e.preventDefault();
+          e.stopPropagation();
+          metaCallbacksMap.get(metaEl)?.onExternalChipClick?.(extSpec.promptId, extBtn);
+        },
+      },
+      labelText
+    );
+    metaEl.appendChild(extBtn);
+    renderedAnySection = true;
   }
 
   if (tagChips) {
-    if (items) {
+    if (renderedAnySection) {
       metaEl.appendChild(
         h('span', { className: 'aispp-lib-row-meta-sep', 'aria-hidden': 'true' }, '·')
       );
@@ -1698,7 +1808,7 @@ export function syncLibraryRowBadges(
       badgeCallbacksMap.delete(existing);
       existing.remove();
     }
-    syncLibraryRowMeta(row, spec.metaItems, spec.tags, callbacks);
+    syncLibraryRowMeta(row, spec.metaItems, spec.tags, spec.externalLink, callbacks);
     return;
   }
 
@@ -1715,7 +1825,7 @@ export function syncLibraryRowBadges(
   ].join('|');
   if (existing && existing.getAttribute('data-aispp-badge-sig') === sig) {
     badgeCallbacksMap.set(existing, callbacks);
-    syncLibraryRowMeta(row, spec.metaItems, spec.tags, callbacks);
+    syncLibraryRowMeta(row, spec.metaItems, spec.tags, spec.externalLink, callbacks);
     return;
   }
 
@@ -1827,7 +1937,7 @@ export function syncLibraryRowBadges(
   if (!existing) {
     host.appendChild(wrapper);
   }
-  syncLibraryRowMeta(row, spec.metaItems, spec.tags, callbacks);
+  syncLibraryRowMeta(row, spec.metaItems, spec.tags, spec.externalLink, callbacks);
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';

@@ -2327,4 +2327,431 @@ dialog.aispp-tag-dialog[open] {
   border-top: 1px solid var(--aispp-border-soft);
   background: #1b1c20;
 }
+
+/* =========================================================================
+   External / Cross-Account Chat Continuation: Modal, Popover & Lineage Row
+   ========================================================================= */
+dialog.aispp-ext-dialog {
+  width: min(470px, 94vw);
+  max-height: min(86dvh, 620px);
+  background: var(--aispp-bg);
+  border: 1px solid var(--aispp-border);
+  border-radius: 14px;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.68);
+  display: none;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+
+dialog.aispp-ext-dialog[open] {
+  display: flex;
+}
+
+.aispp-ext-dialog-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 15px;
+  border-bottom: 1px solid var(--aispp-border-soft);
+  background: #1e1f23;
+}
+
+.aispp-ext-dialog-head-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.aispp-ext-dialog-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--aispp-text);
+}
+
+.aispp-ext-dialog-sub {
+  font-size: 11.5px;
+  color: var(--aispp-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aispp-ext-dialog-sub[hidden] {
+  display: none;
+}
+
+.aispp-ext-dialog-body {
+  padding: 14px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.aispp-ext-dialog-notice {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--aispp-muted);
+  padding: 6px 2px;
+}
+
+.aispp-ext-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.aispp-ext-field-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--aispp-text);
+}
+
+.aispp-ext-dir-group {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.aispp-ext-dir-btn {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--aispp-border);
+  background: var(--aispp-surface);
+  color: var(--aispp-muted);
+  font-family: var(--aispp-font);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: center;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.aispp-ext-dir-btn:hover {
+  background: var(--aispp-surface-2);
+  color: var(--aispp-text);
+}
+
+.aispp-ext-dir-btn.is-moved-out.is-active {
+  background: rgba(253, 214, 99, 0.16);
+  border-color: rgba(253, 214, 99, 0.65);
+  color: #fdd663;
+  font-weight: 600;
+}
+
+.aispp-ext-dir-btn.is-continued-from.is-active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #7dd3fc;
+  font-weight: 600;
+}
+
+.aispp-ext-dir-btn:focus-visible,
+.aispp-ext-quick-chip:focus-visible,
+.aispp-ext-pop-link:focus-visible,
+.aispp-lineage-ext-link:focus-visible {
+  outline: 2px solid var(--aispp-accent);
+  outline-offset: 2px;
+}
+
+.aispp-ext-quick-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.aispp-ext-quick-chip {
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--aispp-border);
+  background: var(--aispp-surface);
+  color: var(--aispp-muted);
+  font-family: var(--aispp-font);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.aispp-ext-quick-chip:hover {
+  background: var(--aispp-surface-2);
+  color: var(--aispp-text);
+}
+
+.aispp-ext-quick-chip.is-active {
+  background: rgba(138, 180, 248, 0.18);
+  border-color: var(--aispp-accent);
+  color: var(--aispp-accent);
+  font-weight: 600;
+}
+
+.aispp-ext-tip {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(138, 180, 248, 0.08);
+  border: 1px solid rgba(138, 180, 248, 0.24);
+  color: var(--aispp-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.aispp-ext-field-error,
+.aispp-ext-form-error {
+  font-size: 11.5px;
+  color: #f28b82;
+  line-height: 1.35;
+}
+
+.aispp-ext-form-error {
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: rgba(242, 139, 130, 0.12);
+  border: 1px solid rgba(242, 139, 130, 0.35);
+}
+
+.aispp-ext-field-error[hidden],
+.aispp-ext-form-error[hidden] {
+  display: none;
+}
+
+.aispp-ext-dialog-foot {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 15px;
+  border-top: 1px solid var(--aispp-border-soft);
+  background: #1b1c20;
+}
+
+.aispp-ext-foot-left,
+.aispp-ext-foot-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* /library Row External Chip Popover */
+.aispp-ext-popover {
+  position: fixed;
+  z-index: 2147483637;
+  width: min(320px, calc(100vw - 20px));
+  border-radius: 12px;
+  background: rgba(24, 25, 29, 0.98);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(253, 214, 99, 0.42);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.66);
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.aispp-ext-popover.is-continued-from {
+  border-color: rgba(56, 189, 248, 0.42);
+}
+
+.aispp-ext-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.aispp-ext-pop-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: rgba(253, 214, 99, 0.16);
+  border: 1px solid rgba(253, 214, 99, 0.48);
+  color: #fdd663;
+}
+
+.aispp-ext-pop-badge.is-continued-from {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.48);
+  color: #7dd3fc;
+}
+
+.aispp-ext-pop-close {
+  width: 24px;
+  height: 24px;
+  font-size: 12px;
+}
+
+.aispp-ext-pop-note {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--aispp-text);
+  word-break: break-word;
+}
+
+.aispp-ext-pop-link-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.aispp-ext-pop-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(253, 214, 99, 0.45);
+  background: rgba(253, 214, 99, 0.15);
+  color: #fdd663;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  transition: background 0.12s ease;
+}
+
+.aispp-ext-pop-link:hover {
+  background: rgba(253, 214, 99, 0.26);
+  text-decoration: underline;
+}
+
+.aispp-ext-pop-link.is-continued-from {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.15);
+  color: #7dd3fc;
+}
+
+.aispp-ext-pop-link.is-continued-from:hover {
+  background: rgba(56, 189, 248, 0.26);
+}
+
+.aispp-ext-pop-url {
+  font-size: 10.5px;
+  font-family: var(--aispp-mono);
+  color: var(--aispp-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aispp-ext-pop-hint {
+  font-size: 11px;
+  color: var(--aispp-muted);
+}
+
+.aispp-ext-pop-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--aispp-border-soft);
+}
+
+.aispp-ext-pop-actions .is-copied,
+.aispp-lineage-ext-copy.is-copied {
+  color: var(--aispp-green);
+  border-color: rgba(129, 201, 149, 0.5);
+}
+
+/* Lineage Map Node External Continuation Row */
+.aispp-lineage-ext-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(253, 214, 99, 0.08);
+  border: 1px solid rgba(253, 214, 99, 0.32);
+}
+
+.aispp-lineage-ext-row.is-continued-from {
+  background: rgba(56, 189, 248, 0.08);
+  border-color: rgba(56, 189, 248, 0.32);
+}
+
+.aispp-lineage-ext-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(253, 214, 99, 0.16);
+  border: 1px solid rgba(253, 214, 99, 0.45);
+  color: #fdd663;
+  white-space: nowrap;
+}
+
+.aispp-lineage-ext-pill.is-continued-from {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+}
+
+.aispp-lineage-ext-note {
+  flex: 1 1 120px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--aispp-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aispp-lineage-ext-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.aispp-lineage-ext-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(253, 214, 99, 0.42);
+  background: rgba(253, 214, 99, 0.14);
+  color: #fdd663;
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.aispp-lineage-ext-link:hover {
+  background: rgba(253, 214, 99, 0.25);
+  text-decoration: underline;
+}
+
+.aispp-lineage-ext-link.is-continued-from {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+}
+
+.aispp-lineage-ext-link.is-continued-from:hover {
+  background: rgba(56, 189, 248, 0.25);
+}
+
+.aispp-lineage-ext-edit-btn {
+  border-color: rgba(253, 214, 99, 0.36);
+  color: #fdd663;
+}
 `;

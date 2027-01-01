@@ -102,6 +102,20 @@ import {
   type ChatTagsStore,
   type TagColorId,
 } from './tags';
+import {
+  EXTERNAL_LINKS_DATA_KEY,
+  createEmptyExternalLinksStore,
+  getExternalLink,
+  normalizeExternalLinksStore,
+  removeExternalLink,
+  setExternalLink,
+  type ExternalDirection,
+  type ExternalLinksStore,
+} from './external-links';
+import {
+  ExternalLinkInChatBanner,
+  ExternalLinkModal,
+} from './external-links-ui';
 import { CurrentChatTagDialog } from './tag-ui';
 import {
   buildHandoffPrompt,
@@ -173,6 +187,7 @@ const STYLE_ID = 'styles';
 const QUICK_ACTION_ID = 'continue-new-chat';
 const LINEAGE_QUICK_ACTION_ID = 'chat-lineage-map';
 const TAG_CHAT_QUICK_ACTION_ID = 'tag-current-chat';
+const EXTERNAL_LINK_QUICK_ACTION_ID = 'mark-external-chat';
 const LINEAGE_BADGE_ID = 'lineage';
 const GLOBAL_SEARCH_PROVIDER_ID = 'local-chat-search';
 
@@ -277,6 +292,7 @@ class HandoffWorkflowController {
 
   private lineageStore: LineageStore = createEmptyLineageStore();
   private tagsStore: ChatTagsStore = createEmptyTagsStore();
+  private externalLinksStore: ExternalLinksStore = createEmptyExternalLinksStore();
   private chatStats: ChatStatsMap = {};
   private chatStatsSaveTimerId = -1;
   private chatStatsDirty = false;
@@ -291,6 +307,8 @@ class HandoffWorkflowController {
   private chainPopover: UnifiedChainPopover | null = null;
   private lineageMapModal: LineageMapModal | null = null;
   private currentChatTagDialog: CurrentChatTagDialog | null = null;
+  private externalLinkModal: ExternalLinkModal | null = null;
+  private externalLinkBanner: ExternalLinkInChatBanner | null = null;
   private historyOrganizer: HistoryPageOrganizer | null = null;
   private sawNewChatForPendingLink = false;
   private titleSyncTimerId = -1;
@@ -398,6 +416,12 @@ class HandoffWorkflowController {
     this.tagsStore = normalizeTagsStore(
       await ctx.storage.getData<ChatTagsStore>(TAGS_DATA_KEY, createEmptyTagsStore())
     );
+    this.externalLinksStore = normalizeExternalLinksStore(
+      await ctx.storage.getData<ExternalLinksStore>(
+        EXTERNAL_LINKS_DATA_KEY,
+        createEmptyExternalLinksStore()
+      )
+    );
     this.chatStats = normalizeChatStatsMap(
       await ctx.storage.getData<ChatStatsMap>(CHAT_STATS_DATA_KEY, {})
     );
@@ -458,6 +482,7 @@ class HandoffWorkflowController {
     this.lineageMapModal = new LineageMapModal({
       getStore: () => this.lineageStore,
       getChatStats: () => this.chatStats,
+      getExternalLinksStore: () => this.externalLinksStore,
       getHistory: () => loadHandoffHistory(ctx.storage),
       getCurrentChatId: () => this.getCurrentPromptId(),
       getCurrentChatTitle: () => ctx.adapter.selectors.getCurrentChatTitle(),
@@ -467,10 +492,61 @@ class HandoffWorkflowController {
       onRemoveNode: async (chatId) => this.handleRemoveLineageNode(chatId),
       onRenameChain: async (rootId, name) => this.handleRenameLineageChain(rootId, name),
       onSetNodeNote: async (promptId, note) => this.handleSetLineageNodeNote(promptId, note),
+      onEditExternalLink: (promptId, title) => {
+        this.externalLinkModal?.open({ promptId, title });
+      },
+      onCopyUrl: async (url) => {
+        const ok = await copyTextBestEffort(url);
+        if (!ok) {
+          ctx.ui.toast('Clipboard copy unavailable', { level: 'warn', durationMs: 2200 });
+        }
+        return ok;
+      },
       onNavigate: (chatId) => this.navigateToPrompt(chatId),
       onCopyBrief: copyBriefWithToast,
       mountDialog: (id, dlg) => ctx.ui.mountDialog(id, dlg),
       unmountDialog: (id) => ctx.ui.unmountDialog(id),
+      timers: ctx.timers,
+    });
+
+    this.externalLinkModal = new ExternalLinkModal({
+      getStore: () => this.externalLinksStore,
+      getCurrentChatInfo: () => ({
+        promptId: this.getCurrentPromptId(),
+        title: ctx.adapter.selectors.getCurrentChatTitle(),
+      }),
+      onSave: (entry) => this.handleSaveExternalLink(entry),
+      onRemove: (promptId) => this.handleRemoveExternalLink(promptId),
+      mountDialog: (id, dlg) => ctx.ui.mountDialog(id, dlg),
+      unmountDialog: (id) => ctx.ui.unmountDialog(id),
+    });
+
+    this.externalLinkBanner = new ExternalLinkInChatBanner({
+      getStore: () => this.externalLinksStore,
+      getCurrentPromptId: () => this.getCurrentPromptId(),
+      isLightTheme: () => ctx.adapter.selectors.isLibraryLightTheme(document),
+      mountBannerHost: (hostEl) =>
+        typeof ctx.adapter.actions.mountChatTopBanner === 'function'
+          ? ctx.adapter.actions.mountChatTopBanner(document, hostEl)
+          : false,
+      unmountBannerHost: () => {
+        if (typeof ctx.adapter.actions.unmountChatTopBanner === 'function') {
+          ctx.adapter.actions.unmountChatTopBanner(document);
+        }
+      },
+      onCopyUrl: async (url) => {
+        const ok = await copyTextBestEffort(url);
+        if (!ok) {
+          ctx.ui.toast('Clipboard copy unavailable', { level: 'warn', durationMs: 2200 });
+        }
+        return ok;
+      },
+      onEdit: (promptId) => {
+        this.externalLinkModal?.open({
+          promptId,
+          title: ctx.adapter.selectors.getCurrentChatTitle(),
+        });
+      },
       timers: ctx.timers,
     });
 
@@ -505,6 +581,9 @@ class HandoffWorkflowController {
       onClick: () => this.openLineageMap(),
     });
     this.syncTagQuickActionForRoute(typeof location !== 'undefined' ? location.pathname : '');
+    this.syncExternalLinkQuickActionForRoute(
+      typeof location !== 'undefined' ? location.pathname : ''
+    );
     ctx.ui.registerSearchProvider?.({
       id: GLOBAL_SEARCH_PROVIDER_ID,
       sectionLabel: 'Chats & Briefs',
@@ -617,6 +696,7 @@ class HandoffWorkflowController {
       this.lineagePopover?.close();
       this.chainPopover?.close();
       this.syncTagQuickActionForRoute(ev.pathname);
+      this.syncExternalLinkQuickActionForRoute(ev.pathname);
       this.historyOrganizer?.handleRouteChange(ev.pathname);
       if (ctx.adapter.selectors.isNewChatPath(ev.pathname)) {
         this.activeVisitPromptId = null;
@@ -637,6 +717,7 @@ class HandoffWorkflowController {
         void this.handlePromptRouteSettled();
       }
       this.refreshLineagePillBadge();
+      this.externalLinkBanner?.sync(true);
     });
 
     // Keep history list fresh if open across tabs
@@ -676,6 +757,11 @@ class HandoffWorkflowController {
       if (this.currentChatTagDialog?.isOpen()) {
         this.currentChatTagDialog.refresh();
       }
+    });
+
+    // Keep external cross-account links synced across tabs
+    ctx.storage.onDataChange<ExternalLinksStore>(EXTERNAL_LINKS_DATA_KEY, (next) => {
+      this.applyUpdatedExternalLinksStore(next);
     });
 
     // Keep chat telemetry stats synced across tabs
@@ -739,6 +825,17 @@ class HandoffWorkflowController {
       onDeleteTag: (id) => this.handleDeleteTag(id),
       onToggleTagOnChats: (memberIds, tagId) => this.handleToggleTagOnChats(memberIds, tagId),
       onCreateAndAssignTag: (memberIds, name) => this.handleCreateAndAssignTag(memberIds, name),
+      getExternalLinksStore: () => this.externalLinksStore,
+      onEditExternalLink: (promptId, title) => {
+        this.externalLinkModal?.open({ promptId, title });
+      },
+      onCopyUrl: async (url) => {
+        const ok = await copyTextBestEffort(url);
+        if (!ok) {
+          ctx.ui.toast('Clipboard copy unavailable', { level: 'warn', durationMs: 2200 });
+        }
+        return ok;
+      },
     });
     await this.historyOrganizer.init();
 
@@ -759,6 +856,7 @@ class HandoffWorkflowController {
       void this.handlePromptRouteSettled();
     }
     this.refreshLineagePillBadge();
+    this.externalLinkBanner?.sync(true);
   }
 
   onSettingsChange(next: HandoffWorkflowSettings, prev?: HandoffWorkflowSettings): void {
@@ -845,7 +943,12 @@ class HandoffWorkflowController {
     this.lineageMapModal = null;
     this.currentChatTagDialog?.dispose();
     this.currentChatTagDialog = null;
+    this.externalLinkModal?.dispose();
+    this.externalLinkModal = null;
+    this.externalLinkBanner?.dispose();
+    this.externalLinkBanner = null;
     this.tagsStore = createEmptyTagsStore();
+    this.externalLinksStore = createEmptyExternalLinksStore();
     this.historyCache = [];
     this.pinsCache = [];
     this.searchIndexCache = null;
@@ -858,6 +961,7 @@ class HandoffWorkflowController {
       this.ctx.ui.unregisterQuickAction(QUICK_ACTION_ID);
       this.ctx.ui.unregisterQuickAction(LINEAGE_QUICK_ACTION_ID);
       this.ctx.ui.unregisterQuickAction(TAG_CHAT_QUICK_ACTION_ID);
+      this.ctx.ui.unregisterQuickAction(EXTERNAL_LINK_QUICK_ACTION_ID);
       this.ctx.ui.removeStyleSheet(STYLE_ID);
     }
 
@@ -3676,6 +3780,7 @@ class HandoffWorkflowController {
       this.scheduleDelayedTitleSync(chatId, 1800);
     }
     this.refreshLineagePillBadge();
+    this.externalLinkBanner?.sync(true);
   }
 
   private async tryCommitPendingLineageLink(): Promise<void> {
@@ -3950,6 +4055,98 @@ class HandoffWorkflowController {
       onClick: () => {
         this.currentChatTagDialog?.open();
       },
+    });
+  }
+
+  private syncExternalLinkQuickActionForRoute(pathname: string): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const isChatRoute =
+      typeof ctx.adapter.selectors.isPromptPagePath === 'function'
+        ? ctx.adapter.selectors.isPromptPagePath(pathname) ||
+          Boolean(ctx.adapter.selectors.isNewChatPath?.(pathname))
+        : !Boolean(ctx.adapter.selectors.isLibraryRoute?.(pathname));
+    const currentPromptId = pathname
+      ? extractPromptIdFromUrl(pathname)
+      : this.getCurrentPromptId();
+    const existing = currentPromptId
+      ? getExternalLink(this.externalLinksStore, currentPromptId)
+      : null;
+
+    ctx.ui.registerQuickAction({
+      id: EXTERNAL_LINK_QUICK_ACTION_ID,
+      label: existing ? 'Edit external link…' : 'Mark chat as moved / external…',
+      icon: existing?.direction === 'continued_from' ? '↙' : '↗',
+      group: 'workflow',
+      paletteOnly: !isChatRoute,
+      onClick: () => {
+        this.externalLinkModal?.open();
+      },
+    });
+  }
+
+  private applyUpdatedExternalLinksStore(next: unknown): void {
+    this.externalLinksStore = normalizeExternalLinksStore(next);
+    this.syncExternalLinkQuickActionForRoute(
+      typeof location !== 'undefined' ? location.pathname : ''
+    );
+    this.externalLinkBanner?.sync(true);
+    this.historyOrganizer?.handleExternalLinksUpdated();
+    this.refreshLineageViewsIfOpen();
+  }
+
+  private async handleSaveExternalLink(entry: {
+    promptId: string;
+    targetUrl: string;
+    accountLabel: string;
+    direction: ExternalDirection;
+    note?: string;
+  }): Promise<{ ok: boolean; error?: string }> {
+    const ctx = this.ctx;
+    if (!ctx) return { ok: false, error: 'Plugin is not active.' };
+
+    let error: string | undefined;
+    const updated = await ctx.storage.mutateData<ExternalLinksStore>(
+      EXTERNAL_LINKS_DATA_KEY,
+      createEmptyExternalLinksStore(),
+      (raw) => {
+        const res = setExternalLink(normalizeExternalLinksStore(raw), entry);
+        if (res.error) {
+          error = res.error;
+          return res.store;
+        }
+        return res.store;
+      }
+    );
+
+    if (error) {
+      return { ok: false, error };
+    }
+
+    this.externalLinkBanner?.clearDismissal(entry.promptId);
+    this.applyUpdatedExternalLinksStore(updated);
+    ctx.ui.toast(
+      entry.direction === 'continued_from'
+        ? `Saved link: Continued from ${entry.accountLabel}`
+        : `Saved link: Moved to ${entry.accountLabel}`,
+      { level: 'info', durationMs: 2400 }
+    );
+    return { ok: true };
+  }
+
+  private async handleRemoveExternalLink(promptId: string): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    const updated = await ctx.storage.mutateData<ExternalLinksStore>(
+      EXTERNAL_LINKS_DATA_KEY,
+      createEmptyExternalLinksStore(),
+      (raw) => removeExternalLink(normalizeExternalLinksStore(raw), promptId)
+    );
+    this.applyUpdatedExternalLinksStore(updated);
+    ctx.ui.toast('Removed external continuation link', {
+      level: 'info',
+      durationMs: 2200,
     });
   }
 

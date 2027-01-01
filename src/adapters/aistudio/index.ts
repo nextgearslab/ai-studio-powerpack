@@ -105,6 +105,7 @@ export {
   unwrapSingleFencedBlock,
 } from './extraction';
 export {
+  CHAT_TOP_BANNER_ATTR,
   WIDE_CHAT_ATTR,
   WIDE_CHAT_CODE_SELECTORS,
   WIDE_CHAT_PROSE_SELECTORS,
@@ -112,7 +113,9 @@ export {
   applyZenModeTargets,
   clearWideChatContainers,
   clearZenModeTargets,
+  mountChatTopBanner,
   tagWideChatContainers,
+  unmountChatTopBanner,
   type WideChatRole,
 } from './layout';
 export {

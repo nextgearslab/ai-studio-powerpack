@@ -11,6 +11,11 @@ import {
   type HistoryRowInput,
 } from './history-logic';
 import type { LineageStore } from './lineage';
+import {
+  createEmptyExternalLinksStore,
+  type ExternalLinksStore,
+} from './external-links';
+import { LibraryExternalLinkPopover } from './external-links-ui';
 import type { HandoffHistoryEntry, HandoffWorkflowSettings } from './state';
 import {
   createEmptyTagsStore,
@@ -358,6 +363,10 @@ export interface HistoryOrganizerCallbacks {
     memberIds: readonly string[],
     name: string
   ) => Promise<{ ok: boolean; error?: string }>;
+  /** External cross-account continuation links (optional for standalone tests). */
+  getExternalLinksStore?: () => ExternalLinksStore;
+  onEditExternalLink?: (promptId: string, title?: string) => void;
+  onCopyUrl?: (url: string) => Promise<boolean>;
 }
 
 export class HistoryPageOrganizer {
@@ -367,6 +376,7 @@ export class HistoryPageOrganizer {
   private readonly ownsChainPopover: boolean;
   private readonly tagFilterPopover: TagFilterPopover;
   private readonly rowTagPopover: RowTagAssignPopover;
+  private readonly externalLinkPopover: LibraryExternalLinkPopover;
 
   private active = false;
   private filter: HistoryFilter = 'all';
@@ -485,6 +495,28 @@ export class HistoryPageOrganizer {
       unmountFloatingPanel: (id) => ctx.ui.unmountFloatingPanel(id),
       timers: ctx.timers,
     });
+
+    this.externalLinkPopover = new LibraryExternalLinkPopover({
+      getStore: () => this.cb.getExternalLinksStore?.() ?? createEmptyExternalLinksStore(),
+      onCopyUrl: async (url) => {
+        if (this.cb.onCopyUrl) return this.cb.onCopyUrl(url);
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(url);
+            return true;
+          }
+        } catch {
+          // ignore
+        }
+        return false;
+      },
+      onEdit: (promptId, title) => {
+        this.cb.onEditExternalLink?.(promptId, title);
+      },
+      mountFloatingPanel: (id, el) => ctx.ui.mountFloatingPanel(id, el),
+      unmountFloatingPanel: (id) => ctx.ui.unmountFloatingPanel(id),
+      timers: ctx.timers,
+    });
   }
 
   getLastRowInputs(): readonly HistoryRowInput[] {
@@ -579,6 +611,15 @@ export class HistoryPageOrganizer {
       }
       if (this.rowTagPopover.isOpen()) {
         this.rowTagPopover.refresh();
+      }
+    }
+  }
+
+  handleExternalLinksUpdated(): void {
+    if (this.active) {
+      this.organizeNow();
+      if (this.externalLinkPopover.isOpen()) {
+        this.externalLinkPopover.refresh();
       }
     }
   }
@@ -834,6 +875,7 @@ export class HistoryPageOrganizer {
             if (!this.tagTriggerBtn) return;
             this.chainPopover.close();
             this.rowTagPopover.close();
+            this.externalLinkPopover.close();
             this.tagFilterPopover.toggle(this.tagTriggerBtn, (open) => {
               this.tagTriggerBtn?.setAttribute('aria-expanded', String(open));
             });
@@ -991,6 +1033,8 @@ export class HistoryPageOrganizer {
     const renamePrefix = this.cb.getRenamePrefix();
     const chatStats = this.cb.getChatStats?.() ?? {};
     const tagsStore = this.cb.getTagsStore?.() ?? createEmptyTagsStore();
+    const externalLinksStore =
+      this.cb.getExternalLinksStore?.() ?? createEmptyExternalLinksStore();
 
     const activeTagId = this.tagFilter?.mode === 'tag' ? this.tagFilter.tagId : null;
     if (activeTagId && !tagsStore.tags.some((t) => t.id === activeTagId)) {
@@ -1020,6 +1064,7 @@ export class HistoryPageOrganizer {
       chatStats,
       tagsStore,
       tagFilter: this.tagFilter,
+      externalLinksStore,
     });
 
     this.lastTagCounts = result.tagCounts;
@@ -1126,6 +1171,7 @@ export class HistoryPageOrganizer {
               onClick: (anchorEl) => {
                 this.chainPopover.close();
                 this.tagFilterPopover.close();
+                this.externalLinkPopover.close();
                 this.rowTagPopover.toggle(
                   anchorEl,
                   {
@@ -1177,6 +1223,15 @@ export class HistoryPageOrganizer {
                 tooltip: tagSummary.tooltip,
               }
             : undefined,
+          externalLink: vm.externalLink
+            ? {
+                promptId: vm.externalLink.promptId,
+                direction: vm.externalLink.direction,
+                accountLabel: vm.externalLink.accountLabel,
+                targetUrl: vm.externalLink.targetUrl,
+                note: vm.externalLink.note,
+              }
+            : undefined,
         },
         {
           onChainBadgeClick:
@@ -1184,6 +1239,7 @@ export class HistoryPageOrganizer {
               ? (anchorEl) => {
                   this.tagFilterPopover.close();
                   this.rowTagPopover.close();
+                  this.externalLinkPopover.close();
                   this.toggleChainPopover(anchorEl, vm.chainRootId!, row.index);
                 }
               : undefined,
@@ -1201,6 +1257,12 @@ export class HistoryPageOrganizer {
             this.closePopover();
             this.organizeNow();
           },
+          onExternalChipClick: (promptId, anchorEl) => {
+            this.chainPopover.close();
+            this.tagFilterPopover.close();
+            this.rowTagPopover.close();
+            this.externalLinkPopover.toggle(anchorEl, promptId, row.title);
+          },
         }
       );
     }
@@ -1210,6 +1272,9 @@ export class HistoryPageOrganizer {
     }
     if (this.tagFilterPopover.isOpen()) {
       this.tagFilterPopover.refresh();
+    }
+    if (this.externalLinkPopover.isOpen()) {
+      this.externalLinkPopover.refresh();
     }
   }
 
@@ -1381,6 +1446,7 @@ export class HistoryPageOrganizer {
     }
     this.tagFilterPopover.close();
     this.rowTagPopover.close();
+    this.externalLinkPopover.close();
     this.openRowTagKey = null;
   }
 

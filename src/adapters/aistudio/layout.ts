@@ -2,6 +2,7 @@ import { findLeftSidebar, findPromptTextarea, findRunSettingsPanel } from './sel
 
 export const WIDE_CHAT_ATTR = 'data-aispp-wide-chat';
 export const ZEN_HIDE_ATTR = 'data-aispp-zen-hide';
+export const CHAT_TOP_BANNER_ATTR = 'data-aispp-chat-banner';
 export type WideChatRole = 'turn' | 'prompt';
 
 export const WIDE_CHAT_CODE_SELECTORS = ['pre', 'ms-code-block'] as const;
@@ -453,5 +454,91 @@ export function applyZenModeTargets(doc: Document = document): number {
 export function clearZenModeTargets(doc: Document = document): void {
   doc.querySelectorAll(`[${ZEN_HIDE_ATTR}]`).forEach((el) => {
     el.removeAttribute(ZEN_HIDE_ATTR);
+  });
+}
+
+function findChatTopBannerAnchor(
+  doc: Document
+): { parent: HTMLElement; insertBefore: Node | null } | null {
+  // 1. Primary: directly above the scrollable chat message container (center pane, below header)
+  const scrollContainers = doc.querySelectorAll<HTMLElement>('ms-autoscroll-container');
+  for (const el of scrollContainers) {
+    if (isOwnUiNode(el)) continue;
+    if (el.closest('[role="dialog"], mat-dialog-container, .cdk-overlay-container')) continue;
+    const parent = el.parentElement;
+    if (parent && parent !== doc.body && parent !== doc.documentElement) {
+      return { parent, insertBefore: el };
+    }
+  }
+
+  // 2. Secondary: immediately after the prompt header bar
+  const promptHeader = doc.querySelector<HTMLElement>('ms-prompt-header');
+  if (
+    promptHeader &&
+    !isOwnUiNode(promptHeader) &&
+    promptHeader.parentElement &&
+    promptHeader.parentElement !== doc.body
+  ) {
+    return {
+      parent: promptHeader.parentElement,
+      insertBefore: promptHeader.nextSibling,
+    };
+  }
+
+  // 3. Fallback: top of the main chat renderer / <main> container (after any direct header child)
+  const mainCandidates = doc.querySelectorAll<HTMLElement>(
+    'ms-prompt-renderer, main, [role="main"]'
+  );
+  for (const mainEl of mainCandidates) {
+    if (isOwnUiNode(mainEl)) continue;
+    if (mainEl.closest('[role="dialog"], mat-dialog-container, .cdk-overlay-container')) continue;
+    const directHeader = mainEl.querySelector<HTMLElement>(
+      ':scope > ms-prompt-header, :scope > header, :scope > ms-toolbar'
+    );
+    if (directHeader && directHeader.parentElement === mainEl) {
+      return { parent: mainEl, insertBefore: directHeader.nextSibling };
+    }
+    return { parent: mainEl, insertBefore: mainEl.firstChild };
+  }
+
+  return null;
+}
+
+/**
+ * Mounts a slim, non-blocking Shadow DOM banner host at the top of AI Studio's chat view
+ * (below the prompt header and above the scrolling conversation thread).
+ */
+export function mountChatTopBanner(doc: Document, hostEl: HTMLElement): boolean {
+  const anchor = findChatTopBannerAnchor(doc);
+  if (!anchor) return false;
+
+  hostEl.setAttribute(CHAT_TOP_BANNER_ATTR, '1');
+  hostEl.setAttribute('data-aispp-root', '1');
+  hostEl.style.display = 'block';
+  hostEl.style.flexShrink = '0';
+  hostEl.style.width = '100%';
+  hostEl.style.boxSizing = 'border-box';
+
+  doc.querySelectorAll(`[${CHAT_TOP_BANNER_ATTR}="1"]`).forEach((el) => {
+    if (el !== hostEl) el.remove();
+  });
+
+  if (
+    hostEl.parentElement === anchor.parent &&
+    hostEl.nextSibling === anchor.insertBefore
+  ) {
+    return true;
+  }
+
+  anchor.parent.insertBefore(hostEl, anchor.insertBefore);
+  return true;
+}
+
+/**
+ * Cleanly removes any mounted chat-top banner host from the document.
+ */
+export function unmountChatTopBanner(doc: Document = document): void {
+  doc.querySelectorAll(`[${CHAT_TOP_BANNER_ATTR}="1"]`).forEach((el) => {
+    el.remove();
   });
 }

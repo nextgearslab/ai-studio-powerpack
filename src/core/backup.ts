@@ -83,7 +83,7 @@ const SETTINGS_PREFIX = 'aispp:settings:';
 const SAFETY_BACKUP_RE = /_backup_\d+$/;
 const TRANSIENT_SUFFIXES = [':pendingHandoff', ':pendingLink', ':modalDrafts'] as const;
 const TRANSIENT_EXACT_KEYS = new Set<string>([STORAGE_KEYS.HEALTH_HISTORY]);
-const ACCOUNT_SCOPED_DATA_SUBKEYS = new Set(['pins', 'chatStats', 'tags']);
+const ACCOUNT_SCOPED_DATA_SUBKEYS = new Set(['pins', 'chatStats', 'tags', 'externalLinks']);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -295,6 +295,10 @@ function summarizeCategoryEntries(
         if (key.endsWith(':tags') && Array.isArray(value.tags)) {
           const tagCount = value.tags.length;
           if (tagCount > 0) parts.push(pluralize(tagCount, 'tag'));
+        }
+        if (key.endsWith(':externalLinks') && isPlainObject(value.links)) {
+          const extCount = Object.keys(value.links).length;
+          if (extCount > 0) parts.push(pluralize(extCount, 'external link'));
         }
       } else if (Array.isArray(value)) {
         const subkey = key.split(':').pop() ?? '';

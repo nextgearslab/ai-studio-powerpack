@@ -294,6 +294,14 @@ export interface LibraryRowTagSummarySpec {
   tooltip: string;
 }
 
+export interface LibraryRowExternalLinkSpec {
+  promptId: string;
+  direction: 'moved_out' | 'continued_from';
+  accountLabel: string;
+  targetUrl: string;
+  note?: string;
+}
+
 export interface LibraryRowBadgeSpec {
   isPinned: boolean;
   chainCount: number;
@@ -306,12 +314,14 @@ export interface LibraryRowBadgeSpec {
   showLink: boolean;
   metaItems?: readonly LibraryRowMetaItem[];
   tags?: LibraryRowTagSummarySpec;
+  externalLink?: LibraryRowExternalLinkSpec;
 }
 
 export interface LibraryRowBadgeCallbacks {
   onChainBadgeClick?: (anchorEl: HTMLElement) => void;
   onLinkClick?: (anchorEl: HTMLElement) => void;
   onTagChipClick?: (tagId: string, anchorEl: HTMLElement) => void;
+  onExternalChipClick?: (promptId: string, anchorEl: HTMLElement) => void;
 }
 
 export interface LibraryRowTagButtonSpec {
@@ -496,6 +506,8 @@ export interface AiStudioActions {
   clearWideChatContainers(root?: Document): void;
   applyZenModeTargets(doc?: Document): number;
   clearZenModeTargets(doc?: Document): void;
+  mountChatTopBanner(doc: Document, hostEl: HTMLElement): boolean;
+  unmountChatTopBanner(doc?: Document): void;
   mountLibraryToolbar(doc: Document, hostEl: HTMLElement): boolean;
   unmountLibraryToolbar(doc?: Document): void;
   openLibraryRow(row: LibraryRowInfo, navigateFn?: (url: string) => void): boolean;

@@ -605,7 +605,8 @@ describe('AI Studio /library adapter', () => {
 
     // Row 1: exact concise date from DOM timestamp attribute, preserving original text in tooltip
     const disp1 = trs[1].querySelector<HTMLElement>(`[${LIBRARY_UPDATED_DISPLAY_ATTR}="1"]`);
-    expect(disp1?.querySelector('.aispp-lib-updated-primary')?.textContent).toBe('Dec 12');
+    const expectedAttrDate = new Date().getFullYear() === 2026 ? 'Dec 12' : 'Dec 12, 2026';
+    expect(disp1?.querySelector('.aispp-lib-updated-primary')?.textContent).toBe(expectedAttrDate);
     expect(disp1?.getAttribute('title')).toContain('AI Studio: 2 weeks ago');
 
     // Injected library CSS unclips Updated column with comfortable min-width and nowrap

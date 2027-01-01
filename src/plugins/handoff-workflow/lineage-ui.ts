@@ -31,6 +31,11 @@ import {
   type LineageStore,
   type LineageTreeNode,
 } from './lineage';
+import {
+  getExternalLink,
+  type ExternalLinksStore,
+} from './external-links';
+import { formatExternalCompactBadge } from './external-links-ui';
 import type { HandoffHistoryEntry } from './state';
 
 export const PROMPT_BASE_URL = 'https://aistudio.google.com/prompts';
@@ -761,6 +766,7 @@ export class LineageQuickJumpPopover {
 export interface LineageMapModalCallbacks {
   getStore: () => LineageStore;
   getChatStats?: () => ChatStatsMap;
+  getExternalLinksStore?: () => ExternalLinksStore;
   getHistory: () => Promise<HandoffHistoryEntry[]>;
   getCurrentChatId: () => string | null;
   getCurrentChatTitle: () => string;
@@ -775,6 +781,8 @@ export interface LineageMapModalCallbacks {
   onRemoveNode: (chatId: string) => Promise<void>;
   onRenameChain?: (rootId: string, name: string) => Promise<void> | void;
   onSetNodeNote?: (promptId: string, note: string) => Promise<void> | void;
+  onEditExternalLink?: (promptId: string, title?: string) => void;
+  onCopyUrl?: (url: string) => Promise<boolean>;
   onNavigate?: (chatId: string) => void;
   onCopyBrief: (text: string) => Promise<void>;
   mountDialog: (id: string, dialogEl: HTMLDialogElement) => void;
@@ -1778,6 +1786,74 @@ export class LineageMapModal {
     const isPreviewOpen = Boolean(savedBrief && this.expandedBriefNodeIds.has(node.id));
     const isEditingNote = this.editingNoteNodeId === node.id;
     const isConfirmingRoot = isRoot && this.confirmingRootDeleteId === node.id;
+    const extLink = getExternalLink(this.cb.getExternalLinksStore?.(), node.id);
+
+    let externalSection: HTMLElement | null = null;
+    if (extLink) {
+      const isContinued = extLink.direction === 'continued_from';
+      const badgeLabel = formatExternalCompactBadge(extLink.direction, extLink.accountLabel);
+      const copyUrlBtn = h(
+        'button',
+        {
+          type: 'button',
+          className: 'aispp-btn aispp-btn-sm aispp-lineage-ext-copy',
+          title: `Copy ${extLink.targetUrl}`,
+          onClick: () => {
+            const copyPromise = this.cb.onCopyUrl
+              ? this.cb.onCopyUrl(extLink.targetUrl)
+              : Promise.resolve(false);
+            void copyPromise.then((ok) => {
+              if (!ok) return;
+              copyUrlBtn.textContent = 'Copied ✓';
+              copyUrlBtn.classList.add('is-copied');
+              this.cb.timers.setTimeout(() => {
+                copyUrlBtn.textContent = 'Copy URL';
+                copyUrlBtn.classList.remove('is-copied');
+              }, 1800);
+            });
+          },
+        },
+        'Copy URL'
+      );
+
+      externalSection = h(
+        'div',
+        {
+          className: `aispp-lineage-ext-row${isContinued ? ' is-continued-from' : ' is-moved-out'}`,
+          dataset: { externalPromptId: node.id, externalDirection: extLink.direction },
+        },
+        h(
+          'span',
+          {
+            className: `aispp-lineage-ext-pill${isContinued ? ' is-continued-from' : ' is-moved-out'}`,
+          },
+          badgeLabel
+        ),
+        extLink.note
+          ? h(
+              'span',
+              { className: 'aispp-lineage-ext-note', title: extLink.note },
+              extLink.note
+            )
+          : null,
+        h(
+          'span',
+          { className: 'aispp-lineage-ext-actions' },
+          h(
+            'a',
+            {
+              href: extLink.targetUrl,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              className: `aispp-lineage-ext-link${isContinued ? ' is-continued-from' : ' is-moved-out'}`,
+              title: 'Right-click → Open link as [Profile]',
+            },
+            'Open link ↗'
+          ),
+          copyUrlBtn
+        )
+      );
+    }
 
     const actions: HTMLElement[] = [
       createPromptLink(
@@ -1804,6 +1880,25 @@ export class LineageMapModal {
         '📝 Note'
       ),
     ];
+
+    if (this.cb.onEditExternalLink) {
+      actions.push(
+        h(
+          'button',
+          {
+            type: 'button',
+            className: `aispp-btn aispp-btn-sm${extLink ? ' aispp-lineage-ext-edit-btn' : ''}`,
+            title: extLink
+              ? 'Edit external cross-account link'
+              : 'Mark this chat as moved to / continued from another account',
+            onClick: () => {
+              this.cb.onEditExternalLink?.(node.id, displayTitle);
+            },
+          },
+          extLink ? '↗ Edit External' : '↗ Mark External'
+        )
+      );
+    }
 
     if (savedBrief) {
       actions.push(
@@ -1996,6 +2091,7 @@ export class LineageMapModal {
         pills.length > 0 ? h('div', { className: 'aispp-lineage-node-pills' }, pills) : null
       ),
       noteSection,
+      externalSection,
       stepStatsRow,
       h(
         'div',

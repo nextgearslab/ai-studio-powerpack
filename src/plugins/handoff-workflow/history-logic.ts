@@ -45,6 +45,12 @@ import {
 export { resolveStepTimestampMs };
 import { DEFAULT_RENAME_PREFIX, type HandoffHistoryEntry } from './state';
 import {
+  createEmptyExternalLinksStore,
+  getEffectiveExternalLink,
+  type ExternalContinuation,
+  type ExternalLinksStore,
+} from './external-links';
+import {
   countTaggedEntities,
   createEmptyTagsStore,
   getEffectiveTags,
@@ -187,6 +193,8 @@ export interface HistoryRowViewModel {
   isGroupedChainRow: boolean;
   /** Effective deduped tags across `memberPromptIds`. */
   effectiveTags: ChatTag[];
+  /** Effective external cross-account continuation link across `memberPromptIds`, if any. */
+  externalLink: ExternalContinuation | null;
 }
 
 export interface HistoryPopoverSummaryChip {
@@ -262,6 +270,7 @@ export interface OrganizeHistoryOptions {
   chatStats?: ChatStatsMap;
   tagsStore?: ChatTagsStore | null;
   tagFilter?: TagFilter;
+  externalLinksStore?: ExternalLinksStore | null;
   now?: number;
 }
 
@@ -1507,6 +1516,7 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
   const renamePrefix = options.renamePrefix;
   const tagsStore = options.tagsStore ?? createEmptyTagsStore();
   const tagFilter: TagFilter = options.tagFilter ?? null;
+  const externalLinksStore = options.externalLinksStore ?? createEmptyExternalLinksStore();
   const now = options.now ?? Date.now();
 
   // 1. Index lineage chains & node metadata in O(V + E)
@@ -1804,6 +1814,7 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
     const memberPromptIds = Array.from(memberSet);
     const isGroupedChainRow = isGroupedChainHead && memberPromptIds.length > 1;
     const effectiveTags = getEffectiveTags(tagsStore, memberPromptIds);
+    const externalLink = getEffectiveExternalLink(externalLinksStore, memberPromptIds);
 
     let matchesTab = true;
     switch (filter) {
@@ -2006,6 +2017,7 @@ export function organizeHistoryRows(options: OrganizeHistoryOptions): OrganizeHi
       memberPromptIds,
       isGroupedChainRow,
       effectiveTags,
+      externalLink,
     };
   }
 
