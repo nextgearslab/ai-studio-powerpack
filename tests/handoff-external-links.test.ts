@@ -22,12 +22,16 @@ import {
   EXTERNAL_LINKS_DATA_KEY,
   MAX_ACCOUNT_LABEL_LENGTH,
   MAX_EXTERNAL_NOTE_LENGTH,
+  MAX_SAVED_CUSTOM_LABELS,
   createEmptyExternalLinksStore,
   getEffectiveExternalLink,
   getExternalLink,
+  getQuickLabelChips,
   loadExternalLinks,
   normalizeExternalLinksStore,
+  removeCustomLabel,
   removeExternalLink,
+  saveCustomLabel,
   saveExternalLinks,
   setExternalLink,
   validateExternalUrl,
@@ -98,6 +102,26 @@ describe('validateExternalUrl', () => {
     expect(res2.ok).toBe(true);
     if (res2.ok) {
       expect(res2.url).toBe('http://localhost:3000/prompts/prompt_alpha_03');
+    }
+  });
+
+  it('strips _gl, _ga, _ga_*, and utm_* tracking params while preserving valid params and paths', () => {
+    const noisyAiStudioUrl =
+      'https://aistudio.google.com/prompts/prompt_alpha_04?_gl=1*abc123*_ga*987654*_ga_XYZ987*111&_ga=GA1.2.123&_ga_ABCD=GS1.1.999&utm_source=share&UTM_MEDIUM=copy#section';
+    const res1 = validateExternalUrl(noisyAiStudioUrl);
+    expect(res1.ok).toBe(true);
+    if (res1.ok) {
+      expect(res1.url).toBe('https://aistudio.google.com/prompts/prompt_alpha_04#section');
+    }
+
+    const mixedUrl =
+      'https://aistudio.google.com/prompts/prompt_alpha_05?authuser=1&_gl=1*noise&utm_campaign=handoff&model=gemini-2.5-pro&_ga_TEST=42';
+    const res2 = validateExternalUrl(mixedUrl);
+    expect(res2.ok).toBe(true);
+    if (res2.ok) {
+      expect(res2.url).toBe(
+        'https://aistudio.google.com/prompts/prompt_alpha_05?authuser=1&model=gemini-2.5-pro'
+      );
     }
   });
 
@@ -230,6 +254,98 @@ describe('External links store normalization, CRUD & limits', () => {
     const afterRemove = removeExternalLink(loaded, 'prompt_alpha_01');
     expect(getExternalLink(afterRemove, 'prompt_alpha_01')).toBeNull();
     expect(removeExternalLink(afterRemove, 'nonexistent_id')).toEqual(afterRemove);
+  });
+});
+
+describe('Custom saved account labels & quick chips', () => {
+  it('saves custom labels to front, dedupes case-insensitively, skips defaults, and enforces cap & length', () => {
+    let store = createEmptyExternalLinksStore();
+
+    // Skips empty & built-in defaults (case-insensitive)
+    expect(saveCustomLabel(store, '   ').savedLabels).toBeUndefined();
+    expect(saveCustomLabel(store, 'free').savedLabels).toBeUndefined();
+    expect(saveCustomLabel(store, 'PRO').savedLabels).toBeUndefined();
+    expect(saveCustomLabel(store, 'Alt').savedLabels).toBeUndefined();
+    expect(saveCustomLabel(store, 'work').savedLabels).toBeUndefined();
+
+    // Adds custom labels to front
+    store = saveCustomLabel(store, '  Account B  ');
+    store = saveCustomLabel(store, 'Alt Profile');
+    expect(store.savedLabels).toEqual(['Alt Profile', 'Account B']);
+
+    // Case-insensitive duplicate moves to front and updates casing
+    store = saveCustomLabel(store, 'account b');
+    expect(store.savedLabels).toEqual(['account b', 'Alt Profile']);
+
+    // Enforces MAX_ACCOUNT_LABEL_LENGTH (24)
+    const longCustom = '   Secondary   Research   Profile   Exceeding   Max   Length   ';
+    store = saveCustomLabel(store, longCustom);
+    expect(store.savedLabels![0].length).toBeLessThanOrEqual(MAX_ACCOUNT_LABEL_LENGTH);
+
+    // Enforces MAX_SAVED_CUSTOM_LABELS cap (10)
+    let capped = createEmptyExternalLinksStore();
+    for (let i = 1; i <= MAX_SAVED_CUSTOM_LABELS + 4; i++) {
+      capped = saveCustomLabel(capped, `Profile ${i}`);
+    }
+    expect(capped.savedLabels).toHaveLength(MAX_SAVED_CUSTOM_LABELS);
+    expect(capped.savedLabels![0]).toBe(`Profile ${MAX_SAVED_CUSTOM_LABELS + 4}`);
+  });
+
+  it('removes saved custom labels cleanly without altering existing chat links', () => {
+    let store = createEmptyExternalLinksStore();
+    store = setExternalLink(store, {
+      promptId: 'prompt_alpha_01',
+      targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_02',
+      accountLabel: 'Account B',
+      direction: 'moved_out',
+      updatedAt: 1700000500000,
+    }).store;
+    store = saveCustomLabel(store, 'Account B');
+    store = saveCustomLabel(store, 'Alt Profile');
+
+    // Case-insensitive removal preserves links
+    const afterOne = removeCustomLabel(store, 'account b');
+    expect(afterOne.savedLabels).toEqual(['Alt Profile']);
+    expect(getExternalLink(afterOne, 'prompt_alpha_01')?.accountLabel).toBe('Account B');
+
+    // Removing last custom label omits savedLabels cleanly
+    const afterAll = removeCustomLabel(afterOne, 'Alt Profile');
+    expect(afterAll.savedLabels).toBeUndefined();
+    expect(getExternalLink(afterAll, 'prompt_alpha_01')?.accountLabel).toBe('Account B');
+  });
+
+  it('returns saved custom chips (removable) before built-in defaults (non-removable)', () => {
+    // Backward compatibility: v1 store without savedLabels field
+    const legacyV1 = normalizeExternalLinksStore({
+      version: 1,
+      links: {
+        prompt_alpha_01: {
+          promptId: 'prompt_alpha_01',
+          targetUrl: 'https://aistudio.google.com/prompts/prompt_alpha_02',
+          accountLabel: 'Free',
+          direction: 'moved_out',
+          updatedAt: 1700000600000,
+        },
+      },
+    });
+    expect(legacyV1.savedLabels).toBeUndefined();
+    expect(getQuickLabelChips(legacyV1)).toEqual([
+      { label: 'Free', removable: false },
+      { label: 'Pro', removable: false },
+      { label: 'Alt', removable: false },
+      { label: 'Work', removable: false },
+    ]);
+
+    let withCustom = saveCustomLabel(legacyV1, 'Account B');
+    withCustom = saveCustomLabel(withCustom, 'Alt Profile');
+    expect(getQuickLabelChips(withCustom)).toEqual([
+      { label: 'Alt Profile', removable: true },
+      { label: 'Account B', removable: true },
+      { label: 'Free', removable: false },
+      { label: 'Pro', removable: false },
+      { label: 'Alt', removable: false },
+      { label: 'Work', removable: false },
+    ]);
   });
 });
 
@@ -483,6 +599,69 @@ describe('Adapter UI integration: /library chip, in-chat banner, and modal edito
 
     modal.dispose();
     expect(mountedDlg).toBeNull();
+  });
+
+  it('renders custom chips with × removal before defaults and highlights active chip case-insensitively', async () => {
+    let store = saveCustomLabel(createEmptyExternalLinksStore(), 'Account B');
+    store = saveCustomLabel(store, 'Alt Profile');
+    let mountedDlg: HTMLDialogElement | null = null;
+
+    const modal = new ExternalLinkModal({
+      getStore: () => store,
+      getCurrentChatInfo: () => ({ promptId: 'prompt_alpha_01', title: 'Project Alpha' }),
+      onSave: async () => ({ ok: true }),
+      onRemove: async () => {},
+      onRemoveCustomLabel: async (label) => {
+        store = removeCustomLabel(store, label);
+      },
+      mountDialog: (_id, dlg) => {
+        mountedDlg = dlg;
+        document.body.appendChild(dlg);
+      },
+      unmountDialog: () => {
+        mountedDlg?.remove();
+        mountedDlg = null;
+      },
+    });
+
+    modal.open();
+    expect(mountedDlg).not.toBeNull();
+
+    const chipItems = Array.from(
+      mountedDlg!.querySelectorAll<HTMLElement>('.aispp-ext-quick-chip-item')
+    );
+    expect(chipItems.map((el) => el.dataset.label)).toEqual([
+      'Alt Profile',
+      'Account B',
+      'Free',
+      'Pro',
+      'Alt',
+      'Work',
+    ]);
+    expect(chipItems[0].querySelector('button[aria-label="Remove saved label"]')).not.toBeNull();
+    expect(chipItems[2].querySelector('button[aria-label="Remove saved label"]')).toBeNull();
+
+    // Typing a custom label highlights matching chip case-insensitively
+    const labelInput = mountedDlg!.querySelector<HTMLInputElement>('.aispp-ext-label-input')!;
+    labelInput.value = 'account b';
+    labelInput.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(chipItems[1].classList.contains('is-active')).toBe(true);
+    expect(chipItems[0].classList.contains('is-active')).toBe(false);
+
+    // Clicking × removes the custom chip without overwriting the input value
+    const removeBtn = chipItems[0].querySelector<HTMLButtonElement>(
+      'button[aria-label="Remove saved label"]'
+    )!;
+    removeBtn.click();
+    await Promise.resolve();
+
+    const remainingLabels = Array.from(
+      mountedDlg!.querySelectorAll<HTMLElement>('.aispp-ext-quick-chip-item')
+    ).map((el) => el.dataset.label);
+    expect(remainingLabels).toEqual(['Account B', 'Free', 'Pro', 'Alt', 'Work']);
+    expect(labelInput.value).toBe('account b');
+
+    modal.dispose();
   });
 });
 

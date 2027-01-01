@@ -2456,6 +2456,7 @@ dialog.aispp-ext-dialog[open] {
 
 .aispp-ext-dir-btn:focus-visible,
 .aispp-ext-quick-chip:focus-visible,
+.aispp-ext-quick-chip-remove:focus-visible,
 .aispp-ext-pop-link:focus-visible,
 .aispp-lineage-ext-link:focus-visible {
   outline: 2px solid var(--aispp-accent);
@@ -2479,6 +2480,7 @@ dialog.aispp-ext-dialog[open] {
   font-family: var(--aispp-font);
   font-size: 11px;
   font-weight: 500;
+  line-height: 1.5;
   cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
@@ -2493,6 +2495,61 @@ dialog.aispp-ext-dialog[open] {
   border-color: var(--aispp-accent);
   color: var(--aispp-accent);
   font-weight: 600;
+}
+
+.aispp-ext-quick-chip-wrap {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--aispp-border);
+  background: var(--aispp-surface);
+  overflow: hidden;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.aispp-ext-quick-chip-wrap:hover {
+  background: var(--aispp-surface-2);
+}
+
+.aispp-ext-quick-chip-wrap.is-active {
+  background: rgba(138, 180, 248, 0.18);
+  border-color: var(--aispp-accent);
+}
+
+.aispp-ext-quick-chip.is-custom-main {
+  border: none;
+  background: transparent;
+  border-radius: 999px 0 0 999px;
+  padding: 2px 5px 2px 9px;
+  color: var(--aispp-text);
+}
+
+.aispp-ext-quick-chip-wrap.is-active .aispp-ext-quick-chip.is-custom-main {
+  color: var(--aispp-accent);
+  font-weight: 600;
+}
+
+.aispp-ext-quick-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 6px 0 3px;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: var(--aispp-muted);
+  font-family: var(--aispp-font);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+
+.aispp-ext-quick-chip-remove:hover {
+  opacity: 1;
+  color: #f28b82;
+  background: rgba(242, 139, 130, 0.16);
 }
 
 .aispp-ext-tip {

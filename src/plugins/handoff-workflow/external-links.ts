@@ -1,10 +1,16 @@
 export const EXTERNAL_LINKS_DATA_KEY = 'externalLinks';
 export const MAX_ACCOUNT_LABEL_LENGTH = 24;
 export const MAX_EXTERNAL_NOTE_LENGTH = 140;
+export const MAX_SAVED_CUSTOM_LABELS = 10;
 
 export const QUICK_ACCOUNT_LABELS = ['Free', 'Pro', 'Alt', 'Work'] as const;
 
 export type ExternalDirection = 'moved_out' | 'continued_from';
+
+export interface QuickLabelChip {
+  label: string;
+  removable: boolean;
+}
 
 export interface ExternalContinuation {
   promptId: string;
@@ -18,6 +24,7 @@ export interface ExternalContinuation {
 export interface ExternalLinksStore {
   version: 1;
   links: Record<string, ExternalContinuation>;
+  savedLabels?: string[];
 }
 
 export interface ExternalLinksStorageLike {
@@ -46,11 +53,52 @@ export interface SetExternalLinkResult {
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ALLOWED_PROTOCOLS = new Set(['https:', 'http:']);
+const DEFAULT_LABEL_LOWER_SET = new Set<string>(
+  QUICK_ACCOUNT_LABELS.map((label) => label.toLowerCase())
+);
 
 function isSafeKey(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false;
   const trimmed = raw.trim();
   return trimmed.length > 0 && !FORBIDDEN_KEYS.has(trimmed);
+}
+
+function isTrackingQueryParam(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower === '_gl' ||
+    lower === '_ga' ||
+    lower.startsWith('_ga_') ||
+    lower.startsWith('utm_')
+  );
+}
+
+function normalizeSavedLabels(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  const seenLower = new Set<string>();
+
+  for (const item of raw) {
+    const clean = normalizeAccountLabel(item);
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (DEFAULT_LABEL_LOWER_SET.has(lower) || seenLower.has(lower)) continue;
+    seenLower.add(lower);
+    out.push(clean);
+    if (out.length >= MAX_SAVED_CUSTOM_LABELS) break;
+  }
+
+  return out.length > 0 ? out : undefined;
+}
+
+function buildStore(
+  links: Record<string, ExternalContinuation>,
+  savedLabels?: string[]
+): ExternalLinksStore {
+  const cleanLabels = normalizeSavedLabels(savedLabels);
+  return cleanLabels
+    ? { version: 1, links, savedLabels: cleanLabels }
+    : { version: 1, links };
 }
 
 export function createEmptyExternalLinksStore(): ExternalLinksStore {
@@ -111,6 +159,16 @@ export function validateExternalUrl(raw: string): ValidateExternalUrlResult {
     return { ok: false, error: 'Enter a valid URL with a host name.' };
   }
 
+  const keysToStrip: string[] = [];
+  for (const key of parsed.searchParams.keys()) {
+    if (isTrackingQueryParam(key)) {
+      keysToStrip.push(key);
+    }
+  }
+  for (const key of keysToStrip) {
+    parsed.searchParams.delete(key);
+  }
+
   return { ok: true, url: parsed.toString() };
 }
 
@@ -154,10 +212,7 @@ export function normalizeExternalLinksStore(raw: unknown): ExternalLinksStore {
     }
   }
 
-  return {
-    version: 1,
-    links,
-  };
+  return buildStore(links, src.savedLabels);
 }
 
 export async function loadExternalLinks(
@@ -216,13 +271,13 @@ export function setExternalLink(
   };
 
   return {
-    store: {
-      version: 1,
-      links: {
+    store: buildStore(
+      {
         ...safeStore.links,
         [promptId]: entry,
       },
-    },
+      safeStore.savedLabels
+    ),
     entry,
   };
 }
@@ -239,10 +294,72 @@ export function removeExternalLink(
   }
   const nextLinks: Record<string, ExternalContinuation> = { ...safeStore.links };
   delete nextLinks[id];
-  return {
-    version: 1,
-    links: nextLinks,
-  };
+  return buildStore(nextLinks, safeStore.savedLabels);
+}
+
+/**
+ * Saves a custom account/profile label to the front of `store.savedLabels`.
+ * Skips empty values and built-in default labels (case-insensitive), deduplicates
+ * case-insensitively (moving to front & refreshing casing), and enforces max cap/length.
+ */
+export function saveCustomLabel(
+  store: ExternalLinksStore,
+  label: string
+): ExternalLinksStore {
+  const safeStore = normalizeExternalLinksStore(store);
+  const clean = normalizeAccountLabel(label);
+  if (!clean) return safeStore;
+
+  const lower = clean.toLowerCase();
+  if (DEFAULT_LABEL_LOWER_SET.has(lower)) {
+    return safeStore;
+  }
+
+  const existing = safeStore.savedLabels ?? [];
+  const filtered = existing.filter((item) => item.toLowerCase() !== lower);
+  const nextLabels = [clean, ...filtered].slice(0, MAX_SAVED_CUSTOM_LABELS);
+
+  return buildStore(safeStore.links, nextLabels);
+}
+
+/**
+ * Removes a saved custom label (case-insensitive) without altering existing chat links.
+ */
+export function removeCustomLabel(
+  store: ExternalLinksStore,
+  label: string
+): ExternalLinksStore {
+  const safeStore = normalizeExternalLinksStore(store);
+  const clean = normalizeAccountLabel(label);
+  if (!clean || !safeStore.savedLabels || safeStore.savedLabels.length === 0) {
+    return safeStore;
+  }
+
+  const lower = clean.toLowerCase();
+  const nextLabels = safeStore.savedLabels.filter((item) => item.toLowerCase() !== lower);
+  if (nextLabels.length === safeStore.savedLabels.length) {
+    return safeStore;
+  }
+
+  return buildStore(safeStore.links, nextLabels);
+}
+
+/**
+ * Returns 1-click quick label chips: user's saved custom labels first (`removable: true`),
+ * followed by the built-in default presets (`removable: false`).
+ */
+export function getQuickLabelChips(
+  store?: ExternalLinksStore | null
+): QuickLabelChip[] {
+  const custom = normalizeSavedLabels(store?.savedLabels) ?? [];
+  const chips: QuickLabelChip[] = custom.map((label) => ({
+    label,
+    removable: true,
+  }));
+  for (const label of QUICK_ACCOUNT_LABELS) {
+    chips.push({ label, removable: false });
+  }
+  return chips;
 }
 
 export function getExternalLink(

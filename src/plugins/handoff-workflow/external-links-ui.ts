@@ -4,8 +4,8 @@ import { getViewportSize, listenViewportResize } from '../../core/ui/position';
 import {
   MAX_ACCOUNT_LABEL_LENGTH,
   MAX_EXTERNAL_NOTE_LENGTH,
-  QUICK_ACCOUNT_LABELS,
   getExternalLink,
+  getQuickLabelChips,
   normalizeAccountLabel,
   validateExternalUrl,
   type ExternalContinuation,
@@ -267,6 +267,7 @@ export interface ExternalLinkModalCallbacks {
     note?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
   onRemove: (promptId: string) => Promise<void>;
+  onRemoveCustomLabel?: (label: string) => Promise<void> | void;
   mountDialog: (id: string, dlg: HTMLDialogElement) => void;
   unmountDialog: (id: string) => void;
 }
@@ -281,6 +282,7 @@ export class ExternalLinkModal {
   private subEl: HTMLDivElement | null = null;
   private bodyEl: HTMLDivElement | null = null;
   private footEl: HTMLDivElement | null = null;
+  private refreshChipsFn: (() => void) | null = null;
 
   private activePromptId: string | null = null;
   private direction: ExternalDirection = 'moved_out';
@@ -296,6 +298,11 @@ export class ExternalLinkModal {
 
   isOpen(): boolean {
     return Boolean(this.dialogEl?.open);
+  }
+
+  refreshChips(): void {
+    if (!this.isOpen()) return;
+    this.refreshChipsFn?.();
   }
 
   open(target?: { promptId?: string | null; title?: string }): void {
@@ -361,6 +368,7 @@ export class ExternalLinkModal {
     this.subEl = null;
     this.bodyEl = null;
     this.footEl = null;
+    this.refreshChipsFn = null;
     this.activePromptId = null;
     this.saving = false;
   }
@@ -435,6 +443,7 @@ export class ExternalLinkModal {
 
     clearChildren(body);
     clearChildren(foot);
+    this.refreshChipsFn = null;
 
     const promptId = this.activePromptId;
     if (!promptId) {
@@ -504,15 +513,100 @@ export class ExternalLinkModal {
       continuedBtn.setAttribute('aria-pressed', String(this.direction === 'continued_from'));
     };
 
-    const quickChipBtns: HTMLButtonElement[] = [];
-    const syncQuickChips = () => {
+    const quickChipsRow = h('div', {
+      className: 'aispp-ext-quick-chips',
+      role: 'group',
+      'aria-label': 'Quick account labels',
+    });
+
+    const syncQuickChipsActive = () => {
       const normalized = normalizeAccountLabel(this.accountLabel).toLowerCase();
-      for (const btn of quickChipBtns) {
-        const chipVal = (btn.dataset.label || '').toLowerCase();
-        const active = normalized.length > 0 && chipVal === normalized;
-        btn.classList.toggle('is-active', active);
-        btn.setAttribute('aria-pressed', String(active));
+      quickChipsRow
+        .querySelectorAll<HTMLElement>('.aispp-ext-quick-chip-item')
+        .forEach((itemEl) => {
+          const chipVal = (itemEl.dataset.label || '').toLowerCase();
+          const active = normalized.length > 0 && chipVal === normalized;
+          itemEl.classList.toggle('is-active', active);
+          const selectBtn = itemEl.matches('button')
+            ? itemEl
+            : itemEl.querySelector<HTMLButtonElement>('.aispp-ext-quick-chip');
+          selectBtn?.setAttribute('aria-pressed', String(active));
+        });
+    };
+
+    const renderQuickChips = () => {
+      clearChildren(quickChipsRow);
+      const chips = getQuickLabelChips(this.cb.getStore());
+      for (const chip of chips) {
+        if (chip.removable) {
+          const selectBtn = h(
+            'button',
+            {
+              type: 'button',
+              className: 'aispp-ext-quick-chip is-custom-main',
+              dataset: { label: chip.label },
+              'aria-pressed': 'false',
+              onClick: () => {
+                this.accountLabel = chip.label;
+                labelInput.value = chip.label;
+                formErrorEl.hidden = true;
+                syncQuickChipsActive();
+                urlInput.focus();
+              },
+            },
+            chip.label
+          );
+          const removeBtn = h(
+            'button',
+            {
+              type: 'button',
+              className: 'aispp-ext-quick-chip-remove',
+              title: `Remove "${chip.label}"`,
+              'aria-label': 'Remove saved label',
+              onClick: (e: MouseEvent) => {
+                e.preventDefault();
+                e.stopPropagation();
+                void Promise.resolve(this.cb.onRemoveCustomLabel?.(chip.label)).then(() => {
+                  renderQuickChips();
+                });
+              },
+            },
+            '×'
+          );
+          quickChipsRow.appendChild(
+            h(
+              'span',
+              {
+                className: 'aispp-ext-quick-chip-item aispp-ext-quick-chip-wrap is-custom',
+                dataset: { label: chip.label, removable: 'true' },
+              },
+              selectBtn,
+              removeBtn
+            )
+          );
+        } else {
+          quickChipsRow.appendChild(
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'aispp-ext-quick-chip-item aispp-ext-quick-chip',
+                dataset: { label: chip.label, removable: 'false' },
+                'aria-pressed': 'false',
+                onClick: () => {
+                  this.accountLabel = chip.label;
+                  labelInput.value = chip.label;
+                  formErrorEl.hidden = true;
+                  syncQuickChipsActive();
+                  urlInput.focus();
+                },
+              },
+              chip.label
+            )
+          );
+        }
       }
+      syncQuickChipsActive();
     };
 
     const labelInput = h('input', {
@@ -525,7 +619,7 @@ export class ExternalLinkModal {
       onInput: (e: Event) => {
         this.accountLabel = (e.target as HTMLInputElement).value;
         formErrorEl.hidden = true;
-        syncQuickChips();
+        syncQuickChipsActive();
       },
       onKeydown: (e: KeyboardEvent) => {
         if (e.key === 'Enter') {
@@ -535,27 +629,8 @@ export class ExternalLinkModal {
       },
     });
 
-    for (const preset of QUICK_ACCOUNT_LABELS) {
-      const chip = h(
-        'button',
-        {
-          type: 'button',
-          className: 'aispp-ext-quick-chip',
-          dataset: { label: preset },
-          'aria-pressed': 'false',
-          onClick: () => {
-            this.accountLabel = preset;
-            labelInput.value = preset;
-            formErrorEl.hidden = true;
-            syncQuickChips();
-            urlInput.focus();
-          },
-        },
-        preset
-      );
-      quickChipBtns.push(chip);
-    }
-    syncQuickChips();
+    this.refreshChipsFn = renderQuickChips;
+    renderQuickChips();
 
     const updateLiveUrlValidation = (showWhenEmpty: boolean): boolean => {
       const raw = this.targetUrl;
@@ -684,7 +759,7 @@ export class ExternalLinkModal {
         { className: 'aispp-ext-field' },
         h('label', { className: 'aispp-ext-field-label' }, 'Account / Profile label'),
         labelInput,
-        h('div', { className: 'aispp-ext-quick-chips', role: 'group', 'aria-label': 'Quick account labels' }, ...quickChipBtns)
+        quickChipsRow
       ),
       h(
         'div',

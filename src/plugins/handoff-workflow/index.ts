@@ -107,7 +107,9 @@ import {
   createEmptyExternalLinksStore,
   getExternalLink,
   normalizeExternalLinksStore,
+  removeCustomLabel,
   removeExternalLink,
+  saveCustomLabel,
   setExternalLink,
   type ExternalDirection,
   type ExternalLinksStore,
@@ -517,6 +519,7 @@ class HandoffWorkflowController {
       }),
       onSave: (entry) => this.handleSaveExternalLink(entry),
       onRemove: (promptId) => this.handleRemoveExternalLink(promptId),
+      onRemoveCustomLabel: (label) => this.handleRemoveCustomLabel(label),
       mountDialog: (id, dlg) => ctx.ui.mountDialog(id, dlg),
       unmountDialog: (id) => ctx.ui.unmountDialog(id),
     });
@@ -4091,6 +4094,7 @@ class HandoffWorkflowController {
       typeof location !== 'undefined' ? location.pathname : ''
     );
     this.externalLinkBanner?.sync(true);
+    this.externalLinkModal?.refreshChips();
     this.historyOrganizer?.handleExternalLinksUpdated();
     this.refreshLineageViewsIfOpen();
   }
@@ -4111,11 +4115,11 @@ class HandoffWorkflowController {
       createEmptyExternalLinksStore(),
       (raw) => {
         const res = setExternalLink(normalizeExternalLinksStore(raw), entry);
-        if (res.error) {
-          error = res.error;
+        if (res.error || !res.entry) {
+          error = res.error ?? 'Could not save external link.';
           return res.store;
         }
-        return res.store;
+        return saveCustomLabel(res.store, res.entry.accountLabel);
       }
     );
 
@@ -4132,6 +4136,18 @@ class HandoffWorkflowController {
       { level: 'info', durationMs: 2400 }
     );
     return { ok: true };
+  }
+
+  private async handleRemoveCustomLabel(label: string): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    const updated = await ctx.storage.mutateData<ExternalLinksStore>(
+      EXTERNAL_LINKS_DATA_KEY,
+      createEmptyExternalLinksStore(),
+      (raw) => removeCustomLabel(normalizeExternalLinksStore(raw), label)
+    );
+    this.applyUpdatedExternalLinksStore(updated);
   }
 
   private async handleRemoveExternalLink(promptId: string): Promise<void> {
