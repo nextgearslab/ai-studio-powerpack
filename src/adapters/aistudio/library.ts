@@ -660,7 +660,9 @@ tr:focus-within .aispp-lib-tag-btn,
   user-select: none;
 }
 
-.aispp-lib-ext-chip {
+.aispp-lib-ext-chip,
+.aispp-lib-ext-chip:link,
+.aispp-lib-ext-chip:visited {
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -674,6 +676,7 @@ tr:focus-within .aispp-lib-tag-btn,
   font-size: 10.5px;
   font-weight: 600;
   line-height: 1.35;
+  text-decoration: none;
   cursor: pointer;
   white-space: nowrap;
   overflow: hidden;
@@ -685,9 +688,12 @@ tr:focus-within .aispp-lib-tag-btn,
   filter: brightness(1.12);
   background: rgba(253, 214, 99, 0.24);
   border-color: rgba(253, 214, 99, 0.78);
+  text-decoration: none;
 }
 
-.aispp-lib-ext-chip.is-continued-from {
+.aispp-lib-ext-chip.is-continued-from,
+.aispp-lib-ext-chip.is-continued-from:link,
+.aispp-lib-ext-chip.is-continued-from:visited {
   border-color: rgba(56, 189, 248, 0.48);
   background: rgba(56, 189, 248, 0.14);
   color: #7dd3fc;
@@ -696,6 +702,7 @@ tr:focus-within .aispp-lib-tag-btn,
 .aispp-lib-ext-chip.is-continued-from:hover {
   background: rgba(56, 189, 248, 0.24);
   border-color: rgba(56, 189, 248, 0.78);
+  text-decoration: none;
 }
 
 .aispp-lib-ext-chip:focus-visible {
@@ -908,7 +915,9 @@ tr:focus-within .aispp-lib-tag-btn,
     border-color: rgba(95, 99, 104, 0.28);
     background: rgba(95, 99, 104, 0.08);
   }
-  .aispp-lib-ext-chip {
+  .aispp-lib-ext-chip,
+  .aispp-lib-ext-chip:link,
+  .aispp-lib-ext-chip:visited {
     color: #b06000;
     border-color: rgba(249, 171, 0, 0.45);
     background: rgba(249, 171, 0, 0.14);
@@ -917,7 +926,9 @@ tr:focus-within .aispp-lib-tag-btn,
     background: rgba(249, 171, 0, 0.24);
     border-color: rgba(249, 171, 0, 0.72);
   }
-  .aispp-lib-ext-chip.is-continued-from {
+  .aispp-lib-ext-chip.is-continued-from,
+  .aispp-lib-ext-chip.is-continued-from:link,
+  .aispp-lib-ext-chip.is-continued-from:visited {
     color: #0e7490;
     border-color: rgba(8, 145, 178, 0.38);
     background: rgba(8, 145, 178, 0.11);
@@ -1048,15 +1059,21 @@ function isHeaderRow(row: HTMLElement): boolean {
 }
 
 function findRowPromptId(row: HTMLElement): { promptId: string | null; linkEl: HTMLAnchorElement | null } {
-  const link = row.querySelector<HTMLAnchorElement>('a[href*="/prompts/"]');
+  const link =
+    Array.from(row.querySelectorAll<HTMLAnchorElement>('a[href*="/prompts/"]')).find(
+      (el) => !isOwnUiElement(el)
+    ) ?? null;
   if (link) {
     const id = extractPromptIdFromString(link.getAttribute('href'));
     if (id) return { promptId: id, linkEl: link };
   }
 
-  const routed = row.querySelector<HTMLElement>(
-    '[routerlink*="/prompts/"], [ng-reflect-router-link*="prompts"], [data-prompt-id]'
-  );
+  const routed =
+    Array.from(
+      row.querySelectorAll<HTMLElement>(
+        '[routerlink*="/prompts/"], [ng-reflect-router-link*="prompts"], [data-prompt-id]'
+      )
+    ).find((el) => !isOwnUiElement(el)) ?? null;
   if (routed) {
     const directAttr = routed.getAttribute('data-prompt-id')?.trim();
     if (directAttr && !RESERVED_PROMPT_SLUGS.has(directAttr.toLowerCase())) {
@@ -1080,7 +1097,7 @@ function findRowTitleElement(
   row: HTMLElement,
   linkEl: HTMLAnchorElement | null
 ): HTMLElement | null {
-  if (linkEl && readCleanTextExcludingBadges(linkEl).length > 0) {
+  if (linkEl && !isOwnUiElement(linkEl) && readCleanTextExcludingBadges(linkEl).length > 0) {
     return linkEl;
   }
 
@@ -1095,8 +1112,14 @@ function findRowTitleElement(
   ];
 
   for (const sel of preferredSelectors) {
-    const el = row.querySelector<HTMLElement>(sel);
-    if (el && !el.closest('ms-prompt-options-menu') && readCleanTextExcludingBadges(el).length > 0) {
+    const el =
+      Array.from(row.querySelectorAll<HTMLElement>(sel)).find(
+        (m) =>
+          !isOwnUiElement(m) &&
+          !m.closest('ms-prompt-options-menu') &&
+          readCleanTextExcludingBadges(m).length > 0
+      ) ?? null;
+    if (el) {
       return el;
     }
   }
@@ -1104,8 +1127,11 @@ function findRowTitleElement(
   const cells = Array.from(row.querySelectorAll<HTMLElement>('td, [role="cell"]'));
   for (const cell of cells) {
     if (cell.querySelector('ms-prompt-options-menu')) continue;
-    const interactive = cell.querySelector<HTMLElement>('a, button');
-    if (interactive && readCleanTextExcludingBadges(interactive).length > 0) {
+    const interactive =
+      Array.from(cell.querySelectorAll<HTMLElement>('a, button')).find(
+        (m) => !isOwnUiElement(m) && readCleanTextExcludingBadges(m).length > 0
+      ) ?? null;
+    if (interactive) {
       return interactive;
     }
     if (readCleanTextExcludingBadges(cell).length > 0) {
@@ -1407,10 +1433,19 @@ export function openLibraryRow(row: LibraryRowInfo, navigateFn?: (url: string) =
     return false;
   }
 
+  const findNativeInteractive = (root: HTMLElement | null): HTMLElement | null => {
+    if (!root) return null;
+    return (
+      Array.from(root.querySelectorAll<HTMLElement>('a, button')).find(
+        (el) => !isOwnUiElement(el)
+      ) ?? null
+    );
+  };
+
   const target =
-    row.titleEl?.querySelector<HTMLElement>('a, button') ??
+    findNativeInteractive(row.titleEl) ??
     row.titleEl ??
-    row.rowEl.querySelector<HTMLElement>('a, button') ??
+    findNativeInteractive(row.rowEl) ??
     row.rowEl;
 
   if (target && typeof target.click === 'function') {
@@ -1595,13 +1630,45 @@ export function syncLibraryRowBucket(
   }
 }
 
+function getSafeHttpExternalUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol.toLowerCase();
+    if (protocol !== 'https:' && protocol !== 'http:') return null;
+    if (!parsed.hostname || parsed.hostname.trim().length === 0) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 function getRowMetaCellHost(row: LibraryRowInfo): HTMLElement | null {
+  let candidate: HTMLElement | null = null;
   if (row.titleEl) {
     const cell = row.titleEl.closest<HTMLElement>('td, [role="cell"]');
-    if (cell && row.rowEl.contains(cell)) return cell;
-    return getBadgeMountHost(row);
+    if (cell && row.rowEl.contains(cell)) {
+      candidate = cell;
+    } else {
+      candidate = getBadgeMountHost(row);
+    }
+  } else {
+    candidate = row.rowEl.querySelector<HTMLElement>('td, [role="cell"]');
   }
-  return row.rowEl.querySelector<HTMLElement>('td, [role="cell"]');
+  if (!candidate) return null;
+  // Never mount metadata inside an ancestor <a> (nested <a> breaks native browser link context menus)
+  const enclosingAnchor = candidate.closest<HTMLElement>('a');
+  if (
+    enclosingAnchor &&
+    enclosingAnchor.parentElement &&
+    (enclosingAnchor.parentElement === row.rowEl ||
+      row.rowEl.contains(enclosingAnchor.parentElement))
+  ) {
+    return enclosingAnchor.parentElement;
+  }
+  return candidate;
 }
 
 function syncLibraryRowMeta(
@@ -1619,7 +1686,11 @@ function syncLibraryRowMeta(
   );
   const items = metaItems && metaItems.length > 0 ? metaItems : null;
   const tagChips = tags && tags.chips.length > 0 ? tags : null;
-  const extSpec = externalLink && externalLink.accountLabel.trim() ? externalLink : null;
+  const safeExtUrl =
+    externalLink && externalLink.accountLabel.trim()
+      ? getSafeHttpExternalUrl(externalLink.targetUrl)
+      : null;
+  const extSpec = externalLink && safeExtUrl ? externalLink : null;
 
   if (!items && !tagChips && !extSpec) {
     if (existing) {
@@ -1635,9 +1706,10 @@ function syncLibraryRowMeta(
   const tagSig = tagChips
     ? `${tagChips.chips.map((c) => `${c.id}:${c.name}:${c.color}:${c.active ? 1 : 0}`).join(',')}|+${tagChips.overflowCount}|${tagChips.tooltip}`
     : '';
-  const extSig = extSpec
-    ? `${extSpec.promptId}:${extSpec.direction}:${extSpec.accountLabel}:${extSpec.targetUrl}:${extSpec.note ?? ''}`
-    : '';
+  const extSig =
+    extSpec && safeExtUrl
+      ? `${extSpec.promptId}:${extSpec.direction}:${extSpec.accountLabel}:${safeExtUrl}:${extSpec.note ?? ''}`
+      : '';
   const sig = `${itemSig}||${tagSig}||${extSig}`;
 
   if (existing && existing.getAttribute('data-aispp-meta-sig') === sig) {
@@ -1680,7 +1752,7 @@ function syncLibraryRowMeta(
     renderedAnySection = true;
   }
 
-  if (extSpec) {
+  if (extSpec && safeExtUrl) {
     if (renderedAnySection) {
       metaEl.appendChild(
         h('span', { className: 'aispp-lib-row-meta-sep', 'aria-hidden': 'true' }, '·')
@@ -1693,14 +1765,17 @@ function syncLibraryRowMeta(
     const tooltipBase = isContinuedFrom
       ? `Continued from ${extSpec.accountLabel}`
       : `Moved to ${extSpec.accountLabel}`;
+    const tooltipHint = 'Right-click → Open link as [Profile] · Click to copy or edit';
     const tooltip = extSpec.note
-      ? `${tooltipBase} — ${extSpec.note} · Click for link & options`
-      : `${tooltipBase} · Click for link & options`;
+      ? `${tooltipBase} — ${extSpec.note} · ${tooltipHint}`
+      : `${tooltipBase} · ${tooltipHint}`;
 
-    const extBtn = h(
-      'button',
+    const extChip = h(
+      'a',
       {
-        type: 'button',
+        href: safeExtUrl,
+        target: '_blank',
+        rel: 'noopener noreferrer',
         className: `aispp-lib-ext-chip${isContinuedFrom ? ' is-continued-from' : ' is-moved-out'}`,
         title: tooltip,
         'aria-haspopup': 'dialog',
@@ -1709,14 +1784,26 @@ function syncLibraryRowMeta(
           externalDirection: extSpec.direction,
         },
         onClick: (e: MouseEvent) => {
-          e.preventDefault();
+          const isPlainLeft =
+            e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;
+          if (isPlainLeft) {
+            e.preventDefault();
+            e.stopPropagation();
+            metaCallbacksMap.get(metaEl)?.onExternalChipClick?.(extSpec.promptId, extChip);
+            return;
+          }
           e.stopPropagation();
-          metaCallbacksMap.get(metaEl)?.onExternalChipClick?.(extSpec.promptId, extBtn);
+        },
+        onAuxclick: (e: MouseEvent) => {
+          e.stopPropagation();
+        },
+        onContextmenu: (e: MouseEvent) => {
+          e.stopPropagation();
         },
       },
       labelText
     );
-    metaEl.appendChild(extBtn);
+    metaEl.appendChild(extChip);
     renderedAnySection = true;
   }
 

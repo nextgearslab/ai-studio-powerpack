@@ -1284,6 +1284,10 @@ export class ExternalLinkInChatBanner {
   ): void {
     if (!this.shadow) return;
 
+    const safeUrlRes = validateExternalUrl(entry.targetUrl);
+    if (!safeUrlRes.ok) return;
+    const safeTargetUrl = safeUrlRes.url;
+
     // Remove previous banner node(s), preserving the <style> element
     for (const child of Array.from(this.shadow.children)) {
       if (child.tagName !== 'STYLE') {
@@ -1299,9 +1303,9 @@ export class ExternalLinkInChatBanner {
       {
         type: 'button',
         className: 'aispp-ext-banner-btn',
-        title: `Copy ${entry.targetUrl}`,
+        title: `Copy ${safeTargetUrl}`,
         onClick: () => {
-          void this.cb.onCopyUrl(entry.targetUrl).then((ok) => {
+          void this.cb.onCopyUrl(safeTargetUrl).then((ok) => {
             if (!ok || this.disposed) return;
             copyBtn.textContent = 'Copied ✓';
             copyBtn.classList.add('is-copied');
@@ -1322,7 +1326,7 @@ export class ExternalLinkInChatBanner {
     const linkEl = h(
       'a',
       {
-        href: entry.targetUrl,
+        href: safeTargetUrl,
         target: '_blank',
         rel: 'noopener noreferrer',
         className: 'aispp-ext-banner-link',
@@ -1593,6 +1597,10 @@ export class ExternalLinkComposerShield {
   private renderShield(entry: ExternalContinuation, isLight: boolean): void {
     if (!this.shadow) return;
 
+    const safeUrlRes = validateExternalUrl(entry.targetUrl);
+    if (!safeUrlRes.ok) return;
+    const safeTargetUrl = safeUrlRes.url;
+
     for (const child of Array.from(this.shadow.children)) {
       if (child.tagName !== 'STYLE') {
         child.remove();
@@ -1602,7 +1610,7 @@ export class ExternalLinkComposerShield {
     const linkEl = h(
       'a',
       {
-        href: entry.targetUrl,
+        href: safeTargetUrl,
         target: '_blank',
         rel: 'noopener noreferrer',
         className: 'aispp-ext-shield-link',
@@ -1617,9 +1625,9 @@ export class ExternalLinkComposerShield {
         type: 'button',
         className: 'aispp-ext-shield-btn',
         dataset: { action: 'copy-url' },
-        title: `Copy ${entry.targetUrl}`,
+        title: `Copy ${safeTargetUrl}`,
         onClick: () => {
-          void this.cb.onCopyUrl(entry.targetUrl).then((ok) => {
+          void this.cb.onCopyUrl(safeTargetUrl).then((ok) => {
             if (!ok || this.disposed) return;
             copyBtn.textContent = 'Copied ✓';
             copyBtn.classList.add('is-copied');
@@ -1946,6 +1954,12 @@ export class LibraryExternalLinkPopover {
   }
 
   private renderAndMount(entry: ExternalContinuation): void {
+    const safeUrlRes = validateExternalUrl(entry.targetUrl);
+    if (!safeUrlRes.ok) {
+      this.close();
+      return;
+    }
+    const safeTargetUrl = safeUrlRes.url;
     const isContinued = entry.direction === 'continued_from';
     const badgeText = formatExternalDirectionLabel(entry.direction, entry.accountLabel);
 
@@ -1955,7 +1969,7 @@ export class LibraryExternalLinkPopover {
         type: 'button',
         className: 'aispp-btn aispp-btn-sm',
         onClick: () => {
-          void this.cb.onCopyUrl(entry.targetUrl).then((ok) => {
+          void this.cb.onCopyUrl(safeTargetUrl).then((ok) => {
             if (!ok || !this.popoverEl) return;
             copyBtn.textContent = 'Copied ✓';
             copyBtn.classList.add('is-copied');
@@ -2027,7 +2041,7 @@ export class LibraryExternalLinkPopover {
         h(
           'a',
           {
-            href: entry.targetUrl,
+            href: safeTargetUrl,
             target: '_blank',
             rel: 'noopener noreferrer',
             className: `aispp-ext-pop-link${isContinued ? ' is-continued-from' : ' is-moved-out'}`,
@@ -2037,8 +2051,8 @@ export class LibraryExternalLinkPopover {
         ),
         h(
           'span',
-          { className: 'aispp-ext-pop-url', title: entry.targetUrl },
-          entry.targetUrl
+          { className: 'aispp-ext-pop-url', title: safeTargetUrl },
+          safeTargetUrl
         )
       ),
       h(

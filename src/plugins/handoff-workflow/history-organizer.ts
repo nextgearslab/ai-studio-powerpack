@@ -13,6 +13,7 @@ import {
 import type { LineageStore } from './lineage';
 import {
   createEmptyExternalLinksStore,
+  validateExternalUrl,
   type ExternalLinksStore,
 } from './external-links';
 import { LibraryExternalLinkPopover } from './external-links-ui';
@@ -1199,6 +1200,10 @@ export class HistoryPageOrganizer {
       const tagSummary =
         vm.effectiveTags.length > 0 ? formatTagChipSummary(vm.effectiveTags, 2) : null;
 
+      const validatedExternalUrl = vm.externalLink
+        ? validateExternalUrl(vm.externalLink.targetUrl)
+        : null;
+
       this.ctx.adapter.actions.syncLibraryRowBadges(
         row,
         {
@@ -1224,15 +1229,16 @@ export class HistoryPageOrganizer {
                 tooltip: tagSummary.tooltip,
               }
             : undefined,
-          externalLink: vm.externalLink
-            ? {
-                promptId: vm.externalLink.promptId,
-                direction: vm.externalLink.direction,
-                accountLabel: vm.externalLink.accountLabel,
-                targetUrl: vm.externalLink.targetUrl,
-                note: vm.externalLink.note,
-              }
-            : undefined,
+          externalLink:
+            vm.externalLink && validatedExternalUrl?.ok
+              ? {
+                  promptId: vm.externalLink.promptId,
+                  direction: vm.externalLink.direction,
+                  accountLabel: vm.externalLink.accountLabel,
+                  targetUrl: validatedExternalUrl.url,
+                  note: vm.externalLink.note,
+                }
+              : undefined,
         },
         {
           onChainBadgeClick:

@@ -33,6 +33,7 @@ import {
 } from './lineage';
 import {
   getExternalLink,
+  validateExternalUrl,
   type ExternalLinksStore,
 } from './external-links';
 import { formatExternalCompactBadge } from './external-links-ui';
@@ -1794,18 +1795,23 @@ export class LineageMapModal {
     const extLink = getExternalLink(this.cb.getExternalLinksStore?.(), node.id);
 
     let externalSection: HTMLElement | null = null;
-    if (extLink) {
+    const validExtUrl = extLink ? validateExternalUrl(extLink.targetUrl) : null;
+    if (extLink && validExtUrl?.ok) {
+      const safeTargetUrl = validExtUrl.url;
       const isContinued = extLink.direction === 'continued_from';
       const badgeLabel = formatExternalCompactBadge(extLink.direction, extLink.accountLabel);
+      const pillTitle = extLink.note
+        ? `${extLink.note} · Right-click → Open link as [Profile]`
+        : 'Right-click → Open link as [Profile]';
       const copyUrlBtn = h(
         'button',
         {
           type: 'button',
           className: 'aispp-btn aispp-btn-sm aispp-lineage-ext-copy',
-          title: `Copy ${extLink.targetUrl}`,
+          title: `Copy ${safeTargetUrl}`,
           onClick: () => {
             const copyPromise = this.cb.onCopyUrl
-              ? this.cb.onCopyUrl(extLink.targetUrl)
+              ? this.cb.onCopyUrl(safeTargetUrl)
               : Promise.resolve(false);
             void copyPromise.then((ok) => {
               if (!ok) return;
@@ -1828,9 +1834,22 @@ export class LineageMapModal {
           dataset: { externalPromptId: node.id, externalDirection: extLink.direction },
         },
         h(
-          'span',
+          'a',
           {
+            href: safeTargetUrl,
+            target: '_blank',
+            rel: 'noopener noreferrer',
             className: `aispp-lineage-ext-pill${isContinued ? ' is-continued-from' : ' is-moved-out'}`,
+            title: pillTitle,
+            onClick: (e: MouseEvent) => {
+              e.stopPropagation();
+            },
+            onAuxclick: (e: MouseEvent) => {
+              e.stopPropagation();
+            },
+            onContextmenu: (e: MouseEvent) => {
+              e.stopPropagation();
+            },
           },
           badgeLabel
         ),
@@ -1847,7 +1866,7 @@ export class LineageMapModal {
           h(
             'a',
             {
-              href: extLink.targetUrl,
+              href: safeTargetUrl,
               target: '_blank',
               rel: 'noopener noreferrer',
               className: `aispp-lineage-ext-link${isContinued ? ' is-continued-from' : ' is-moved-out'}`,

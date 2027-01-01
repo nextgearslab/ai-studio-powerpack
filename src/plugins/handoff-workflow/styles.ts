@@ -2458,6 +2458,7 @@ dialog.aispp-ext-dialog[open] {
 .aispp-ext-quick-chip:focus-visible,
 .aispp-ext-quick-chip-remove:focus-visible,
 .aispp-ext-pop-link:focus-visible,
+.aispp-lineage-ext-pill:focus-visible,
 .aispp-lineage-ext-link:focus-visible {
   outline: 2px solid var(--aispp-accent);
   outline-offset: 2px;
@@ -2786,13 +2787,28 @@ dialog.aispp-ext-dialog[open] {
   background: rgba(253, 214, 99, 0.16);
   border: 1px solid rgba(253, 214, 99, 0.45);
   color: #fdd663;
+  text-decoration: none;
+  cursor: pointer;
   white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.aispp-lineage-ext-pill:hover {
+  background: rgba(253, 214, 99, 0.26);
+  border-color: rgba(253, 214, 99, 0.72);
+  text-decoration: none;
 }
 
 .aispp-lineage-ext-pill.is-continued-from {
   background: rgba(56, 189, 248, 0.16);
   border-color: rgba(56, 189, 248, 0.45);
   color: #7dd3fc;
+}
+
+.aispp-lineage-ext-pill.is-continued-from:hover {
+  background: rgba(56, 189, 248, 0.26);
+  border-color: rgba(56, 189, 248, 0.72);
+  text-decoration: none;
 }
 
 .aispp-lineage-ext-note {

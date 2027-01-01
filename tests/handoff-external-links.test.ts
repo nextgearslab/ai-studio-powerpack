@@ -60,6 +60,7 @@ import {
   addLineageLink,
   createEmptyLineageStore,
 } from '../src/plugins/handoff-workflow/lineage';
+import { LineageMapModal } from '../src/plugins/handoff-workflow/lineage-ui';
 
 function createMemoryStorage(initial: Record<string, unknown> = {}): {
   storage: StorageManager;
@@ -467,7 +468,8 @@ describe('getEffectiveExternalLink across multi-chat lineage chains', () => {
 });
 
 describe('Adapter UI integration: /library chip, in-chat banner, and modal editor', () => {
-  it('renders /library external chip in metadata line and invokes callback without bubbling', () => {
+  it('renders /library external chip as native <a href> with proper left-click, modifier-click, middle-click, and contextmenu behavior', () => {
+    const targetUrl = 'https://aistudio.google.com/prompts/prompt_free_01';
     document.body.innerHTML = `
       <ms-library>
         <ms-library-table>
@@ -487,7 +489,11 @@ describe('Adapter UI integration: /library chip, in-chat banner, and modal edito
     expect(rows).toHaveLength(1);
 
     const rowClickSpy = vi.fn();
+    const rowAuxClickSpy = vi.fn();
+    const rowContextMenuSpy = vi.fn();
     rows[0].rowEl.addEventListener('click', rowClickSpy);
+    rows[0].rowEl.addEventListener('auxclick', rowAuxClickSpy);
+    rows[0].rowEl.addEventListener('contextmenu', rowContextMenuSpy);
     const chipClickSpy = vi.fn();
 
     syncLibraryRowBadges(
@@ -501,7 +507,7 @@ describe('Adapter UI integration: /library chip, in-chat banner, and modal edito
           promptId: 'prompt_alpha_01',
           direction: 'moved_out',
           accountLabel: 'Free',
-          targetUrl: 'https://aistudio.google.com/prompts/prompt_free_01',
+          targetUrl,
           note: 'Hit Pro RPD',
         },
       },
@@ -509,16 +515,199 @@ describe('Adapter UI integration: /library chip, in-chat banner, and modal edito
     );
 
     const metaLine = rows[0].rowEl.querySelector<HTMLElement>(`[${LIBRARY_ROW_META_ATTR}="1"]`)!;
-    const chip = metaLine.querySelector<HTMLButtonElement>('.aispp-lib-ext-chip')!;
+    const chip = metaLine.querySelector<HTMLAnchorElement>('a.aispp-lib-ext-chip')!;
     expect(chip).not.toBeNull();
+    expect(chip.tagName).toBe('A');
+    expect(chip.getAttribute('href')).toBe(targetUrl);
+    expect(chip.href).toBe(targetUrl);
+    expect(chip.getAttribute('target')).toBe('_blank');
+    expect(chip.getAttribute('rel')).toBe('noopener noreferrer');
     expect(chip.textContent).toBe('↗ Moved · Free');
+    expect(chip.getAttribute('title')).toContain('Hit Pro RPD');
+    expect(chip.getAttribute('title')).toContain('Right-click → Open link as [Profile]');
+    // Must not be nested inside any ancestor <a>
+    expect(chip.parentElement?.closest('a')).toBeNull();
 
-    chip.click();
+    // Plain left-click calls preventDefault() + stopPropagation() and opens popover
+    const plainLeft = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+    chip.dispatchEvent(plainLeft);
+    expect(plainLeft.defaultPrevented).toBe(true);
+    expect(chipClickSpy).toHaveBeenCalledTimes(1);
     expect(chipClickSpy).toHaveBeenCalledWith('prompt_alpha_01', chip);
     expect(rowClickSpy).not.toHaveBeenCalled();
 
+    // Ctrl+click does NOT call preventDefault(), calls stopPropagation(), and does NOT open popover
+    const ctrlClick = new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      ctrlKey: true,
+    });
+    chip.dispatchEvent(ctrlClick);
+    expect(ctrlClick.defaultPrevented).toBe(false);
+    expect(chipClickSpy).toHaveBeenCalledTimes(1);
+    expect(rowClickSpy).not.toHaveBeenCalled();
+
+    // Cmd+click (metaKey) does NOT call preventDefault(), calls stopPropagation(), and does NOT open popover
+    const metaClick = new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      metaKey: true,
+    });
+    chip.dispatchEvent(metaClick);
+    expect(metaClick.defaultPrevented).toBe(false);
+    expect(chipClickSpy).toHaveBeenCalledTimes(1);
+    expect(rowClickSpy).not.toHaveBeenCalled();
+
+    // Middle-click (auxclick) does NOT call preventDefault() and calls stopPropagation()
+    const midClick = new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 });
+    chip.dispatchEvent(midClick);
+    expect(midClick.defaultPrevented).toBe(false);
+    expect(rowAuxClickSpy).not.toHaveBeenCalled();
+
+    // Right-click (contextmenu) does NOT call preventDefault() so native "Open link as [Profile]" works
+    const ctxMenu = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
+    chip.dispatchEvent(ctxMenu);
+    expect(ctxMenu.defaultPrevented).toBe(false);
+    expect(rowContextMenuSpy).not.toHaveBeenCalled();
+
     clearLibraryRowEnhancements(document);
     expect(document.querySelector(`[${LIBRARY_ROW_META_ATTR}]`)).toBeNull();
+  });
+
+  it('rejects non-http(s) URLs on /library chip and does not pollute promptId detection on button-titled rows', () => {
+    document.body.innerHTML = `
+      <ms-library>
+        <ms-library-table>
+          <table>
+            <tbody>
+              <tr class="mat-mdc-row">
+                <td class="mat-column-name"><button type="button" class="name-btn">Project Alpha</button></td>
+                <td class="mat-column-updated">2 hours ago</td>
+              </tr>
+            </tbody>
+          </table>
+        </ms-library-table>
+      </ms-library>
+    `;
+
+    const rows = getLibraryRows(document);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].promptId).toBeNull();
+
+    // Unsafe URL must never be bound to an <a href>
+    syncLibraryRowBadges(rows[0], {
+      isPinned: false,
+      chainCount: 0,
+      showArchived: false,
+      showLink: false,
+      externalLink: {
+        promptId: 'prompt_alpha_01',
+        direction: 'moved_out',
+        accountLabel: 'Account B',
+        targetUrl: 'javascript:alert(1)',
+      },
+    });
+    expect(rows[0].rowEl.querySelector('.aispp-lib-ext-chip')).toBeNull();
+
+    // Valid URL renders <a href> without polluting subsequent getLibraryRows() promptId/title reads
+    syncLibraryRowBadges(rows[0], {
+      isPinned: false,
+      chainCount: 0,
+      showArchived: false,
+      showLink: false,
+      externalLink: {
+        promptId: 'prompt_alpha_01',
+        direction: 'continued_from',
+        accountLabel: 'Account B',
+        targetUrl: 'https://aistudio.google.com/prompts/prompt_external_99',
+      },
+    });
+
+    const chip = rows[0].rowEl.querySelector<HTMLAnchorElement>('a.aispp-lib-ext-chip')!;
+    expect(chip).not.toBeNull();
+    expect(chip.textContent).toBe('↙ From · Account B');
+    expect(chip.href).toBe('https://aistudio.google.com/prompts/prompt_external_99');
+
+    const rowsAfter = getLibraryRows(document);
+    expect(rowsAfter).toHaveLength(1);
+    expect(rowsAfter[0].promptId).toBeNull();
+    expect(rowsAfter[0].title).toBe('Project Alpha');
+  });
+
+  it('renders Lineage Map external pill and open link as native <a href> with untouched contextmenu', async () => {
+    let lineage = createEmptyLineageStore();
+    lineage = addLineageLink(lineage, {
+      fromId: 'prompt_alpha_01',
+      toId: 'prompt_alpha_02',
+      fromTitle: 'Project Alpha',
+      toTitle: 'Project Alpha v2',
+    }).store;
+
+    const targetUrl = 'https://aistudio.google.com/prompts/prompt_ext_02';
+    const extStore = setExternalLink(createEmptyExternalLinksStore(), {
+      promptId: 'prompt_alpha_02',
+      targetUrl,
+      accountLabel: 'Account B',
+      direction: 'moved_out',
+      note: 'Moved after quota cap',
+      updatedAt: 1700000700000,
+    }).store;
+
+    const timers = new PluginDisposables();
+    let mountedDlg: HTMLDialogElement | null = null;
+    const modal = new LineageMapModal({
+      getStore: () => lineage,
+      getExternalLinksStore: () => extStore,
+      getHistory: async () => [],
+      getCurrentChatId: () => 'prompt_alpha_02',
+      getCurrentChatTitle: () => 'Project Alpha v2',
+      getRenamePrefix: () => '[TRANSFERRED] ',
+      onManualLink: async () => ({ ok: true }),
+      onRemoveEdge: async () => {},
+      onRemoveNode: async () => {},
+      onCopyBrief: async () => {},
+      mountDialog: (_id, dlg) => {
+        mountedDlg = dlg;
+        if (typeof dlg.showModal !== 'function') {
+          dlg.showModal = () => dlg.setAttribute('open', '');
+        }
+        if (typeof dlg.close !== 'function') {
+          dlg.close = () => dlg.removeAttribute('open');
+        }
+        document.body.appendChild(dlg);
+      },
+      unmountDialog: () => {
+        mountedDlg?.remove();
+        mountedDlg = null;
+      },
+      timers,
+    });
+
+    await modal.open('prompt_alpha_01');
+    expect(mountedDlg).not.toBeNull();
+
+    const pill = mountedDlg!.querySelector<HTMLAnchorElement>('a.aispp-lineage-ext-pill')!;
+    const openLink = mountedDlg!.querySelector<HTMLAnchorElement>('a.aispp-lineage-ext-link')!;
+    expect(pill).not.toBeNull();
+    expect(pill.tagName).toBe('A');
+    expect(pill.href).toBe(targetUrl);
+    expect(pill.getAttribute('target')).toBe('_blank');
+    expect(pill.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(pill.textContent).toBe('↗ Moved to Account B');
+
+    expect(openLink).not.toBeNull();
+    expect(openLink.href).toBe(targetUrl);
+    expect(openLink.getAttribute('target')).toBe('_blank');
+    expect(openLink.getAttribute('rel')).toBe('noopener noreferrer');
+
+    const ctxMenu = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
+    pill.dispatchEvent(ctxMenu);
+    expect(ctxMenu.defaultPrevented).toBe(false);
+
+    modal.dispose();
+    timers.disposeAll();
   });
 
   it('mounts slim in-chat banner with real <a href> above ms-autoscroll-container and cleans up on dismiss/dispose', () => {
