@@ -16,6 +16,7 @@ export interface CachedTurnEntry {
   /** Always captured during hydration so toggling Include Timestamps never forces a rescan. */
   timestamp?: string;
   hasCode: boolean;
+  hasAttachment?: boolean;
   /** True only when the turn was actually observed on-screen (not an empty off-screen placeholder). */
   complete: boolean;
   hydratedAt: number;
@@ -44,6 +45,7 @@ export interface LiveTurnSnapshot {
   thoughts?: string;
   timestamp?: string;
   hasCode: boolean;
+  hasAttachment?: boolean;
   element?: HTMLElement;
 }
 
@@ -101,6 +103,7 @@ export function toLiveTurnSnapshot(turn: TranscriptTurn): LiveTurnSnapshot {
     ...(turn.thought ? { thoughts: turn.thought } : {}),
     ...(turn.timestamp ? { timestamp: turn.timestamp } : {}),
     hasCode: turn.hasCode,
+    ...(turn.hasAttachment ? { hasAttachment: true } : {}),
     ...(turn.element ? { element: turn.element } : {}),
   };
 }
@@ -113,7 +116,8 @@ function isLiveTurnCompleteOnScreen(live: LiveTurnSnapshot): boolean {
   if (!live.isRenderedOnScreen) return false;
   return (
     live.liveText.trim().length > 0 ||
-    Boolean(live.thoughts && live.thoughts.trim().length > 0)
+    Boolean(live.thoughts && live.thoughts.trim().length > 0) ||
+    Boolean(live.hasAttachment)
   );
 }
 
@@ -126,6 +130,7 @@ function buildTurnFromLive(live: LiveTurnSnapshot, virtualized: boolean): Transc
     ...(live.thoughts ? { thought: live.thoughts } : {}),
     ...(live.timestamp ? { timestamp: live.timestamp } : {}),
     hasCode: virtualized ? false : live.hasCode || hasFencedCodeBlock(live.liveText),
+    ...(live.hasAttachment && !virtualized ? { hasAttachment: true } : {}),
     virtualized,
     ...(live.element ? { element: live.element } : {}),
   };
@@ -141,6 +146,7 @@ function buildTurnFromCache(live: LiveTurnSnapshot, cached: CachedTurnEntry): Tr
     ...(cached.thoughts ? { thought: cached.thoughts } : {}),
     ...(cached.timestamp ? { timestamp: cached.timestamp } : {}),
     hasCode: cached.hasCode || hasFencedCodeBlock(cached.text),
+    ...(cached.hasAttachment ? { hasAttachment: true } : {}),
     virtualized: false,
     ...(live.element ? { element: live.element } : {}),
   };
@@ -417,11 +423,13 @@ export function mergeHydratedTurns(
     const fresh = hydratedSnapshot[i];
 
     if (fresh && !fresh.virtualized) {
+      const hasAttachment = Boolean(fresh.hasAttachment || planned?.hasAttachment);
       out.push({
         ...fresh,
         index: i,
         thought: fresh.thought ?? planned?.thought,
         timestamp: fresh.timestamp ?? planned?.timestamp,
+        ...(hasAttachment ? { hasAttachment: true } : {}),
         hasCode: fresh.hasCode || hasFencedCodeBlock(fresh.text),
       });
     } else if (planned && !planned.virtualized) {
@@ -515,7 +523,8 @@ export class ChatHydrationCache {
         prevMatch!.complete === complete &&
         prevMatch!.text === turn.text &&
         prevMatch!.thoughts === turn.thought &&
-        prevMatch!.timestamp === turn.timestamp;
+        prevMatch!.timestamp === turn.timestamp &&
+        Boolean(prevMatch!.hasAttachment) === Boolean(turn.hasAttachment);
 
       const item: CachedTurnEntry = {
         turnKey,
@@ -526,6 +535,7 @@ export class ChatHydrationCache {
         ...(turn.thought ? { thoughts: turn.thought } : {}),
         ...(turn.timestamp ? { timestamp: turn.timestamp } : {}),
         hasCode: complete ? turn.hasCode || hasFencedCodeBlock(turn.text) : false,
+        ...(complete && turn.hasAttachment ? { hasAttachment: true } : {}),
         complete,
         hydratedAt: unchanged && prevMatch ? prevMatch.hydratedAt : nowMs,
       };

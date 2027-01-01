@@ -568,7 +568,7 @@ export interface ExportStatusBanner {
 }
 
 export interface ExportActionResult {
-  status: 'success' | 'clipboard-blocked' | 'canceled' | 'empty' | 'error';
+  status: 'success' | 'partial' | 'clipboard-blocked' | 'canceled' | 'empty' | 'error';
   mode: 'download' | 'copy' | 'rescan';
   banner?: ExportStatusBanner;
 }
@@ -1128,13 +1128,20 @@ export class TurnNavigatorDialog {
           className: 'aispp-btn aispp-btn-sm aispp-tn-status-action-btn',
           dataset: { aisppTnAction: 'recovery-copy' },
           onClick: async () => {
-            const nextRes = await actionDef.onClick();
-            if (!nextRes) return;
-            if (nextRes.status === 'success' && nextRes.mode === 'copy') {
-              this.flashButtonSuccess('copy');
-            }
-            if (nextRes.banner) {
-              this.setStatusBanner(nextRes.banner);
+            try {
+              const nextRes = await actionDef.onClick();
+              if (!nextRes) return;
+              if (nextRes.status === 'success' && nextRes.mode === 'copy') {
+                this.flashButtonSuccess('copy');
+              }
+              if (nextRes.banner) {
+                this.setStatusBanner(nextRes.banner);
+              }
+            } catch {
+              this.setStatusBanner({
+                tone: 'error',
+                text: 'Could not copy Markdown to clipboard. Try downloading .md instead.',
+              });
             }
           },
         },
@@ -1506,6 +1513,11 @@ export class TurnNavigatorDialog {
         this.syncCacheStatus();
         this.syncIndexBar();
       }
+    } catch {
+      this.setStatusBanner({
+        tone: 'error',
+        text: 'Export failed unexpectedly. Please try again.',
+      });
     } finally {
       this.exporting = false;
       this.exportAbort = null;

@@ -201,12 +201,59 @@ function stripUserChromePrefix(text: string): string {
   return lines.slice(start).join('\n').trim();
 }
 
+const MEDIA_OR_ATTACHMENT_SELECTOR = [
+  'img[src]',
+  'video',
+  'audio',
+  'canvas',
+  'ms-media-chunk',
+  'ms-file-chunk',
+  'ms-image-chunk',
+  'ms-audio-chunk',
+  'ms-video-chunk',
+  'ms-document-chunk',
+  'ms-drive-chunk',
+  'ms-file-preview',
+  'ms-inline-media',
+  '[class*="attachment"]',
+  '[class*="file-chip"]',
+  '[class*="media-chunk"]',
+  '[class*="file-chunk"]',
+  '[class*="image-chunk"]',
+  '[class*="uploaded-file"]',
+  '[class*="file-card"]',
+  'a[href][download]',
+].join(', ');
+
 function hasMountedMediaOrAttachment(turnEl: HTMLElement): boolean {
-  return Boolean(
-    turnEl.querySelector(
-      'img[src], video, audio, ms-media-chunk, ms-file-chunk, [class*="attachment"], [class*="file-chip"]'
-    )
-  );
+  const nodes = turnEl.querySelectorAll(MEDIA_OR_ATTACHMENT_SELECTOR);
+  for (const node of Array.from(nodes)) {
+    if (isOwnUiNode(node)) continue;
+    if (
+      node.closest(
+        '.author-label, [class*="role-label"], [class*="avatar"], [class*="turn-footer"], ms-turn-footer'
+      )
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function hasMountedThoughtPanel(turnEl: HTMLElement): boolean {
+  for (const el of Array.from(turnEl.querySelectorAll(THOUGHT_SELECTORS))) {
+    if (isOwnUiNode(el)) continue;
+    if (el.querySelector('ms-code-block, ms-turn-footer, [class*="turn-footer"]')) continue;
+    return true;
+  }
+  for (const panel of Array.from(turnEl.querySelectorAll('mat-expansion-panel'))) {
+    if (isOwnUiNode(panel)) continue;
+    if (isThoughtExpansionPanel(panel)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function sanitizeDomTurnId(raw: string | null | undefined): string | undefined {
@@ -235,7 +282,7 @@ function extractTurnDomId(turnEl: HTMLElement): string | undefined {
 function readSingleTurn(turnEl: HTMLElement, index: number): TranscriptTurn {
   const domId = extractTurnDomId(turnEl);
   const role = detectTurnRole(turnEl);
-  const thought = role === 'model' ? extractThoughtText(turnEl) : undefined;
+  let thought = role === 'model' ? extractThoughtText(turnEl) : undefined;
   const timestamp = extractTurnTimestamp(turnEl);
 
   const extracted = serializeCleanTurnMarkdown(turnEl);
@@ -253,10 +300,15 @@ function readSingleTurn(turnEl: HTMLElement, index: number): TranscriptTurn {
     text = stripUserChromePrefix(text);
   }
 
+  const hasAttachment = hasMountedMediaOrAttachment(turnEl);
+  if (!text && !thought && role === 'model' && hasMountedThoughtPanel(turnEl)) {
+    thought = '(Collapsed thought)';
+  }
+
   const hasMountedBody =
     text.length > 0 ||
     Boolean(thought && thought.length > 0) ||
-    hasMountedMediaOrAttachment(turnEl);
+    hasAttachment;
   const virtualized = !hasMountedBody;
 
   const hasCode =
@@ -271,6 +323,7 @@ function readSingleTurn(turnEl: HTMLElement, index: number): TranscriptTurn {
     ...(thought ? { thought } : {}),
     ...(timestamp ? { timestamp } : {}),
     hasCode,
+    ...(hasAttachment ? { hasAttachment: true } : {}),
     virtualized,
     element: turnEl,
   };
@@ -297,6 +350,39 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
       resolve();
     };
     signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Waits for the next animation frame with a short timer cap so hydration stays
+ * snappy in focused tabs without ever stalling if rAF is throttled in unfocused tabs.
+ */
+function waitAnimationTickAbortable(maxMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  const timeoutMs = Math.max(8, maxMs);
+  return new Promise((resolve) => {
+    let settled = false;
+    let rafId: number | null = null;
+    let timerId: number | null = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId);
+      }
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+
+    signal?.addEventListener('abort', finish, { once: true });
+    timerId = window.setTimeout(finish, timeoutMs);
+    if (typeof window.requestAnimationFrame === 'function') {
+      rafId = window.requestAnimationFrame(() => finish());
+    }
   });
 }
 
@@ -365,7 +451,10 @@ export async function hydrateAndReadAllTurns(
 ): Promise<TranscriptTurn[]> {
   const doc = opts.doc ?? document;
   const signal = opts.signal;
-  const settleMs = Math.max(20, opts.settleMs ?? 95);
+  const settleMs = Math.max(10, opts.settleMs ?? 95);
+  const maxWaitMs = Math.max(20, opts.maxWaitMs ?? 500);
+  const pollIntervalMs = Math.max(10, Math.min(35, opts.pollIntervalMs ?? Math.min(30, settleMs)));
+  const retrySettleMs = Math.max(10, opts.retrySettleMs ?? Math.min(60, settleMs));
   const hasExplicitTargets = opts.targetIndices !== undefined;
 
   const initial = readRenderedTurns(doc);
@@ -422,6 +511,14 @@ export async function hydrateAndReadAllTurns(
     return done;
   };
 
+  const reportProgress = (): void => {
+    if (hasExplicitTargets) {
+      opts.onProgress?.(countHydratedTargets(), targetTotal);
+    } else {
+      opts.onProgress?.(captured.size, total);
+    }
+  };
+
   if (hasExplicitTargets) {
     opts.onProgress?.(0, targetTotal);
   } else {
@@ -431,45 +528,115 @@ export async function hydrateAndReadAllTurns(
   const scrollContainer = findScrollContainer(doc, initial[0]?.element);
   const origScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
 
-  const mergeRenderedSnapshot = (snapshot: TranscriptTurn[]): void => {
+  const mergeRenderedSnapshot = (snapshot: readonly TranscriptTurn[]): void => {
     for (const turn of snapshot) {
-      if (!turn.virtualized) {
-        const prev = captured.get(turn.index);
-        if (!prev || turn.text.length >= prev.text.length) {
-          captured.set(turn.index, turn);
-        }
+      if (turn.virtualized) continue;
+      const prev = captured.get(turn.index);
+      if (!prev) {
+        captured.set(turn.index, turn);
+        continue;
+      }
+      const nextTextLonger = turn.text.length > prev.text.length;
+      const sameTextBetterOrEqualThought =
+        turn.text.length === prev.text.length &&
+        (turn.thought?.length ?? 0) >= (prev.thought?.length ?? 0);
+      if (nextTextLonger || sameTextBetterOrEqualThought) {
+        const hasAttachment = Boolean(turn.hasAttachment || prev.hasAttachment);
+        captured.set(turn.index, {
+          ...turn,
+          thought: turn.thought ?? prev.thought,
+          timestamp: turn.timestamp ?? prev.timestamp,
+          ...(hasAttachment ? { hasAttachment: true } : {}),
+          hasCode: turn.hasCode || prev.hasCode,
+        });
       }
     }
   };
 
+  const pollUntilTurnHydrated = async (
+    turnIndex: number,
+    waitBudgetMs: number
+  ): Promise<boolean> => {
+    const deadline = Date.now() + waitBudgetMs;
+
+    while (!signal?.aborted) {
+      await waitAnimationTickAbortable(pollIntervalMs, signal);
+      if (signal?.aborted) return false;
+
+      const liveEl = collectOuterTurnElements(doc)[turnIndex];
+      if (liveEl) {
+        const probed = readSingleTurn(liveEl, turnIndex);
+        if (!probed.virtualized) {
+          mergeRenderedSnapshot([probed]);
+          mergeRenderedSnapshot(readRenderedTurns(doc));
+          return true;
+        }
+      }
+
+      if (Date.now() >= deadline) {
+        break;
+      }
+    }
+
+    if (!signal?.aborted) {
+      mergeRenderedSnapshot(readRenderedTurns(doc));
+    }
+    return captured.has(turnIndex);
+  };
+
+  const hydrateSingleIndex = async (
+    turnIndex: number,
+    isRetryPass: boolean
+  ): Promise<void> => {
+    const liveElements = collectOuterTurnElements(doc);
+    const targetEl = liveElements[turnIndex];
+    if (!targetEl) return;
+
+    scrollElementIntoContainer(targetEl, scrollContainer);
+    if (isRetryPass && scrollContainer) {
+      try {
+        scrollContainer.dispatchEvent(new Event('scroll'));
+      } catch {}
+    }
+
+    if (isRetryPass) {
+      await sleepAbortable(retrySettleMs, signal);
+      if (signal?.aborted) return;
+      const quickEl = collectOuterTurnElements(doc)[turnIndex];
+      if (quickEl) {
+        const probed = readSingleTurn(quickEl, turnIndex);
+        if (!probed.virtualized) {
+          mergeRenderedSnapshot([probed]);
+          mergeRenderedSnapshot(readRenderedTurns(doc));
+          return;
+        }
+      }
+    }
+
+    await pollUntilTurnHydrated(turnIndex, maxWaitMs);
+  };
+
   try {
+    // Pass 1: sweep all missing/virtualized indices
     for (const i of indicesToScan) {
       if (signal?.aborted) break;
       if (captured.has(i)) continue;
 
-      const liveElements = collectOuterTurnElements(doc);
-      const targetEl = liveElements[i];
-      if (!targetEl) continue;
-
-      scrollElementIntoContainer(targetEl, scrollContainer);
-      await sleepAbortable(settleMs, signal);
+      await hydrateSingleIndex(i, false);
       if (signal?.aborted) break;
+      reportProgress();
+    }
 
-      let snapshot = readRenderedTurns(doc);
-      mergeRenderedSnapshot(snapshot);
-
-      // Brief second settle pass if Angular needed an extra animation frame
-      if (!captured.has(i) && !signal?.aborted) {
-        await sleepAbortable(Math.min(120, settleMs), signal);
+    // Pass 2: targeted retry pass ONLY on indices that remained unhydrated after Pass 1
+    if (!signal?.aborted) {
+      const missedIndices = indicesToScan.filter((idx) => !captured.has(idx));
+      for (const i of missedIndices) {
         if (signal?.aborted) break;
-        snapshot = readRenderedTurns(doc);
-        mergeRenderedSnapshot(snapshot);
-      }
+        if (captured.has(i)) continue;
 
-      if (hasExplicitTargets) {
-        opts.onProgress?.(countHydratedTargets(), targetTotal);
-      } else {
-        opts.onProgress?.(captured.size, total);
+        await hydrateSingleIndex(i, true);
+        if (signal?.aborted) break;
+        reportProgress();
       }
     }
   } finally {

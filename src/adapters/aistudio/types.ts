@@ -179,6 +179,7 @@ export interface TranscriptTurn {
   thought?: string;
   timestamp?: string;
   hasCode: boolean;
+  hasAttachment?: boolean;
   virtualized: boolean;
   element?: HTMLElement;
 }
@@ -348,6 +349,12 @@ export interface HydrateTurnsOptions {
   signal?: AbortSignal;
   doc?: Document;
   settleMs?: number;
+  /** Maximum milliseconds to poll for a scrolled turn's DOM content to materialize (default 500). */
+  maxWaitMs?: number;
+  /** Polling interval ceiling in milliseconds paired with requestAnimationFrame (default 30). */
+  pollIntervalMs?: number;
+  /** Brief settle delay before polling on the targeted retry pass (default 60). */
+  retrySettleMs?: number;
   /**
    * Optional 0-based turn indices to scroll-hydrate incrementally.
    * When provided, only these specific indices are scrolled into view (0 scrolling when empty),

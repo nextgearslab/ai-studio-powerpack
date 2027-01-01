@@ -101,6 +101,12 @@ function turnCountLabel(count: number): string {
   return `${count} ${count === 1 ? 'turn' : 'turns'}`;
 }
 
+function unhydratedWarningDetail(unhydratedCount: number): string {
+  return `${unhydratedCount} off-screen ${unhydratedCount === 1 ? 'turn' : 'turns'} could not hydrate`;
+}
+
+const RECOVERY_COPY_BUTTON_LABEL = 'Hydrated! Click to Copy Markdown';
+
 class TurnNavigatorController {
   private ctx: PluginContext<TurnNavigatorSettings> | null = null;
   private settings: TurnNavigatorSettings = { ...DEFAULT_SETTINGS };
@@ -450,19 +456,20 @@ class TurnNavigatorController {
 
     const nowMs = Date.now();
     const existingCache = forceRescan ? null : this.hydrationCache.get(chatKey, nowMs);
-    const plan = planIncrementalHydration(
+    const coverage = computeIndexCoverage(
       liveTurns.map(toLiveTurnSnapshot),
       existingCache,
       nowMs,
       this.hydrationCache.getTtlMs()
     );
+    const plan = coverage.plan;
 
     let finalTurns = plan.mergedTurns;
     let scannedCount = 0;
 
-    if (plan.turnsToHydrate.length > 0) {
+    if (coverage.missingCount > 0) {
       const isIncremental = !forceRescan && plan.reusedFromCacheCount > 0;
-      const pendingTotal = plan.turnsToHydrate.length;
+      const pendingTotal = coverage.missingCount;
 
       onProgress({
         hydrated: 0,
@@ -475,7 +482,7 @@ class TurnNavigatorController {
       const hydratedSnapshot = await ctx.adapter.actions.hydrateAndReadAllTurns({
         doc: document,
         signal,
-        targetIndices: plan.turnsToHydrate,
+        targetIndices: coverage.missingIndices,
         onProgress: (loaded, total) => {
           onProgress({
             hydrated: loaded,
@@ -505,9 +512,27 @@ class TurnNavigatorController {
       this.hydrationCache.setFromTurns(chatKey, finalTurns, Date.now());
     }
 
-    const countText = turnCountLabel(finalTurns.length);
+    const totalCount = finalTurns.length;
+    const unhydratedCount = finalTurns.filter((t) => t.virtualized).length;
+    const hydratedCount = Math.max(0, totalCount - unhydratedCount);
+    const countText = turnCountLabel(totalCount);
 
     if (mode === 'rescan') {
+      if (unhydratedCount > 0) {
+        const partialMsg = `Rescanned ${countText} (${unhydratedWarningDetail(unhydratedCount)})`;
+        ctx.ui.toast(partialMsg, {
+          level: 'warn',
+          durationMs: 3600,
+        });
+        return {
+          status: 'partial',
+          mode: 'rescan',
+          banner: {
+            tone: 'warn',
+            text: partialMsg,
+          },
+        };
+      }
       ctx.ui.toast(`Rescanned ${countText} (cache refreshed)`, {
         level: 'info',
         durationMs: 2600,
@@ -522,12 +547,33 @@ class TurnNavigatorController {
       };
     }
 
-    const { markdown, title, exportedAt, sizeStr } = this.buildMarkdownForTurns(finalTurns, opts);
+    const readyOpts = {
+      includeThoughts: opts.includeThoughts,
+      includeTimestamps: opts.includeTimestamps,
+    };
+    const builtInitial = this.buildMarkdownForTurns(finalTurns, readyOpts);
+    const { markdown, title, exportedAt, sizeStr } = builtInitial;
 
     if (mode === 'download') {
       const filename = buildExportFilename(title, exportedAt);
       triggerMarkdownDownload(markdown, filename);
-      ctx.ui.toast(`Downloaded ${filename} (${countText})`, {
+      if (unhydratedCount > 0) {
+        const partialMsg = `Downloaded ${countText} (${unhydratedWarningDetail(unhydratedCount)})`;
+        ctx.ui.toast(partialMsg, {
+          level: 'warn',
+          durationMs: 3800,
+        });
+        return {
+          status: 'partial',
+          mode: 'download',
+          banner: {
+            tone: 'warn',
+            text: `${partialMsg} · ${filename} (${sizeStr})`,
+          },
+        };
+      }
+      const completeMsg = `Downloaded ${countText} (.md) ✓`;
+      ctx.ui.toast(completeMsg, {
         level: 'info',
         durationMs: 2800,
       });
@@ -536,7 +582,7 @@ class TurnNavigatorController {
         mode: 'download',
         banner: {
           tone: 'success',
-          text: `✓ Downloaded ${filename} (${countText} · ${sizeStr})`,
+          text: `${completeMsg} · ${filename} (${sizeStr})`,
         },
       };
     }
@@ -550,7 +596,24 @@ class TurnNavigatorController {
         detailSuffix = ` · ${scannedCount} new ${scannedCount === 1 ? 'turn' : 'turns'} scanned`;
       }
 
-      ctx.ui.toast(`Copied ${countText} to clipboard`, {
+      if (unhydratedCount > 0) {
+        const partialMsg = `Copied ${countText} (${unhydratedWarningDetail(unhydratedCount)})`;
+        ctx.ui.toast(partialMsg, {
+          level: 'warn',
+          durationMs: 3800,
+        });
+        return {
+          status: 'partial',
+          mode: 'copy',
+          banner: {
+            tone: 'warn',
+            text: `${partialMsg} · ${sizeStr}${detailSuffix}`,
+          },
+        };
+      }
+
+      const completeMsg = `Copied all ${countText} ✓`;
+      ctx.ui.toast(completeMsg, {
         level: 'info',
         durationMs: 2800,
       });
@@ -559,36 +622,65 @@ class TurnNavigatorController {
         mode: 'copy',
         banner: {
           tone: 'success',
-          text: `✓ Copied ${countText} to clipboard (${sizeStr}${detailSuffix})`,
+          text: `${completeMsg} (${sizeStr}${detailSuffix})`,
         },
       };
     }
 
-    // Clipboard write failed (e.g. NotAllowedError because tab was unfocused during scan).
-    // Keep hydrated cache intact and offer a 1-click recovery button inside a fresh user gesture.
-    ctx.ui.toast('Hydration finished — click Copy Ready Markdown to copy', {
+    // Clipboard write failed (e.g. NotAllowedError because user activation expired or tab was unfocused
+    // during async scroll-hydration). Keep ready Markdown & hydrated cache intact and expose a 1-click
+    // synchronous recovery button so copying succeeds immediately with zero re-scrolling.
+    const blockedBannerText =
+      unhydratedCount > 0
+        ? `Hydrated ${hydratedCount}/${totalCount} turns (${unhydratedWarningDetail(unhydratedCount)}) — browser blocked auto-copy`
+        : `Hydrated all ${countText} — browser blocked auto-copy after scrolling`;
+
+    ctx.ui.toast(`Hydration finished — click "${RECOVERY_COPY_BUTTON_LABEL}"`, {
       level: 'warn',
       durationMs: 5000,
     });
 
     const cachedTurnsSnapshot = finalTurns;
+    const readyMarkdown = markdown;
+    const readySizeStr = sizeStr;
     return {
       status: 'clipboard-blocked',
       mode: 'copy',
       banner: {
         tone: 'warn',
-        text: `Hydrated ${countText} — browser blocked auto-copy while tab was unfocused`,
+        text: blockedBannerText,
         action: {
-          label: 'Copy Ready Markdown',
+          label: RECOVERY_COPY_BUTTON_LABEL,
           onClick: async () => {
             const currentOpts = {
               includeThoughts: this.settings.includeThoughts,
               includeTimestamps: this.settings.includeTimestamps,
             };
-            const built = this.buildMarkdownForTurns(cachedTurnsSnapshot, currentOpts);
+            const optsUnchanged =
+              currentOpts.includeThoughts === readyOpts.includeThoughts &&
+              currentOpts.includeTimestamps === readyOpts.includeTimestamps;
+            const built = optsUnchanged
+              ? { markdown: readyMarkdown, sizeStr: readySizeStr }
+              : this.buildMarkdownForTurns(cachedTurnsSnapshot, currentOpts);
             const retryRes = await copyTextToClipboard(built.markdown);
             if (retryRes.ok) {
-              ctx.ui.toast(`Copied ${countText} to clipboard`, {
+              if (unhydratedCount > 0) {
+                const partialMsg = `Copied ${countText} (${unhydratedWarningDetail(unhydratedCount)})`;
+                ctx.ui.toast(partialMsg, {
+                  level: 'warn',
+                  durationMs: 3800,
+                });
+                return {
+                  status: 'partial',
+                  mode: 'copy',
+                  banner: {
+                    tone: 'warn',
+                    text: `${partialMsg} · ${built.sizeStr} · instant from cache`,
+                  },
+                };
+              }
+              const completeMsg = `Copied all ${countText} ✓`;
+              ctx.ui.toast(completeMsg, {
                 level: 'info',
                 durationMs: 2800,
               });
@@ -597,7 +689,7 @@ class TurnNavigatorController {
                 mode: 'copy',
                 banner: {
                   tone: 'success',
-                  text: `✓ Copied ${countText} to clipboard (${built.sizeStr} · instant from cache)`,
+                  text: `${completeMsg} (${built.sizeStr} · instant from cache)`,
                 },
               };
             }

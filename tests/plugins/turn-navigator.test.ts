@@ -743,11 +743,11 @@ describe('Turn Navigator plugin: cache reuse, notifications, clipboard recovery 
     const statusBanner = dialog.querySelector<HTMLElement>('.aispp-tn-status')!;
     expect(statusBanner.hidden).toBe(false);
     expect(statusBanner.classList.contains('aispp-tn-status--success')).toBe(true);
-    expect(statusBanner.textContent).toContain('✓ Copied 3 turns to clipboard');
+    expect(statusBanner.textContent).toContain('Copied all 3 turns ✓');
     expect(copyBtn.textContent).toBe('✓ Copied!');
     expect(copyBtn.classList.contains('aispp-tn-btn-success')).toBe(true);
     expect(ui.toast).toHaveBeenCalledWith(
-      'Copied 3 turns to clipboard',
+      'Copied all 3 turns ✓',
       expect.objectContaining({ level: 'info' })
     );
 
@@ -827,13 +827,13 @@ describe('Turn Navigator plugin: cache reuse, notifications, clipboard recovery 
     const statusBanner = dialog.querySelector<HTMLElement>('.aispp-tn-status')!;
     await vi.waitFor(() => expect(statusBanner.hidden).toBe(false));
 
-    // Amber recovery banner with 1-click Copy Ready Markdown button
+    // Amber recovery banner with 1-click Hydrated! Click to Copy Markdown button
     expect(statusBanner.classList.contains('aispp-tn-status--warn')).toBe(true);
     expect(statusBanner.textContent).toContain(
-      'Hydrated 2 turns — browser blocked auto-copy while tab was unfocused'
+      'Hydrated all 2 turns — browser blocked auto-copy after scrolling'
     );
     expect(ui.toast).toHaveBeenCalledWith(
-      'Hydration finished — click Copy Ready Markdown to copy',
+      'Hydration finished — click "Hydrated! Click to Copy Markdown"',
       expect.objectContaining({ level: 'warn' })
     );
 
@@ -841,12 +841,12 @@ describe('Turn Navigator plugin: cache reuse, notifications, clipboard recovery 
     expect(dialog.textContent).toContain('Off-screen question recovered');
     expect(dialog.querySelector<HTMLElement>('.aispp-tn-cache-row')!.hidden).toBe(false);
 
-    // Now tab regains focus and user clicks "Copy Ready Markdown" -> copies in 0ms with NO re-hydration
+    // Now tab regains focus and user clicks "Hydrated! Click to Copy Markdown" -> copies in 0ms with NO re-hydration
     shouldFailClipboard = false;
     const recoveryBtn = dialog.querySelector<HTMLButtonElement>(
       '[data-aispp-tn-action="recovery-copy"]'
     )!;
-    expect(recoveryBtn.textContent).toBe('Copy Ready Markdown');
+    expect(recoveryBtn.textContent).toBe('Hydrated! Click to Copy Markdown');
     recoveryBtn.click();
 
     await vi.waitFor(() =>
@@ -855,11 +855,11 @@ describe('Turn Navigator plugin: cache reuse, notifications, clipboard recovery 
     expect(hydrateMock).toHaveBeenCalledTimes(1); // Zero extra hydration calls!
     expect(writeText).toHaveBeenCalledTimes(2);
     expect(writeText.mock.calls[1][0]).toContain('Off-screen question recovered');
-    expect(statusBanner.textContent).toContain('✓ Copied 2 turns to clipboard');
+    expect(statusBanner.textContent).toContain('Copied all 2 turns ✓');
     expect(statusBanner.textContent).toContain('instant from cache');
     expect(copyBtn.textContent).toBe('✓ Copied!');
     expect(ui.toast).toHaveBeenCalledWith(
-      'Copied 2 turns to clipboard',
+      'Copied all 2 turns ✓',
       expect.objectContaining({ level: 'info' })
     );
   });
@@ -957,11 +957,11 @@ describe('Turn Navigator plugin: cache reuse, notifications, clipboard recovery 
       await vi.waitFor(() => expect(statusBanner.textContent).toContain('2 new turns scanned'));
       expect(writeText).toHaveBeenCalledTimes(2);
       expect(hydrateMock).toHaveBeenLastCalledWith(expect.objectContaining({ targetIndices: [2, 3] }));
-      expect(statusBanner.textContent).toContain('✓ Copied 4 turns to clipboard');
+      expect(statusBanner.textContent).toContain('Copied all 4 turns ✓');
 
       // Download .md hits cache in 0ms (still 2 total hydrate calls), flips button to "✓ Downloaded!", shows green banner
       downloadBtn.click();
-      await vi.waitFor(() => expect(statusBanner.textContent).toContain('✓ Downloaded '));
+      await vi.waitFor(() => expect(statusBanner.textContent).toContain('Downloaded 4 turns (.md) ✓'));
       expect(createObjectURLSpy).toHaveBeenCalledTimes(1);
       expect(hydrateMock).toHaveBeenCalledTimes(2);
       expect(downloadBtn.textContent).toBe('✓ Downloaded!');
@@ -1571,5 +1571,423 @@ describe('Turn Navigator UI: on-demand search indexing, status bar, nudge & <mar
         Reflect.deleteProperty(navigator, 'clipboard');
       }
     }
+  });
+});
+
+describe('Turn Navigator export auto-hydration, retry recovery, non-text turns & honest completion', () => {
+  let manager: PluginManager | null = null;
+  let ui: ReturnType<typeof createMockUi>;
+  let originalClipboard: PropertyDescriptor | undefined;
+  let originalHasFocus: (() => boolean) | undefined;
+
+  beforeEach(() => {
+    document.body.textContent = '';
+    ui = createMockUi();
+    originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    originalHasFocus = document.hasFocus;
+    window.history.replaceState({}, '', '/prompts/prompt_export_hardening');
+  });
+
+  afterEach(async () => {
+    if (manager) {
+      await manager.setEnabled('turn-navigator', false);
+      manager = null;
+    }
+    if (originalClipboard) {
+      Object.defineProperty(navigator, 'clipboard', originalClipboard);
+    } else {
+      Reflect.deleteProperty(navigator, 'clipboard');
+    }
+    if (originalHasFocus) {
+      document.hasFocus = originalHasFocus;
+    }
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    document.body.textContent = '';
+  });
+
+  async function bootPlugin(
+    overrides?: Partial<typeof aistudioAdapter.actions>
+  ): Promise<{ dialog: HTMLDialogElement }> {
+    const bus = new EventBus();
+    const storage = new StorageManager(createMemoryBackend());
+    const bridge: MainBridgeClient = {
+      setFlag: vi.fn(),
+      setFlags: vi.fn(),
+      requestStats: vi.fn(),
+    };
+    const adapter = {
+      selectors: aistudioAdapter.selectors,
+      actions: {
+        ...aistudioAdapter.actions,
+        ...overrides,
+      },
+    };
+    manager = new PluginManager({ bus, bridge, storage, ui, adapter });
+    manager.register(turnNavigatorPlugin);
+    await manager.boot();
+    return { dialog: ui.dialogs.get('turn-navigator:turn-navigator')! };
+  }
+
+  it('auto-hydrates missing turns on Download .md before generating output and skips sweeping once 100% cached', async () => {
+    const liveTurns: TranscriptTurn[] = [
+      { index: 0, domId: 'dl-0', role: 'user', text: '', hasCode: false, virtualized: true },
+      { index: 1, domId: 'dl-1', role: 'model', text: '', hasCode: false, virtualized: true },
+      { index: 2, domId: 'dl-2', role: 'user', text: 'Visible bottom prompt', hasCode: false, virtualized: false },
+    ];
+    const hydratedTurns: TranscriptTurn[] = [
+      { index: 0, domId: 'dl-0', role: 'user', text: 'Hydrated turn one text', hasCode: false, virtualized: false },
+      { index: 1, domId: 'dl-1', role: 'model', text: 'Hydrated turn two text', hasCode: false, virtualized: false },
+      liveTurns[2],
+    ];
+
+    const hydrateMock = vi.fn(async () => hydratedTurns.map((t) => ({ ...t })));
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const capturedBlobs: Blob[] = [];
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((blob: Blob | MediaSource) => {
+      capturedBlobs.push(blob as Blob);
+      return 'blob:mock-download';
+    });
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      const { dialog } = await bootPlugin({
+        readRenderedTurns: vi.fn(() => liveTurns.map((t) => ({ ...t }))),
+        hydrateAndReadAllTurns: hydrateMock,
+      });
+
+      ui.quickActions.get('turn-navigator:export-chat-markdown')!.onClick();
+      const downloadBtn = dialog.querySelector<HTMLButtonElement>('[data-aispp-tn-action="download"]')!;
+      const copyBtn = dialog.querySelector<HTMLButtonElement>('[data-aispp-tn-action="copy"]')!;
+      const statusBanner = dialog.querySelector<HTMLElement>('.aispp-tn-status')!;
+
+      // Download .md with missingCount > 0 auto-hydrates missing [0, 1] first
+      downloadBtn.click();
+      await vi.waitFor(() => expect(capturedBlobs).toHaveLength(1));
+      await vi.waitFor(() => expect(statusBanner.hidden).toBe(false));
+
+      expect(hydrateMock).toHaveBeenCalledTimes(1);
+      expect(hydrateMock).toHaveBeenCalledWith(expect.objectContaining({ targetIndices: [0, 1] }));
+      expect(statusBanner.classList.contains('aispp-tn-status--success')).toBe(true);
+      expect(statusBanner.textContent).toContain('Downloaded 3 turns (.md) ✓');
+      expect(ui.toast).toHaveBeenCalledWith(
+        'Downloaded 3 turns (.md) ✓',
+        expect.objectContaining({ level: 'info' })
+      );
+
+      const downloadedMd = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(reader.error ?? new Error('Failed to read blob'));
+        reader.readAsText(capturedBlobs[0]);
+      });
+      expect(downloadedMd).toContain('Hydrated turn one text');
+      expect(downloadedMd).toContain('Hydrated turn two text');
+      expect(downloadedMd).toContain('Visible bottom prompt');
+      expect(downloadedMd).not.toContain('Off-screen turn — not hydrated');
+
+      // Subsequent Copy Markdown hits 100% cache -> skips hydrateAndReadAllTurns completely
+      copyBtn.click();
+      await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+      expect(hydrateMock).toHaveBeenCalledTimes(1);
+      expect(writeText.mock.calls[0][0]).toContain('Hydrated turn one text');
+      expect(writeText.mock.calls[0][0]).not.toContain('Off-screen turn — not hydrated');
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it('recovers a turn missed on pass 1 via targeted retry pass 2 with 0 unhydrated placeholders in final Markdown', async () => {
+    const scroller = document.createElement('ms-autoscroll-container');
+    Object.defineProperty(scroller, 'scrollHeight', { value: 5000, configurable: true });
+    Object.defineProperty(scroller, 'clientHeight', { value: 600, configurable: true });
+    scroller.scrollTop = 900;
+
+    const t0 = buildDomTurn('User', { domId: 'retry-0', virtualized: true });
+    const t1 = buildDomTurn('Model', { domId: 'retry-1', virtualized: true });
+    const t2 = buildDomTurn('User', { domId: 'retry-2', virtualized: true }); // Turn 3: misses pass 1, resolves on pass 2!
+    const t3 = buildDomTurn('Model', { domId: 'retry-3', text: 'Visible final turn' });
+
+    const scrollT0 = vi.fn(() => {
+      scroller.scrollTop = 0;
+      const wrap = t0.querySelector('[data-turn-role="User"]');
+      if (wrap && !wrap.querySelector('p')) {
+        const p = document.createElement('p');
+        p.textContent = 'Recovered turn one';
+        wrap.appendChild(p);
+      }
+    });
+    const scrollT1 = vi.fn(() => {
+      scroller.scrollTop = 200;
+      const wrap = t1.querySelector('[data-turn-role="Model"]');
+      if (wrap && !wrap.querySelector('p')) {
+        const p = document.createElement('p');
+        p.textContent = 'Recovered turn two';
+        wrap.appendChild(p);
+      }
+    });
+    let t2ScrollAttempts = 0;
+    const scrollT2 = vi.fn(() => {
+      t2ScrollAttempts++;
+      scroller.scrollTop = 450;
+      // Simulate layout shift on pass 1: turn 3 stays empty on first visit, mounts on retry pass 2
+      if (t2ScrollAttempts >= 2) {
+        const wrap = t2.querySelector('[data-turn-role="User"]');
+        if (wrap && !wrap.querySelector('p')) {
+          const p = document.createElement('p');
+          p.textContent = 'Recovered turn three on retry pass';
+          wrap.appendChild(p);
+        }
+      }
+    });
+
+    t0.scrollIntoView = scrollT0;
+    t1.scrollIntoView = scrollT1;
+    t2.scrollIntoView = scrollT2;
+
+    scroller.append(t0, t1, t2, t3);
+    document.body.appendChild(scroller);
+
+    const hydrated = await hydrateAndReadAllTurns({
+      doc: document,
+      settleMs: 15,
+      maxWaitMs: 60,
+      pollIntervalMs: 15,
+      retrySettleMs: 15,
+      targetIndices: [0, 1, 2],
+    });
+
+    // Pass 1 hydrated t0 and t1 once; only t2 was retried on pass 2!
+    expect(scrollT0).toHaveBeenCalledTimes(1);
+    expect(scrollT1).toHaveBeenCalledTimes(1);
+    expect(scrollT2).toHaveBeenCalledTimes(2);
+    expect(scroller.scrollTop).toBe(900);
+
+    expect(hydrated.every((t) => !t.virtualized)).toBe(true);
+    expect(hydrated[2].text).toBe('Recovered turn three on retry pass');
+
+    const md = formatChatAsMarkdown(hydrated, {
+      includeThoughts: false,
+      includeTimestamps: false,
+      title: 'Retry Recovery Chat',
+    });
+    expect(md).toContain('Recovered turn one');
+    expect(md).toContain('Recovered turn two');
+    expect(md).toContain('Recovered turn three on retry pass');
+    expect(md).toContain('Visible final turn');
+    expect(md).not.toContain('Off-screen turn — not hydrated');
+  });
+
+  it('does NOT mislabel genuine attachment/media or thought-only turns as unhydrated off-screen placeholders', () => {
+    // 1. User turn with an image attachment and zero prose text
+    const imageTurn = buildDomTurn('User', { domId: 'media-0' });
+    const img = document.createElement('img');
+    img.setAttribute('src', 'data:image/png;base64,AAAA');
+    imageTurn.querySelector('[data-turn-role="User"]')!.appendChild(img);
+
+    // 2. Model turn with a thought block only (no reply body text)
+    const thoughtOnlyTurn = buildDomTurn('Model', {
+      domId: 'thought-1',
+      thought: 'Internal reasoning step without final prose.',
+    });
+
+    // 3. User turn with a mounted file attachment chip and zero prose text
+    const fileTurn = buildDomTurn('User', { domId: 'file-2' });
+    const fileChip = document.createElement('ms-file-chunk');
+    fileTurn.querySelector('[data-turn-role="User"]')!.appendChild(fileChip);
+
+    // 4. Genuine off-screen empty virtualized stub
+    const offscreenStub = buildDomTurn('Model', { domId: 'stub-3', virtualized: true });
+
+    document.body.append(imageTurn, thoughtOnlyTurn, fileTurn, offscreenStub);
+
+    const rendered = readRenderedTurns(document);
+    expect(rendered).toHaveLength(4);
+    expect(rendered[0].virtualized).toBe(false);
+    expect(rendered[0].hasAttachment).toBe(true);
+    expect(rendered[1].virtualized).toBe(false);
+    expect(rendered[1].thought).toBe('Internal reasoning step without final prose.');
+    expect(rendered[2].virtualized).toBe(false);
+    expect(rendered[2].hasAttachment).toBe(true);
+    expect(rendered[3].virtualized).toBe(true);
+
+    // Incremental hydration planner must NOT queue mounted attachment/thought-only turns for scrolling
+    const plan = planIncrementalHydration(rendered.map(toLiveTurnSnapshot), null, 5_000);
+    expect(plan.turnsToHydrate).toEqual([3]);
+    expect(plan.refreshedOnScreenCount).toBe(3);
+    expect(plan.mergedTurns[0].virtualized).toBe(false);
+    expect(plan.mergedTurns[0].hasAttachment).toBe(true);
+    expect(plan.mergedTurns[1].virtualized).toBe(false);
+    expect(plan.mergedTurns[2].virtualized).toBe(false);
+
+    // Cache round-trip preserves hasAttachment & complete=true
+    const cache = new ChatHydrationCache();
+    const cached = cache.setFromTurns('prompt_media_01', rendered, 5_000);
+    expect(cached.turns[0].complete).toBe(true);
+    expect(cached.turns[0].hasAttachment).toBe(true);
+    expect(cached.turns[1].complete).toBe(true);
+    expect(cached.turns[2].complete).toBe(true);
+    expect(cached.turns[3].complete).toBe(false);
+
+    // Markdown export never labels mounted attachment/thought turns as "(Off-screen turn — not hydrated)"
+    const mdNoThoughts = formatChatAsMarkdown(rendered.slice(0, 3), {
+      includeThoughts: false,
+      includeTimestamps: false,
+      title: 'Non-Text Turns',
+    });
+    expect(mdNoThoughts).not.toContain('Off-screen turn — not hydrated');
+    expect(mdNoThoughts).toContain('_(Attachment / media turn)_');
+    expect(mdNoThoughts).toContain('_(Thought-only turn)_');
+
+    const mdWithThoughts = formatChatAsMarkdown(rendered.slice(0, 3), {
+      includeThoughts: true,
+      includeTimestamps: false,
+      title: 'Non-Text Turns',
+    });
+    expect(mdWithThoughts).not.toContain('Off-screen turn — not hydrated');
+    expect(mdWithThoughts).toContain('Internal reasoning step without final prose.');
+    expect(mdWithThoughts).not.toContain('_(Thought-only turn)_');
+  });
+
+  it('distinguishes full hydration vs partial hydration completion status on both Copy and Download', async () => {
+    const liveTurns: TranscriptTurn[] = [
+      { index: 0, domId: 'part-0', role: 'user', text: '', hasCode: false, virtualized: true },
+      { index: 1, domId: 'part-1', role: 'model', text: '', hasCode: false, virtualized: true },
+      { index: 2, domId: 'part-2', role: 'user', text: 'Mounted turn three', hasCode: false, virtualized: false },
+    ];
+
+    // Simulate turn 0 hydrating cleanly while turn 1 stays virtualized even after retry
+    const partialHydrated: TranscriptTurn[] = [
+      { index: 0, domId: 'part-0', role: 'user', text: 'Hydrated turn one', hasCode: false, virtualized: false },
+      { index: 1, domId: 'part-1', role: 'model', text: '', hasCode: false, virtualized: true },
+      liveTurns[2],
+    ];
+
+    const hydrateMock = vi.fn(async () => partialHydrated.map((t) => ({ ...t })));
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => 'blob:partial-md');
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      const { dialog } = await bootPlugin({
+        readRenderedTurns: vi.fn(() => liveTurns.map((t) => ({ ...t }))),
+        hydrateAndReadAllTurns: hydrateMock,
+      });
+
+      ui.quickActions.get('turn-navigator:export-chat-markdown')!.onClick();
+      const copyBtn = dialog.querySelector<HTMLButtonElement>('[data-aispp-tn-action="copy"]')!;
+      const downloadBtn = dialog.querySelector<HTMLButtonElement>('[data-aispp-tn-action="download"]')!;
+      const statusBanner = dialog.querySelector<HTMLElement>('.aispp-tn-status')!;
+
+      // Partial Copy reports exact missing count as a warning, never pretending full success
+      copyBtn.click();
+      await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(statusBanner.hidden).toBe(false));
+
+      expect(statusBanner.classList.contains('aispp-tn-status--warn')).toBe(true);
+      expect(statusBanner.classList.contains('aispp-tn-status--success')).toBe(false);
+      expect(statusBanner.textContent).toContain(
+        'Copied 3 turns (1 off-screen turn could not hydrate)'
+      );
+      expect(copyBtn.classList.contains('aispp-tn-btn-success')).toBe(false);
+      expect(ui.toast).toHaveBeenCalledWith(
+        'Copied 3 turns (1 off-screen turn could not hydrate)',
+        expect.objectContaining({ level: 'warn' })
+      );
+
+      // Partial Download also explicitly reports remaining unhydrated count as a warning
+      downloadBtn.click();
+      await vi.waitFor(() =>
+        expect(statusBanner.textContent).toContain(
+          'Downloaded 3 turns (1 off-screen turn could not hydrate)'
+        )
+      );
+      expect(statusBanner.classList.contains('aispp-tn-status--warn')).toBe(true);
+      expect(downloadBtn.classList.contains('aispp-tn-btn-success')).toBe(false);
+      expect(ui.toast).toHaveBeenCalledWith(
+        'Downloaded 3 turns (1 off-screen turn could not hydrate)',
+        expect.objectContaining({ level: 'warn' })
+      );
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it('handles clipboard NotAllowedError after async hydration without unhandled rejections and copies synchronously on 1-click recovery', async () => {
+    const liveTurns: TranscriptTurn[] = [
+      { index: 0, domId: 'cb-0', role: 'user', text: '', hasCode: false, virtualized: true },
+      { index: 1, domId: 'cb-1', role: 'model', text: 'Mounted reply', hasCode: false, virtualized: false },
+    ];
+    const hydratedTurns: TranscriptTurn[] = [
+      { index: 0, domId: 'cb-0', role: 'user', text: 'Async hydrated prompt', hasCode: false, virtualized: false },
+      liveTurns[1],
+    ];
+
+    const hydrateMock = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      return hydratedTurns.map((t) => ({ ...t }));
+    });
+
+    let blockCopy = true;
+    const writeText = vi.fn((text: string) => {
+      if (blockCopy) {
+        const err = new Error('Write permission denied after user activation expired');
+        err.name = 'NotAllowedError';
+        return Promise.reject(err);
+      }
+      return Promise.resolve().then(() => {
+        expect(text).toContain('Async hydrated prompt');
+      });
+    });
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    document.hasFocus = () => true; // Focused tab, but user activation expired -> NotAllowedError
+
+    const { dialog } = await bootPlugin({
+      readRenderedTurns: vi.fn(() => liveTurns.map((t) => ({ ...t }))),
+      hydrateAndReadAllTurns: hydrateMock,
+    });
+
+    ui.quickActions.get('turn-navigator:export-chat-markdown')!.onClick();
+    const copyBtn = dialog.querySelector<HTMLButtonElement>('[data-aispp-tn-action="copy"]')!;
+    const statusBanner = dialog.querySelector<HTMLElement>('.aispp-tn-status')!;
+
+    copyBtn.click();
+    await vi.waitFor(() => expect(statusBanner.hidden).toBe(false));
+    expect(statusBanner.classList.contains('aispp-tn-status--warn')).toBe(true);
+
+    const recoveryBtn = dialog.querySelector<HTMLButtonElement>(
+      '[data-aispp-tn-action="recovery-copy"]'
+    )!;
+    expect(recoveryBtn.textContent).toBe('Hydrated! Click to Copy Markdown');
+
+    // Synchronous user click calls navigator.clipboard.writeText immediately inside the click handler (before awaiting!)
+    blockCopy = false;
+    recoveryBtn.click();
+    expect(writeText).toHaveBeenCalledTimes(2);
+    expect(hydrateMock).toHaveBeenCalledTimes(1); // Zero re-hydration!
+
+    await vi.waitFor(() =>
+      expect(statusBanner.classList.contains('aispp-tn-status--success')).toBe(true)
+    );
+    expect(statusBanner.textContent).toContain('Copied all 2 turns ✓');
   });
 });

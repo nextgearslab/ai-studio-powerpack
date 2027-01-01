@@ -119,7 +119,13 @@ export function formatChatAsMarkdown(
       turnBlocks.push(body);
     } else if (turn.virtualized) {
       turnBlocks.push('_(Off-screen turn — not hydrated)_');
-    } else if (!opts.includeThoughts || !turn.thought?.trim()) {
+    } else if (turn.hasAttachment) {
+      turnBlocks.push('_(Attachment / media turn)_');
+    } else if (turn.thought?.trim()) {
+      if (!opts.includeThoughts) {
+        turnBlocks.push('_(Thought-only turn)_');
+      }
+    } else {
       turnBlocks.push('_(Empty turn)_');
     }
 
